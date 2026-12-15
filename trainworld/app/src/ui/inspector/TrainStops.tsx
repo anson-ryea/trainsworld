@@ -8,12 +8,13 @@ import type { BoardHour } from "../../game/boarding";
 import { tripLoad } from "../../game/boarding";
 import { clock } from "../../game/clock";
 import { t as tr } from "../../i18n";
-import { duration, exact as count } from "../../game/format";
+import { duration, exact as count, minutesText } from "../../game/format";
 import { periodAt, PERIODS } from "../../game/periods";
 import type { LineDemand } from "../../game/demand";
 import type { LineInput } from "../../game/types";
 import { linesAtMap, stationNames, world } from "../../game/world";
-import { profileS } from "../../map/network";
+import { sortLines } from "../../game/placeLineOrder";
+import { profileS } from "../../map/networkEval";
 import { complexes } from "../../game/complexView";
 import { membersOf } from "../../game/complexes";
 import { Chip } from "../widgets";
@@ -88,7 +89,7 @@ export function TrainStops({ line, dm, board, trip, run, seg, stopS, profile, de
   const shift = w.lineStats[line.id]?.shift ?? 0;
   // T-886: the other lines calling at each stop or its complex, for changing trains
   const cx = complexes.value, linesAt = linesAtMap(w);
-  const transfers = (s: string) => [...new Map(membersOf(cx, s).flatMap((m) => linesAt.get(m) ?? []).filter((l) => l.id !== line.id).map((l) => [l.id, l])).values()];
+  const transfers = (s: string) => sortLines([...new Map(membersOf(cx, s).flatMap((m) => linesAt.get(m) ?? []).filter((l) => l.id !== line.id).map((l) => [l.id, l])).values()]);
   const rows: { name: string; inS: number; off: number; on: number; arriving: number; last: boolean; lines: LineInput[] }[] = [];
   for (let k = seg + 1; k <= last && rows.length < AHEAD; k++) {
     const arriving = load(k - 1);
@@ -111,7 +112,7 @@ export function TrainStops({ line, dm, board, trip, run, seg, stopS, profile, de
             : tr("trainStops.stopTip", { off: count(r.off), riders: count(r.arriving), name: r.name, on: count(r.on) })}>
             <span class="grow stop-name"><span class="name">{r.name}</span>{r.lines.length > 0 && <span class="bullets">{r.lines.map((l) => <Chip line={l} size="sm" />)}</span>}</span>
             {Number.isFinite(r.inS) && (
-              <span class="muted small" data-tip={tr("trainStops.arrives", { time: duration(r.inS) })}>{r.inS < 60 ? tr("trainStops.underMin") : tr("inspector.min", { n: Math.round(r.inS / 60) })}</span>
+              <span class="muted small" data-tip={tr("trainStops.arrives", { time: duration(r.inS) })}>{r.inS < 60 ? tr("trainStops.underMin") : minutesText(r.inS / 60)}</span>
             )}
             <span class="val w-num" data-tip={tr("trainStops.offTip", { count: count(r.off), n: Math.round(r.off), name: r.name })}>{count(r.off)}</span>
           </li>

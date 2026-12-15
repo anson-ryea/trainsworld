@@ -28,6 +28,8 @@ pub const FILE_OTHER_BUILD: u32 = 3;
 pub const FILE_UNREADABLE: u32 = 4;
 /// a sample's trips or modes are not this build's
 pub const FILE_DIFFERS: u32 = 5;
+/// T-4632: a border table is set (`MarketPacks::set_borders`), so the file, the world's without one, is not read
+pub const FILE_BORDERS: u32 = 6;
 
 /// A key over bytes, a word at a time (FNV's step, rotated so every bit mixes): what the corridor file
 /// is keyed by, not a checksum anything else reads.
@@ -64,8 +66,10 @@ pub(super) fn src_key() -> u64 {
 pub(super) struct TripPrep {
     /// the border factor's general part, as `pair_trip_rule`'s
     general: Vec<f64>,
-    /// by country (ids name one country each): in the open area; its residents see no pull
-    open_area: Vec<bool>,
+    /// dense nc x nc country-pair border floor matrix (`pair_floor`)
+    floor: Vec<f64>,
+    nc: usize,
+    /// by country (ids name one country each): its residents see no pull
     off: Vec<bool>,
     /// T-3240: a place's pull as a destination from its own country and from abroad, and its unfaded local pull
     pull_home: Vec<f64>,
@@ -79,7 +83,15 @@ impl TripPrep {
     pub(super) fn of(m: &Market) -> TripPrep {
         let rule = &m.rule;
         let general: Vec<f64> = m.places.iter().map(|p| rule.border * p.inc.powf(rule.border_eps)).collect();
-        let open_area: Vec<bool> = m.countries.iter().map(|c| OPEN_AREA.contains(&c.as_str())).collect();
+        let nc = m.countries.len();
+        let mut floor = vec![0.0; nc * nc];
+        for i in 0..nc {
+            for j in 0..nc {
+                if i != j {
+                    floor[i * nc + j] = pair_floor(rule, &m.countries[i], &m.countries[j]);
+                }
+            }
+        }
         let home_gamma: Vec<f64> = m.countries.iter().map(|c| rule.pull_gamma_of(c, c)).collect();
         let near_gamma: Vec<f64> = m.countries.iter().map(|c| rule.pull_near_gamma_of(c, c)).collect();
         let off: Vec<bool> = m.countries.iter().map(|c| rule.pull_off.contains(c)).collect();
@@ -104,20 +116,20 @@ impl TripPrep {
                 }
             })
             .collect();
-        TripPrep { general, open_area, off, pull_home, pull_abroad, pull_near_home, inc_id, rels, ni }
+        TripPrep { general, floor, nc, off, pull_home, pull_abroad, pull_near_home, inc_id, rels, ni }
     }
-    /// `pair_trip_rule`'s factors from place i to place j: border, income ratio, pull, local pull.
+    /// `pair_trip_rule`'s factors from place i to place j: border, income ratio, pull, local pull; `tabled`: the border
+    /// factor with the market's `Borders` (as `pair_trip_rule`'s), else the rule's.
     #[inline(always)]
-    fn factors(&self, m: &Market, i: usize, j: usize) -> (f64, f64, f64, f64) {
+    fn factors(&self, m: &Market, i: usize, j: usize, tabled: bool) -> (f64, f64, f64, f64) {
         let (p, q) = (&m.places[i], &m.places[j]);
         let same = p.country == q.country;
         let b = if same {
             1.
-        } else if self.open_area[p.country as usize] && self.open_area[q.country as usize] {
-            OPEN_AREA_BORDER.max(self.general[i])
         } else {
-            self.general[i]
+            self.floor[p.country as usize * self.nc + q.country as usize].max(self.general[i])
         };
+        let b = if tabled { m.borders.long_b(b, p.country, q.country) } else { b };
         let rel = self.rels[self.inc_id[i] as usize * self.ni + self.inc_id[j] as usize];
         let pull = if q.px > 0. && !self.off[p.country as usize] { if same { self.pull_home[j] } else { self.pull_abroad[j] } } else { 0. };
         let pull_near = if same { self.pull_near_home[j] } else { 0. };
@@ -126,6 +138,14 @@ impl TripPrep {
     /// Places i <= j (both with zones): their longer trips a day each way, as `place_eachway` gives them.
     #[inline(always)]
     pub(super) fn trip(&self, m: &Market, i: usize, j: usize) -> f64 {
+        self.trip_by(m, i, j, true)
+    }
+    /// `trip` with the rule's border factors and near totals (`Market::near_was`).
+    pub(super) fn trip_rule(&self, m: &Market, i: usize, j: usize) -> f64 {
+        self.trip_by(m, i, j, false)
+    }
+    #[inline(always)]
+    fn trip_by(&self, m: &Market, i: usize, j: usize, tabled: bool) -> f64 {
         let (p, q, rule) = (&m.places[i], &m.places[j], &m.rule);
         let km = if i == j {
             0.
@@ -135,9 +155,10 @@ impl TripPrep {
             ((p.x - q.x).hypot(p.y - q.y) / 1000.) as f64
         };
         if km < rule.near_km {
-            m.near.get(&(i as u32, j as u32)).copied().unwrap_or(0.)
+            let k = (i as u32, j as u32);
+            (if tabled { None } else { m.near_was.get(&k) }).or_else(|| m.near.get(&k)).copied().unwrap_or(0.)
         } else {
-            let ((bi, ri, ui, ni), (bj, rj, uj, nj)) = (self.factors(m, i, j), self.factors(m, j, i));
+            let ((bi, ri, ui, ni), (bj, rj, uj, nj)) = (self.factors(m, i, j, tabled), self.factors(m, j, i, tabled));
             // the curves at the pair's distance once for both directions (`directed_by`'s, to the bit)
             let curves = (rule.ground(km), rule.tail(km), rule.pull_on(km));
             (Market::directed_with(bi, ri, ui, ni, p.g, p.t, q.a, q.ta, curves) + Market::directed_with(bj, rj, uj, nj, q.g, q.t, p.a, p.ta, curves)) * 0.5
@@ -324,7 +345,8 @@ impl MarketPacks {
         if w.rows.is_none() {
             return Err("a corridor file needs the world's rows".into());
         }
-        let b = Built { zones: vec![], rule: w.rule, out: Some(w.frame), places: w.places, rows: w.rows, world: true, closed: false, legacy_commutes: vec![], drives: self.drives.clone(), attractions: vec![] };
+        let borders = BorderIn { closed: self.borders.closed.clone(), table: BTreeMap::new() };
+        let b = Built { zones: vec![], rule: w.rule, out: Some(w.frame), places: w.places, rows: w.rows, world: true, closed: false, legacy_commutes: vec![], drives: self.drives.clone(), attractions: vec![], borders };
         let api = IntercityApi::on(Rc::new(build_for(b, None, None, None)?));
         let m = &*api.m;
         if !m.apart().cross.is_empty() || !m.apart().own.is_empty() {

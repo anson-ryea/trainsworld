@@ -1,10 +1,12 @@
 """The pack gate (T-538, stage 6 of notes/T-535.md): run on a finished pack, it decides ship or park
 by numeric thresholds, so a city is built with no agent judgement.
 
-    python checks/pack_gate.py <id> [<id> ...] [--all] [--browser] [--no-rust] [--log <id>=<build log>]
-                               [--since <snapshot.json>] [--out <dir>] [--work <dir of joint reports>]
+    python checks/pack_gate.py <id> [<id> ...] [--all] [--browser] [--sample <seed>] [--no-rust] [--log <id>=<build log>]
+                               [--since <snapshot.json>] [--out <dir>] [--pairs <dir of joint reports>]
     python checks/pack_gate.py <id> ... --joint --since <snapshot.json>   the re-gate after a joint solve:
                                only the checks of what the solve writes, each pack held to the snapshot (T-930)
+    python checks/pack_gate.py rates <id>,<id> --to <file>   the rates of these packs as JSON (TW_TRIP_BANDS_EXE), the
+                               baseline before a joint solve; `--joint` then takes `--rates-before <file>` (T-3682)
     python checks/pack_gate.py <id> --browser-only        the browser check alone (BASE: the Vite); exit 1 on a fail
     python checks/pack_gate.py snapshot <snapshot.json>   every pack's arrays hashed, before a build
     python checks/pack_gate.py fleet                      checks/pack_gate_fleet.json from the results in --out
@@ -12,9 +14,11 @@ by numeric thresholds, so a city is built with no agent judgement.
 
 From the maps root, with ..\\venv's Python. Each check prints PASS, WARN, FAIL or SKIP and its figure; a
 pack ships when nothing FAILs and parks otherwise. One summary line a pack, and the result as JSON
-in <out>/<id>.json (default ../artifacts/trainworld/pack_gate/), which the runner (T-540) reads.
+in <out>/<id>.json (default ../artifacts/trainworld/pack_gate/), which the runner (T-540) reads. It exits 1
+when a pack asked for parks or is not in the registry (T-5736).
 `--browser` runs checks/city-browser.mjs on a row made here (BASE: the Vite to use, default
-http://localhost:6125); with several ids, the packs' rows split over BROWSER_SESSIONS (3) browser
+http://localhost:6125) for a sample of the ids (browser_sample: about a tenth, special rows first, the rest picked
+by `--sample`'s seed, the world run's batch; the others SKIP "not sampled", T-5884); the packs' rows split over BROWSER_SESSIONS (3) browser
 sessions at once (T-928, T-965), after all the figures; a zone over 20M people alone, a stuck session
 stopped after BROWSER_STALL_S (T-2040). Thresholds are THRESHOLDS below; how they were set, notes/T-538.md.
 """
@@ -22,6 +26,7 @@ import os
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import contextlib
+import csv
 import datetime
 import glob
 import hashlib
@@ -39,6 +44,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "pipeline"))
+import shared_lock  # noqa: E402
+import simbin  # noqa: E402
 PACKS = os.path.join(ROOT, "data", "packs")
 WORK = os.path.join(ROOT, "data", "work")
 REGISTRY = os.path.join(ROOT, "app", "src", "game", "registry.json")
@@ -57,25 +64,30 @@ THRESHOLDS = {
     "water_points_in_water": {"fail": (0.95, None)},       # OSM water by polylabel, in an OSM mask
     "water_points_in_water_other": {"warn": (0.95, None)},  # ... in a TIGER or StatCan mask
     "stations_on_land": {"fail": (0.95, None)},            # OSM railway=station|halt, outside the mask
-    "school_rate": {"fail": (0.06, 0.35)},                 # every_pack_everyday, outings a resident
+    "school_rate": {"fail": (0.06, 0.35)},                 # weekday outings a resident
     "university_rate": {"fail": (0.001, 0.08)},
-    "everyday_purposes": {"fail": (6, 6)},
     # plausibility
     "pop_vs_plan": {"fail": (0.7, 1.5), "warn": (0.85, 1.2)},    # pack people / the plan row's GHSL people
     "pop_vs_fua": {"fail": (0.7, 1.5), "warn": (0.8, 1.3)},      # pack people / its FUAs' GHSL 2015 people
+    "pop_vs_fua_other": {"warn": (0.8, 1.3)},                    # census-built pack / the same
     "pop_vs_ghsl": {"fail": (0.7, 1.4), "warn": (0.85, 1.2)},    # GHSL-built pack / GHSL 2025 in its outline
     "pop_vs_ghsl_other": {"warn": (0.7, 1.4)},                   # census-built pack / the same
     "near_main_piece_pop_share": {"fail": (0.95, None)},         # a city's people within NEAR_KM of its main piece
     "area_km2": {"warn": (None, 40000)},                         # big zones are fine (Anita, T-903); flags a runaway outline
     "jobs_per_resident": {"fail": (0.25, 0.7)},
-    "top_cell_jobs": {"fail": (None, 50000)},                    # New York's densest cell 48,900, London's 44,200
+    # real business districts reach 50,000-76,500 (Connaught Place 59,000, Makati 56,000, Jakarta's Sudirman 53,600,
+    # Chicago's Loop 68,400, LA's Civic Center 76,500; New York's densest 48,900); all nine relaxed at 50,000 were real (her 12-15)
+    "top_cell_jobs": {"fail": (None, 80000)},
     # tier 0 proxy jobs: the densest cell's jobs over the square root of the pack's jobs in thousands.
     # Real packs of 38 thousand to 18 million jobs run 100-575 (Birmingham 575, Liverpool 514, Belfast and
     # Cardiff 283 and 290); a proxy with thin OSM and GHSL signals reached 850-2,600 (T-583, T-611).
     "top_cell_jobs_vs_size": {"fail": (None, 600)},
     "top_cell_jobs_share_other": {"warn": (None, 0.03)},         # jobs from a table: one employer can be 5%
-    "top_zone_jobs_share": {"fail": (None, 0.2), "warn": (None, 0.1)},
-    "mean_commute_km": {"fail": (3, 25)},
+    # one town's centre holding a fifth to a third of its zone's jobs is ordinary (178 relaxed at 0.2, none a fault);
+    # the fail is for a jobs table joined to one place (her 12-10)
+    "top_zone_jobs_share": {"fail": (None, 0.35), "warn": (None, 0.25)},
+    # a lone or tiny town's commutes are short (Whyalla 2.7 km, Macau's 21 km2); the floor is for a broken solve (her 12-10)
+    "mean_commute_km": {"fail": (2, 25)},
     "top_school_cell_pupils": {"fail": (None, 20000), "warn": (None, 5000)},
     "largest_hospital_beds": {"fail": (None, 5000)},
     "drive_factor_median": {"fail": (1.1, 2.0)},
@@ -98,8 +110,30 @@ LINE_MAX = 14
 LINE_KM = 24.0                # ... and the line no longer than this (a new game's money)
 LINE_MIN = 5                 # fewer: a made-up line of 9 stops 1.2 km apart on the most populous heading
 REACH_M = 1500.0              # a purpose is required of the test line when the pack has sites this near a station (T-615)
-REACH_ARRAYS = {"shopping": "errand_jobs", "school": "school_enrollment", "medical": "medical_visits"}
-GRAVITY_ONLY = {"zone_row", "zone_col", "zone_home", "zone_work"} | {f"everyday_kept_{p}" for p in ("errands", "medical", "school", "social", "university")}  # what a group re-solve may change (T-1175's cross_everyday writes the kept shares)
+REACH_ARRAYS = {"errands": "errand_jobs", "school": "school_enrollment", "medical": "medical_visits"}
+SECONDS = {}  # T-5883: {pack: {check: seconds}}, in each result json and totalled at a gate's end
+
+
+@contextlib.contextmanager
+def timed(city, name):
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        s = SECONDS.setdefault(city, {})
+        s[name] = s.get(name, 0.0) + time.perf_counter() - t
+
+
+def seconds_summary(cities):
+    """Each check's total seconds over these packs, slowest first."""
+    tot = {}
+    for c in cities:
+        for k, v in SECONDS.get(c, {}).items():
+            tot[k] = tot.get(k, 0.0) + v
+    return "seconds by check: " + ", ".join(f"{k} {v:.0f}" for k, v in sorted(tot.items(), key=lambda x: -x[1]))
+
+
+GRAVITY_ONLY = {"zone_row","zone_col", "zone_home", "zone_work"} | {f"everyday_kept_{p}" for p in ("errands", "medical", "school", "social", "university")}  # what a group re-solve may change (T-1175's cross_everyday writes the kept shares)
 
 
 # ---------------------------------------------------------------- reading a pack
@@ -128,8 +162,7 @@ def to_xy(header, lon, lat):
 def boundary(city):
     import shapely
     from shapely.geometry import shape
-    with open(os.path.join(PACKS, f"{city}.boundary.geojson"), encoding="utf-8") as f:
-        gj = json.load(f)
+    gj = shared_lock.read_json(os.path.join(PACKS, f"{city}.boundary.geojson"))
     feats = gj["features"] if gj.get("type") == "FeatureCollection" else [gj]
     return shapely.make_valid(shapely.union_all([shapely.make_valid(shape(f["geometry"])) for f in feats]))
 
@@ -178,13 +211,15 @@ def fig_read_pack(city):
         return {"ok": False, "detail": f"{type(e).__name__}: {e}"}
 
 
-def water_polygons(header, outline):
-    """OSM inland water polygons inside the outline, from the extracts' water caches, or None
-    when no cache is on disk (deleted after a batch, docs/adding-a-city-by-hand.md 11)."""
+def water_points_path(city):
+    return os.path.join(WORK, f"{city}.water_points.json")
+
+
+def _water_polygons_from(exs, outline):
+    """OSM inland water polygons inside `outline` from `exs`' water caches, or (None, exs) when none is on disk."""
     import pyogrio
     import shapely
     import osm_water
-    exs = (header.get("water") or {}).get("extracts") or (header.get("routes") or {}).get("extracts") or []
     have = [e for e in exs if os.path.exists(osm_water.water_path(e))]
     if not have:
         return None, exs
@@ -211,15 +246,17 @@ def water_polygons(header, outline):
     return geoms, have
 
 
-def water_points(header, mask, outline):
-    """T-424: one point a polygon, its polylabel in pack metres, where the polygon is at least
-    2 x WATER_MIN_RADIUS_M across; the share of them the mask calls water."""
+def water_polygons(header, outline):
+    """OSM inland water polygons inside the outline, from the extracts' water caches, or None
+    when no cache is on disk (deleted after a batch, docs/adding-a-city-by-hand.md 11)."""
+    exs = (header.get("water") or {}).get("extracts") or (header.get("routes") or {}).get("extracts") or []
+    return _water_polygons_from(exs, outline)
+
+
+def _sample_water_points(polys, lon0, lat0):
+    """Polylabel sample points (local x_m, y_m, radius_m) for the largest water polygons around (lon0, lat0)."""
     import shapely
     from shapely.ops import polylabel
-    polys, exs = water_polygons(header, outline)
-    if polys is None:
-        return {"skip": f"no OSM water cache for {', '.join(exs) or 'its extracts'}"}
-    lon0, lat0 = header["origin"]["lon"], header["origin"]["lat"]
     k = math.cos(math.radians(lat0))
 
     def local(p):
@@ -234,12 +271,54 @@ def water_points(header, mask, outline):
         r = p.exterior.distance(q) if not p.interiors else p.boundary.distance(q)
         if r >= WATER_MIN_RADIUS_M:
             pts.append((q.x, q.y, r))
-    if len(pts) < 3:
-        return {"skip": f"{len(pts)} water polygons {2 * WATER_MIN_RADIUS_M:.0f} m across in the outline"}
-    xy = np.array(pts)
+    return pts
+
+
+def write_water_points(city, extracts, outline=None):
+    """T-5931: sample OSM water polylabels [lon, lat, r_m] to data/work/<city>.water_points.json at build time while
+    .water.fgb is on disk, so re-gating a parked row after the sweep never skips water_points_in_water."""
+    outline = outline if outline is not None else boundary(city)
+    polys, exs = _water_polygons_from(extracts, outline)
+    if polys is None:
+        return None
+    c = outline.centroid
+    lon0, lat0 = c.x, c.y
+    k = math.cos(math.radians(lat0))
+    rows = [[round(lon0 + math.degrees(x / (R_EARTH * k)), 6), round(lat0 + math.degrees(y / R_EARTH), 6), round(r, 1)]
+            for x, y, r in _sample_water_points(polys, lon0, lat0)]
+    doc = {"city": city, "extracts": list(exs), "points": rows}
+    tmp = water_points_path(city) + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False)
+    shared_lock.replace_atomic(tmp, water_points_path(city))
+    print(f"{city}: {len(rows)} water points in the outline -> {water_points_path(city)}", flush=True)
+    return rows
+
+
+def water_points(header, mask, outline, city=None, row=None):
+    """T-424, T-5931: one point a polygon, its polylabel in pack metres, where the polygon is at least
+    2 x WATER_MIN_RADIUS_M across; the share of them the mask calls water. Reads data/work/<city>.water_points.json
+    when present so re-gating after extract sweep still checks water; a parked row missing both file and cache FAILs."""
+    if city and os.path.exists(water_points_path(city)):
+        with open(water_points_path(city), encoding="utf-8") as f:
+            doc = json.load(f)
+        rows, exs = doc["points"], doc.get("extracts", [])
+        if len(rows) < 3:
+            return {"skip": f"{len(rows)} water polygons {2 * WATER_MIN_RADIUS_M:.0f} m across in the outline"}
+        sx, sy = to_xy(header, [p[0] for p in rows], [p[1] for p in rows])
+        xy = np.column_stack([sx, sy, [p[2] for p in rows]])
+    else:
+        polys, exs = water_polygons(header, outline)
+        if polys is None:
+            msg = f"no OSM water cache for {', '.join(exs) or 'its extracts'}"
+            return {"fail": f"no water_points file or {msg}"} if (row or {}).get("status") == "parked" else {"skip": msg}
+        pts = _sample_water_points(polys, header["origin"]["lon"], header["origin"]["lat"])
+        if len(pts) < 3:
+            return {"skip": f"{len(pts)} water polygons {2 * WATER_MIN_RADIUS_M:.0f} m across in the outline"}
+        xy = np.array(pts)
     wet = mask.at(xy[:, 0], xy[:, 1])
     lo, la = lonlat(header, xy[~wet, 0], xy[~wet, 1])
-    return {"value": float(wet.mean()), "n": len(pts), "extracts": exs, "points": xy,
+    return {"value": float(wet.mean()), "n": len(xy), "extracts": exs, "points": xy,
             "dry": [[round(float(a), 5), round(float(b), 5), round(float(r))] for a, b, r in zip(lo, la, xy[~wet, 2])]}
 
 
@@ -277,7 +356,7 @@ def write_stations(city, extracts, outline=None):
     tmp = stations_path(city) + ".part"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, ensure_ascii=False)
-    os.replace(tmp, stations_path(city))
+    shared_lock.replace_atomic(tmp, stations_path(city))
     print(f"{city}: {len(rows)} stations in the outline -> {stations_path(city)}", flush=True)
     return [tuple(r) for r in rows]
 
@@ -334,7 +413,7 @@ def ghsl_inside(moll):
     if not moll.is_valid:
         # an outline that self-touches once projected (kja, T-3287): GEOS refuses containment on it
         moll = shapely.make_valid(moll)
-    _, _, p = world_plan.Pop().inside(moll)
+    _, _, p = world_plan.Pop(census=False).inside(moll)
     return float(p.sum())
 
 
@@ -365,8 +444,7 @@ def read_json(path):
     st = os.stat(path)
     key = (st.st_mtime_ns, st.st_size)
     if _files.get(path, (None,))[0] != key:
-        with open(path, encoding="utf-8") as f:
-            _files[path] = (key, json.load(f))
+        _files[path] = (key, shared_lock.read_json(path))
     return _files[path][1]
 
 
@@ -424,9 +502,11 @@ def osm_signal(city, header, logs):
 
 def figures(city, reg, logs):
     """Every figure of one pack, or a reason it could not be read."""
-    import shapely
-    out = {"read_pack": fig_read_pack(city), "kind": reg.get("kind", "city")}
-    header, a = load(city)
+    import shapely  # noqa: F401
+    with timed(city, "read_pack"):
+        out = {"read_pack": fig_read_pack(city), "kind": reg.get("kind", "city")}
+    with timed(city, "load"):
+        header, a = load(city)
     out["header"] = header
     src = {s.get("what"): s.get("name", "") for s in header.get("sources", [])}
     out["proxy_jobs"] = src.get("jobs", "").startswith("tier 0 proxy")
@@ -452,30 +532,39 @@ def figures(city, reg, logs):
     if "school_enrollment" in a:
         out["top_school_cell_pupils"] = float(a["school_enrollment"].max())
     out["university_enrollment"] = float(a["university_enrollment"].astype(np.float64).sum()) if "university_enrollment" in a else 0.0
+    out["sites"] = purpose_sites(a)
     if "drive_near" in a:
         q = a["drive_near"].astype(np.float64)
         q = q[q < 255]
         out["drive_factor_median"] = float(np.median(np.exp(q / 64.0))) if len(q) else None
         out["road_snap_median_m"] = header["routes"]["drive"].get("snap_median_m")
-    out["hospital"] = hospital_beds(city, header)
-    out["osm"] = osm_signal(city, header, logs)
-    outline = boundary(city)
-    of = outline_figures(header, a, outline)
+    with timed(city, "largest_hospital_beds"):
+        out["hospital"] = hospital_beds(city, header)
+    with timed(city, "osm_signals"):
+        out["osm"] = osm_signal(city, header, logs)
+    with timed(city, "outline"):
+        outline = boundary(city)
+        of = outline_figures(header, a, outline)
     out.update({k: v for k, v in of.items() if k != "moll"})
-    out["ghsl"] = ghsl_inside(of["moll"])
+    with timed(city, "pop_vs_ghsl"):
+        out["ghsl"] = ghsl_inside(of["moll"])
     out["pop"] = pop.sum()
     row = plan_row(city, header)
     out["plan_people"] = row.get("people") if row else None
     out["gate_relax"] = (row or {}).get("gate_relax") or {}
     if reg.get("kind") != "zone":
-        out["fua"] = fua_people(of["moll"], row)
-    mask = Mask(header, a) if header.get("water") else None
+        with timed(city, "pop_vs_fua"):
+            out["fua"] = fua_people(of["moll"], row)
+    with timed(city, "water_mask"):
+        mask = Mask(header, a) if header.get("water") else None
     out["mask"] = mask
     out["outline"] = outline
     if mask is not None:
-        out["water"] = water_points(header, mask, outline)
+        with timed(city, "water_points_in_water"):
+            out["water"] = water_points(header, mask, outline, city=city, row=row)
         try:
-            st = stations(city, outline, header)
+            with timed(city, "stations_on_land"):
+                st = stations(city, outline, header)
         except SystemExit as e:  # no station file or cache on disk: the check skips
             st, out["stations_error"] = [], str(e)
         out["stations"] = st
@@ -528,16 +617,17 @@ def report_packs(path):
     return _report_packs[path][1]
 
 
-def joint_borders(city, header, work=None):
+def joint_borders(city, header, pairs=None):
     """T-591: after a joint solve, every border pair in the group's joint report is between the
     countries the registry gives its packs (`country`). A pack whose header lacked a
     country once read as US, a false national border to its neighbours (T-590)."""
-    work = work or WORK
+    import built_dirs
+    pairs = pairs or built_dirs.pairs()
     group = (header.get("gravity", {}).get("joint") or {}).get("packs") or []
     if len(group) < 2:
         return skip("joint_borders", "not in a joint group")
     reports = []
-    for p in sorted(glob.glob(os.path.join(work, "*joint_report.json"))):
+    for p in sorted(glob.glob(os.path.join(pairs, "*joint_report.json"))):
         if report_packs(p) == set(group):
             with open(p, encoding="utf-8") as f:
                 reports.append((os.path.basename(p), json.load(f)))
@@ -565,28 +655,30 @@ def joint_borders(city, header, work=None):
             "detail": "; ".join(dict.fromkeys(bad))[:300] or "+".join(group) + ": " + ", ".join(sorted(known))}
 
 
-def checks_of(city, f, rates, browser, changed, joint=None):
+def purpose_sites(a):
+    """{purpose: the pack's sites of it} for the purposes REACH_ARRAYS names."""
+    return {p: float(a[k].astype(np.float64).sum()) if k in a else 0.0 for p, k in REACH_ARRAYS.items()}
+
+
+def every_purpose_trips(f, r):
+    """Require social and medical everywhere, plus each other purpose with sites."""
+    if f.get("sites") is None:
+        return skip("every_purpose_trips", "no site figures")
+    want = ["social", "medical"]
+    want.extend(p for p, s in f["sites"].items() if s > 0 and p not in want)
+    none = [p for p in want if not r.get(p, 0) > 0]
+    return {"name": "every_purpose_trips", "status": "FAIL" if none else "PASS", "value": len(want) - len(none),
+            "detail": f"no outings of {', '.join(none)}" if none else ", ".join(want)}
+
+
+def rate_checks(city, f, rates, why="Rust check not run"):
+    """Check weekday outings per resident. Missing program results skip the checks only for rates=None."""
     c = []
-    if joint is not None:
-        c.append(joint)
-    rp = f["read_pack"]
-    c.append({"name": "read_pack", "status": "PASS" if rp["ok"] else "FAIL", "value": None, "detail": rp["detail"]})
-    w = f.get("water")
-    if w is None:
-        c.append(skip("water_points_in_water", "no water mask"))
-    elif "skip" in w:
-        c.append(skip("water_points_in_water", w["skip"]))
-    else:
-        c.append(judge("water_points_in_water" if f["osm_mask"] else "water_points_in_water_other", w["value"],
-                       f"{w['n']} points; dry: {w['dry'][:5]}" if w["dry"] else f"{w['n']} points"))
-    s = f.get("stations_on_land")
-    c.append(judge("stations_on_land", s["value"], f"{s['n']} stations; in water: {s['wet'][:5]}") if s
-             else skip("stations_on_land", f.get("stations_error") or "no OSM stations in the outline"))
     if rates is None:
-        for n in ("school_rate", "university_rate", "everyday_purposes"):
-            c.append(skip(n, "Rust check not run"))
+        for n in ("school_rate", "university_rate", "every_purpose_trips"):
+            c.append(skip(n, why))
     elif city not in rates:
-        c.append({"name": "everyday_rates", "status": "FAIL", "value": None, "detail": "every_pack_everyday gave no line"})
+        c.append({"name": "everyday_rates", "status": "FAIL", "value": None, "detail": "trip_bands gave no everyday rows"})
     elif "error" in rates[city]:
         c.append({"name": "everyday_rates", "status": "FAIL", "value": None, "detail": "the everyday layer does not open: " + rates[city]["error"]})
     else:
@@ -597,9 +689,34 @@ def checks_of(city, f, rates, browser, changed, joint=None):
                       "detail": "no university sites in the pack, the purpose is empty"})
         else:
             c.append(judge("university_rate", r["university"]))
-        c.append(judge("everyday_purposes", r["purposes"]))
+        c.append(every_purpose_trips(f, r))
+    return c
+
+
+def checks_of(city, f, rates, browser, joint=None):
+    c = []
+    if joint is not None:
+        c.append(joint)
+    rp = f["read_pack"]
+    c.append({"name": "read_pack", "status": "PASS" if rp["ok"] else "FAIL", "value": None, "detail": rp["detail"]})
+    w = f.get("water")
+    if w is None:
+        c.append(skip("water_points_in_water", "no water mask"))
+    elif "fail" in w:
+        c.append({"name": "water_points_in_water", "status": "FAIL", "value": None, "detail": w["fail"]})
+    elif "skip" in w:
+        c.append(skip("water_points_in_water", w["skip"]))
+    else:
+        c.append(judge("water_points_in_water" if f["osm_mask"] else "water_points_in_water_other", w["value"],
+                       f"{w['n']} points; dry: {w['dry'][:5]}" if w["dry"] else f"{w['n']} points"))
+    s = f.get("stations_on_land")
+    c.append(judge("stations_on_land", s["value"], f"{s['n']} stations; in water: {s['wet'][:5]}") if s
+             else skip("stations_on_land", f.get("stations_error") or "no OSM stations in the outline"))
+    c.extend(rate_checks(city, f, rates))
     if browser is None:
         c.append(skip("browser", "not asked (--browser)"))
+    elif not browser:  # a sampled row has its row's figures, so one missing its result FAILs below
+        c.append(skip("browser", "not sampled"))
     else:
         bad = [k["name"] for k in browser.get("checks", []) if not k["ok"]]
         ok = browser.get("pass", False)
@@ -607,11 +724,6 @@ def checks_of(city, f, rates, browser, changed, joint=None):
         note = "; not required of the test line: " + ", ".join(f"{k} ({v})" for k, v in un.items()) if un else ""
         c.append({"name": "browser", "status": "PASS" if ok else "FAIL", "value": None,
                   "detail": (f"{len(browser.get('checks', []))} checks" if ok else f"failed: {bad or browser.get('error', 'no result')}") + note})
-    if changed is None:
-        c.append(skip("other_packs_unchanged", "no snapshot (--since)"))
-    else:
-        c.append({"name": "other_packs_unchanged", "status": "FAIL" if changed else "PASS", "value": len(changed),
-                  "detail": "; ".join(changed[:10]) or None})
     pop = f["pop"]
     c.append(judge("pop_vs_plan", pop / f["plan_people"]) if f.get("plan_people") else skip("pop_vs_plan", "no world plan row"))
     fua = f.get("fua")
@@ -620,7 +732,7 @@ def checks_of(city, f, rates, browser, changed, joint=None):
     elif not fua[0]:
         c.append(skip("pop_vs_fua", "no FUA in the outline"))
     else:
-        c.append(judge("pop_vs_fua", pop / fua[0], f"{fua[0]:,.0f} in {', '.join(fua[1][:6])}"))
+        c.append(judge("pop_vs_fua" if f["ghsl_pop"] else "pop_vs_fua_other", pop / fua[0], f"{fua[0]:,.0f} in {', '.join(fua[1][:6])}"))
     c.append(judge("pop_vs_ghsl" if f["ghsl_pop"] else "pop_vs_ghsl_other", pop / f["ghsl"] if f["ghsl"] else None,
                    f"GHSL 2025 {f['ghsl']:,.0f}"))
     if f["kind"] == "zone":  # whole admin units: their islands are theirs
@@ -670,7 +782,7 @@ def relaxed(c, f):
     return c
 
 
-def joint_figures(city, reg):
+def joint_figures(city, reg, rated=False):
     """T-930: the figures of the re-gate after a joint solve (--joint): only those reading what the
     solve writes (GRAVITY_ONLY, the header's gravity block, the joint report). Every other check reads
     the pack's own build or a file beside it (the water cache, GHSL, the FUAs, the plan's people, the
@@ -678,23 +790,33 @@ def joint_figures(city, reg):
     instead (own_pack_unchanged), so a change outside the gravity still FAILs and a newer cache cannot
     park its group (T-3656: Kuala Terengganu on a water cache rebuilt after its build)."""
     out = {"read_pack": fig_read_pack(city), "kind": reg.get("kind", "city")}
-    with open(os.path.join(PACKS, f"{city}.json"), encoding="utf-8") as fh:
-        header = json.load(fh)
+    header = shared_lock.read_json(os.path.join(PACKS, f"{city}.json"))
+    if rated:  # what tells a pack with no sites of a purpose from a rate of 0 (rate_checks)
+        a = load(city)[1]
+        out["university_enrollment"] = float(a["university_enrollment"].astype(np.float64).sum()) if "university_enrollment" in a else 0.0
+        out["sites"] = purpose_sites(a)
     out["mean_commute_km"] = header["gravity"].get("mean_trip_km")
     out["gate_relax"] = (plan_row(city, header) or {}).get("gate_relax") or {}
     return out, header
 
 
-def joint_checks_of(f, own, changed, joint):
-    """`own`: what of the pack itself changed since the snapshot outside the gravity."""
+def joint_checks_of(city, f, own, joint, rates, before=None):
+    """`own`: what of the pack itself changed since the snapshot outside the gravity. The rates read
+    `everyday_kept_*`, which every solve rewrites (T-3682)."""
     rp = f["read_pack"]
     c = [joint, {"name": "read_pack", "status": "PASS" if rp["ok"] else "FAIL", "value": None, "detail": rp["detail"]},
          {"name": "own_pack_unchanged", "status": "FAIL" if own else "PASS", "value": len(own),
           "detail": ", ".join(own[:10]) or "only its gravity changed"},
-         {"name": "other_packs_unchanged", "status": "FAIL" if changed else "PASS", "value": len(changed),
-          "detail": "; ".join(changed[:10]) or None},
-         judge("mean_commute_km", f["mean_commute_km"]),
-         skip("own_build", "the other checks read the pack's own build, unchanged since its gate (T-930)")]
+         judge("mean_commute_km", f["mean_commute_km"])]
+    rc = rate_checks(city, f, rates, "no built rates program (TW_TRIP_BANDS_EXE): the solve's everyday_kept_* rates were not checked")
+    # a rate that was already out of range before the solve is not the solve's doing (an older member against
+    # today's thresholds or sim, as T-3656's water cache): a WARN, so it cannot park the group
+    was = {k["name"]: k for k in rate_checks(city, f, before, "")} if before else {}
+    for k in rc:
+        if k["status"] == "FAIL" and was.get(k["name"], {}).get("status") == "FAIL":
+            k["status"], k["detail"] = "WARN", f"{k.get('detail') or ''}; also outside before the solve ({was[k['name']].get('value')})"
+    c += rc
+    c += [skip("own_build", "the other checks read the pack's own build, unchanged since its gate (T-930)")]
     return relaxed(c, f)
 
 
@@ -718,35 +840,59 @@ def fleet_check(c):
 
 # ---------------------------------------------------------------- the Rust and browser checks
 
-def everyday_rates(ids):
-    """`every_pack_everyday` on these packs: {id: {school, university, ..., purposes}}, or
-    {id: {"error": the panic}} for a pack whose everyday layer does not open. The test stops at
-    the first pack that panics, so the packs after it run again one at a time."""
-    rates = _everyday_rates(ids)
+def everyday_rates(ids, *, joint=False):
+    """If a pack panics before the batch prints its CSV, isolate it and recover the other packs."""
+    exe = os.environ.get("TW_TRIP_BANDS_EXE")
+    if not exe or not os.path.exists(exe):
+        if joint:
+            return None
+        if ids:
+            exe, _ = simbin.build(ROOT, "trip_bands", jobs="1")
+    if not ids:
+        return {}
+    rates = _everyday_rates(ids, exe)
     missing = [i for i in ids if i not in rates]
-    if rates and missing or len(ids) > 1 and not rates:
+    if len(ids) > 1:
         for i in missing:
-            rates.update(_everyday_rates([i]))
+            rates.update(_everyday_rates([i], exe))
     return rates
 
 
-def _everyday_rates(ids):
-    env = dict(os.environ, TW_PACKS=",".join(ids), CARGO_BUILD_JOBS=os.environ.get("CARGO_BUILD_JOBS", "1"))
-    env["PATH"] = os.path.join(os.path.expanduser("~"), ".cargo", "bin") + os.pathsep + env["PATH"]
-    exe = os.environ.get("TW_EVERYDAY_EXE")  # T-931: the runner's test binary, built once a run
-    if exe and os.path.exists(exe):
-        cmd = [exe, "every_pack_everyday", "--ignored", "--nocapture"]
-    else:
-        cmd = ["cargo", "test", "--release", "--features", "demand", "--lib", "--manifest-path",
-               # TW_SIM_DIR: a copy of sim/ while the tree's own is mid-edit (as routes.py)
-               os.path.join(os.environ.get("TW_SIM_DIR", os.path.join(ROOT, "sim")), "Cargo.toml"), "every_pack_everyday", "--", "--ignored", "--nocapture"]
-    p = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+def joint_rates(ids):
+    """T-3682: the rates after a joint solve, from the runner's built program (TW_TRIP_BANDS_EXE) only: the
+    solve rewrites `everyday_kept_*`, which they read. Without the binary None, since a build from
+    sim/ takes minutes to an hour; the checks then SKIP and say why."""
+    return everyday_rates(ids, joint=True)
+
+
+def _everyday_rates(ids, exe):
+    cmd = [exe, "--packs-dir", PACKS, "--no-market", "--day", "weekday", "--csv",
+           *(os.path.join(PACKS, f"{i}.json") for i in ids)]
+    # Full paths for --all and large solves can exceed the Windows command line limit.
+    if len(ids) > 1 and len(subprocess.list2cmdline(cmd)) >= 32767:
+        mid = len(ids) // 2
+        return _everyday_rates(ids[:mid], exe) | _everyday_rates(ids[mid:], exe)
+    # The gate judges the pack alone. PACKS has no game attractions.json.
+    p = subprocess.run(cmd, env=dict(os.environ, TW_GAME_JSON=PACKS), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    totals = {}
+    for row in csv.DictReader(io.StringIO(p.stdout)):
+        kind = row["kind"]
+        if kind not in ("commute", "long"):
+            trips = totals.setdefault(row["pack"], {})
+            trips[kind] = trips.get(kind, 0) + float(row["trips"])
     rates = {}
-    for ln in p.stdout.splitlines():
-        if ln.startswith("gate: "):
-            parts = ln.split()
-            kv = dict(x.split("=", 1) for x in parts[2:])
-            rates[parts[1]] = {k: (int(v) if k == "purposes" else float(v)) for k, v in kv.items()}
+    for city, trips in totals.items():
+        # The CSV counts both legs and its residents are commute weights.
+        try:
+            pop = float(load(city)[1]["pop"].sum(dtype=np.float64))
+        except (OSError, KeyError, ValueError, AssertionError) as err:
+            rates[city] = {"error": f"cannot read population: {err}"}
+            continue
+        if pop <= 0:
+            rates[city] = {"error": "no residents"}
+            continue
+        rates[city] = {k: round(v / (2 * pop), 5 if k == "university" else 4) for k, v in trips.items()}
     m = re.search(r"panicked at [^\n]*\n([^\n]+)", p.stdout + "\n" + p.stderr)
     if len(ids) == 1 and ids[0] not in rates and m:
         rates[ids[0]] = {"error": m.group(1).strip()[:300]}
@@ -1063,9 +1209,83 @@ def browser_run(rows, out_dir, stall_s=None, script=None):
     return out
 
 
-def browser_check(city, header, a, f, reg, out_dir):
-    row, extra = browser_row(city, header, a, f, reg, out_dir)
-    return dict(extra, **browser_run([row], out_dir)[city]) if row else extra
+# T-5884: the browser check opens about this share of a gate's rows, at least 1 and at most 1 + this share, its
+# special rows first (browser_sample); of about 690 rows checked to 12-08 3 failed, one of them a row's own fault
+BROWSER_SAMPLE = float(os.environ.get("BROWSER_SAMPLE", 0.1))
+PARTS_OFF_SHARE = 0.01  # a row with this share of its people off its first land part (the pack's `parts`)
+HISTORY = os.path.join(os.path.dirname(OUT), "world_run", "*", "gate")  # every run's gate results
+
+
+def browser_before(city):
+    """Whether a gate's browser check of the row failed before, in any run's results (HISTORY)."""
+    for p in glob.glob(os.path.join(HISTORY, f"{city}.json")):
+        with contextlib.suppress(OSError, ValueError), open(p, encoding="utf-8") as fh:
+            if (json.load(fh).get("browser") or {}).get("pass") is False:
+                return True
+    return False
+
+
+def browser_sample(ids, reg, seed):
+    """{id: why it is sampled} of the rows `ids`, from their pack headers: every row whose browser check failed before,
+    then the special rows in this order (each list once, the most people first in it), then rows in an order seeded by
+    `seed` and the id, so a rerun of a batch picks the same; besides the failed ones, about BROWSER_SAMPLE of the rows,
+    at least 1, at most 1 + BROWSER_SAMPLE of them. A header that does not read gives no special row."""
+    head = {}
+    for i in ids:
+        with contextlib.suppress(OSError, ValueError):
+            head[i] = shared_lock.read_json(os.path.join(PACKS, f"{i}.json"))
+    ids = sorted(ids, key=lambda i: (-float((head.get(i, {}).get("totals") or {}).get("pop") or 0), i))
+    # rows whose check failed before are always checked, outside the cap (Anita 12-08: 3 of about 690)
+    failed = {i: "its browser check failed before" for i in ids if browser_before(i)}
+    rest = len(ids) - len(failed)
+    most = int(1 + BROWSER_SAMPLE * rest)
+    want = min(most, max(1, round(BROWSER_SAMPLE * rest)))
+    country = {i: reg[i].get("country") or head.get(i, {}).get("country") for i in ids}
+    had = {c.get("country") for i, c in reg.items() if i not in country}
+    new, seen = [], set()
+    for i in ids:
+        if country[i] and country[i] not in had | seen:
+            new.append(i)
+            seen.add(country[i])
+
+    def off_first(i):
+        people = (head.get(i, {}).get("parts") or {}).get("people") or [0]
+        return sum(people[1:]) / max(sum(people), 1.0)
+    special = [([i for i in ids if i not in failed][:1], "the most people"),
+               (new, "a country new to the registry"),
+               ((i for i in ids if off_first(i) >= PARTS_OFF_SHARE), "land parts the network cannot cross")]
+    out = {}
+    for rows, why in special:
+        for i in rows:
+            if len(out) >= most:
+                break
+            if i not in failed:
+                out.setdefault(i, why)
+    for i in sorted(ids, key=lambda i: hashlib.sha1(f"{seed} {i}".encode()).hexdigest()):
+        if len(out) >= want:
+            break
+        if i not in failed:
+            out.setdefault(i, "random")
+    return {**failed, **out}
+
+
+# Rows all failing one way may be the rows or the app (Spain's 2 rows, under BROWSER_SAME_FAIL, parked for an app copy
+# missing a file), so a shipped zone checked the same way tells them apart; smoke.mjs uses the same zone
+CONTROL_ZONE = os.environ.get("GATE_CONTROL_ZONE", "mcu")
+
+
+def control_fault(seen, reg, logs, out_dir):
+    """The message when every row failed the browser check one way (seen: {id: its browser result}) and CONTROL_ZONE
+    fails it too; None otherwise, and the rows are judged as they are."""
+    sigs = {r.get("sig") for r in seen.values()}
+    got = prepare(CONTROL_ZONE, reg.get(CONTROL_ZONE), logs) if len(sigs) == 1 and None not in sigs else {}
+    if isinstance(got, dict):  # nothing to tell apart, or the control's pack unreadable
+        return None
+    f, header, a = got
+    print(f"  browser: every row failed the same way; checking {CONTROL_ZONE}, already shipped", flush=True)
+    ctl = browser_run([browser_row(CONTROL_ZONE, header, a, f, reg[CONTROL_ZONE], out_dir)[0]], out_dir)[CONTROL_ZONE]
+    return None if ctl["pass"] else (f"the browser check failed on all {len(seen)} rows ({next(iter(sigs))}) and on "
+                                     f"{CONTROL_ZONE}, already shipped ({ctl.get('sig')}), so the app or the check is at fault")
 
 
 # ---------------------------------------------------------------- other packs unchanged
@@ -1101,10 +1321,8 @@ def pack_hashes(city):
     and the gravity block, the gravity block, and its outline."""
     import packio
     out = {}
-    with open(os.path.join(PACKS, f"{city}.json"), encoding="utf-8") as f:
-        h = json.load(f)
-    with open(os.path.join(PACKS, f"{city}.bin"), "rb") as f:
-        buf = f.read()
+    h = shared_lock.read_json(os.path.join(PACKS, f"{city}.json"))
+    buf = shared_lock.read_bytes(os.path.join(PACKS, f"{city}.bin"))
     for arr in h["arrays"]:
         size = packio.SIZES.get(arr["dtype"], 1)
         out[arr["name"]] = hashlib.sha1(buf[arr["offset"]:arr["offset"] + arr["count"] * size]).hexdigest()
@@ -1121,8 +1339,7 @@ def pack_hashes(city):
     out["header"] = hashlib.sha1(json.dumps(_round(rest), sort_keys=True).encode()).hexdigest()
     out["header:merged_source"] = hashlib.sha1(json.dumps(stamp, sort_keys=True).encode()).hexdigest()
     out["header:gravity"] = hashlib.sha1(json.dumps(h.get("gravity"), sort_keys=True).encode()).hexdigest()
-    with open(os.path.join(PACKS, f"{city}.boundary.geojson"), "rb") as f:
-        out["boundary"] = hashlib.sha1(f.read()).hexdigest()
+    out["boundary"] = hashlib.sha1(shared_lock.read_bytes(os.path.join(PACKS, f"{city}.boundary.geojson"))).hexdigest()
     return out
 
 
@@ -1163,20 +1380,21 @@ def snapshot(path):
     print(f"snapshot of {len(snap)} packs -> {path}")
 
 
-def changed_since(city, header, path):
-    snap = read_json(path)
-    group = set((header.get("gravity", {}).get("joint") or {}).get("packs", []))
+def other_packs_changed(ids, path):
+    """Registered packs outside `ids` whose files changed since snapshot `path` (computed once per gate: a changed
+    pack elsewhere is a gate fault with no verdict, never a per-row park)."""
+    if not path:
+        return []
+    snap, now, stats, skip_ids = read_json(path), registry(), pack_stats(), set(ids)
     bad = []
-    now = registry()
-    stats = pack_stats()
     for other, before in snap.items():
         # a pack taken out of the registry since (another run's park or rebuild, T-786) is no concern of this gate
-        if other == city or other not in now:
+        if other in skip_ids or other not in now:
             continue
         if f"{other}.json" not in stats:
             bad.append(f"{other} gone")
             continue
-        diff = changed_items(other, before, other in group, stats)
+        diff = changed_items(other, before, False, stats)
         if diff:
             bad.append(f"{other}: {', '.join(diff[:6])}")
     return bad
@@ -1211,25 +1429,28 @@ def prepare(city, reg, logs):
 
 
 def verdict_of(city, reg, f, header, rates, br, opts):
-    changed = changed_since(city, header, opts["since"]) if opts["since"] else None
-    checks = checks_of(city, f, rates, br, changed, joint_borders(city, header, opts.get("work")))
+    with timed(city, "joint_borders"):
+        jb = joint_borders(city, header, opts.get("pairs"))
+    checks = checks_of(city, f, rates, br, jb)
     verdict = "park" if any(c["status"] == "FAIL" for c in checks) else "ship"
+    # the bytes judged (world_run's gate_record.pack_sha): a later reader trusts the verdict only for these (T-5883)
+    sha = {f"{x}_sha256": hashlib.sha256(shared_lock.read_bytes(os.path.join(PACKS, f"{city}.{x}"))).hexdigest()
+           for x in ("json", "bin")}
     return {"city": city, "kind": reg.get("kind", "city"), "gated": datetime.datetime.now().isoformat(timespec="seconds"),
-            "verdict": verdict, "checks": checks, "browser": br}
+            "verdict": verdict, "checks": checks, "browser": br, "pack_sha": sha}
 
 
-def run_joint(city, reg, opts):
+def run_joint(city, reg, rates, opts):
     """T-930: the re-gate after a joint solve (joint_figures)."""
     try:
-        f, header = joint_figures(city, reg)
+        f, header = joint_figures(city, reg, rates is not None)
         own = changed_items(city, read_json(opts["since"])[city], True)
-        changed = changed_since(city, header, opts["since"])
     except Exception as e:
         import traceback
         traceback.print_exc()
         return {"city": city, "verdict": "park", "checks": [{"name": "figures", "status": "FAIL", "value": None,
                                                              "detail": f"{type(e).__name__}: {e}"}]}
-    checks = joint_checks_of(f, own, changed, joint_borders(city, header, opts.get("work")))
+    checks = joint_checks_of(city, f, own, joint_borders(city, header, opts.get("pairs")), rates, opts.get("before"))
     return {"city": city, "kind": reg.get("kind", "city"), "gated": datetime.datetime.now().isoformat(timespec="seconds"),
             "verdict": "park" if any(c["status"] == "FAIL" for c in checks) else "ship", "checks": checks, "joint": True}
 
@@ -1237,39 +1458,55 @@ def run_joint(city, reg, opts):
 def run(city, reg, logs, rates, opts):
     # a pack not in the snapshot (registered after it) has nothing to be held to: the whole gate
     if opts.get("joint") and city in read_json(opts["since"]):
-        return run_joint(city, reg, opts)
+        with timed(city, "joint_checks"):
+            return run_joint(city, reg, rates, opts)
     got = prepare(city, reg, logs)
     if isinstance(got, dict):
         return got
-    f, header, a = got
-    br = browser_check(city, header, a, f, reg, opts["out"]) if opts["browser"] else None
-    return verdict_of(city, reg, f, header, rates, br, opts)
+    return verdict_of(city, reg, got[0], got[1], rates, None, opts)
 
 
 def run_many(ids, reg, logs, rates, opts):
-    """T-928, --browser on several packs: every pack's figures and test row, then the browser
-    check for them all (browser_run), then each verdict. Yields (id, result)."""
-    ready, rows, extra = {}, [], {}
-    for city in ids:
+    """T-928, --browser: every pack's figures, then the browser check for a sample of them (browser_sample, T-5884;
+    browser_run), then each verdict. Yields (id, result). A check at fault (control_fault) ends the gate with no
+    verdict: the rows are not to blame."""
+    sample = browser_sample(ids, reg, opts.get("sample") or "")
+    print(f"browser: {len(sample)} of {len(ids)} rows sampled: " + ", ".join(f"{c} ({why})" for c, why in sample.items()), flush=True)
+    ready, rows, extra, lost = {}, [], {}, []
+    # the sampled rows first: one whose figures fail (it parks on them) gives its place to the next row that reads
+    for city in [*sample, *(i for i in ids if i not in sample)]:
         got = prepare(city, reg[city], logs)
         if isinstance(got, dict):
             ready[city] = got
+            if sample.pop(city, None):
+                lost.append(city)
             continue
         f, header, a = got
-        row, extra[city] = browser_row(city, header, a, f, reg[city], opts["out"])
-        if row:
+        if lost and city not in sample:
+            sample[city] = f"in place of {lost.pop(0)}, whose figures failed"
+            print(f"browser: {city} sampled, {sample[city]}", flush=True)
+        if city in sample:
+            with timed(city, "browser_row"):
+                row, extra[city] = browser_row(city, header, a, f, reg[city], opts["out"])
+            extra[city]["sampled"] = sample[city]
             rows.append(row)
         f.pop("mask", None)  # the mask and arrays only make the row; a region's worth would stay in memory
         ready[city] = (f, header)
     t0 = datetime.datetime.now()
     seen = browser_run(rows, opts["out"]) if rows else {}
-    print(f"browser: {len(rows)} packs in {min(BROWSER_SESSIONS, len(rows))} sessions, {(datetime.datetime.now() - t0).total_seconds():.0f} s", flush=True)
+    took = (datetime.datetime.now() - t0).total_seconds()
+    for r in rows:  # the sessions share the packs, so each gets its share of the wall
+        SECONDS.setdefault(r["id"], {})["browser"] = took / len(rows)
+    print(f"browser: {len(rows)} packs in {min(BROWSER_SESSIONS, len(rows))} sessions, {took:.0f} s", flush=True)
+    fault = control_fault(seen, reg, logs, opts["out"])
+    if fault:
+        raise SystemExit(f"browser check at fault, no verdict for {' '.join(seen)}: {fault}")
     for city in ids:
         got = ready[city]
         if isinstance(got, dict):
             yield city, got
             continue
-        br = dict(extra[city], **seen[city]) if city in seen else extra[city]
+        br = dict(extra.get(city, {}), **seen.get(city, {}))  # {}: not sampled
         yield city, verdict_of(city, reg[city], got[0], got[1], rates, br, opts)
 
 
@@ -1339,10 +1576,16 @@ def main(argv):
         return snapshot(argv[1])
     if argv and argv[0] == "fleet":
         return fleet(out)
+    if argv and argv[0] == "rates":
+        with open(opt("--to"), "w", encoding="utf-8") as fh:
+            json.dump(joint_rates(argv[1].split(",")) or {}, fh)
+        return
     if argv and argv[0] == "stations":
-        return write_stations(argv[1], opt("--extracts").split(","))
+        exs = opt("--extracts").split(",")
+        write_water_points(argv[1], exs)
+        return write_stations(argv[1], exs)
     reg = registry()
-    valued = {i for i, x in enumerate(argv) if i and argv[i - 1] in ("--log", "--since", "--out", "--work")}
+    valued = {i for i, x in enumerate(argv) if i and argv[i - 1] in ("--log", "--since", "--out", "--pairs", "--rates-before", "--sample")}
     ids = list(reg) if "--all" in argv else [x for i, x in enumerate(argv) if not x.startswith("--") and i not in valued]
     if not ids:
         raise SystemExit(__doc__)
@@ -1352,24 +1595,44 @@ def main(argv):
     joint = "--joint" in argv
     if joint and (not opt("--since") or "--browser" in argv):
         raise SystemExit("--joint needs --since <the snapshot before the solve> and takes no --browser")
-    rates = None if "--no-rust" in argv or joint else everyday_rates(ids)
-    opts = {"browser": "--browser" in argv, "since": opt("--since"), "out": out, "work": opt("--work"), "joint": joint}
+    t = time.perf_counter()
+    rates = None if "--no-rust" in argv else joint_rates(ids) if joint else everyday_rates(ids)
+    for i in ids:  # one Rust run for every pack
+        SECONDS.setdefault(i, {})["everyday_rates"] = (time.perf_counter() - t) / len(ids)
+    opts = {"browser": "--browser" in argv, "since": opt("--since"), "out": out, "pairs": opt("--pairs"), "joint": joint, "sample": opt("--sample"),
+            "before": read_json(opt("--rates-before")) if opt("--rates-before") and os.path.exists(opt("--rates-before")) else {}}
     lines = []
-    for city in [i for i in ids if i not in reg]:
+    short = [i for i in ids if i not in reg]
+    for city in short:
         print(f"{city}: not in the registry", flush=True)
     ids = [i for i in ids if i in reg]
-    many = opts["browser"] and len(ids) > 1
-    for city, r in (run_many(ids, reg, logs, rates, opts) if many else ((c, run(c, reg[c], logs, rates, opts)) for c in ids)):
+    rows_out = list(run_many(ids, reg, logs, rates, opts) if opts["browser"] else ((c, run(c, reg[c], logs, rates, opts)) for c in ids))
+    if ids and opts["since"]:
+        changed = other_packs_changed(ids, opts["since"])
+        if changed:
+            raise SystemExit(f"other packs changed since snapshot, no verdict: {'; '.join(changed[:10])}")
+    for city, r in rows_out:
+        if r["verdict"] != "ship":
+            short.append(city)
         for c in r["checks"]:
             v = c.get("value")
             vs = f"{v:.4g}" if isinstance(v, (int, float)) else ""
             print(f"  {c['status']:4} {c['name']} {vs} {c.get('detail') or ''}".rstrip(), flush=True)
-        with open(os.path.join(out, f"{city}.json"), "w", encoding="utf-8") as f:
+        r["seconds"] = {k: round(v, 2) for k, v in SECONDS.get(city, {}).items()}
+        dst = os.path.join(out, f"{city}.json")
+        with open(dst + ".part", "w", encoding="utf-8") as f:
             json.dump(r, f, indent=1, default=clean, ensure_ascii=False)
+        shared_lock.replace_atomic(dst + ".part", dst)
         lines.append(summary(r))
         print(lines[-1], flush=True)
     if len(lines) > 1:
         print("\n".join(["", "summary:"] + lines))
+    print(seconds_summary(ids), flush=True)
+    # T-5736: a gate asked for packs passes only when each ships, so a chain or queue job stops at a PARK; world_run
+    # reads each verdict from its file instead
+    if short:
+        print(f"not shipped: {' '.join(short)}", flush=True)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

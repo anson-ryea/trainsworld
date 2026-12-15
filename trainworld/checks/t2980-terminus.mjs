@@ -16,7 +16,7 @@
 //   node trainworld/checks/t2980-terminus.mjs [url] [before]
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
 
 const url = process.argv[2] ?? 'http://localhost:6410/';
 const BEFORE = process.argv[3] === 'before';
@@ -36,7 +36,7 @@ try {
   const page = await chrome.ctx.newPage();
   await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', v: 2 })); } catch {} });
   collectErrors(page, errors);
-  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1${BEFORE ? '&perfOff=bays' : ''}`);
+  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1${BEFORE ? '&perfOff=bays' : ''}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.client, undefined, { timeout: 180000 });
   await page.evaluate(() => window.tw.client.post({ kind: 'sandbox' }));
   await page.waitForTimeout(1000);
@@ -49,7 +49,7 @@ try {
     const route = async (a, b, free) => {
       const [bx, by] = xy(b);
       const from = free ? { kind: 'free', x: xy(a)[0], y: xy(a)[1], level: 0 } : { kind: 'node', node: near(a) };
-      log.push((await c.edit({ op: 'route', from, to: { kind: 'free', x: bx, y: by, level: 0 }, pis: [], single: false }))?.ok);
+      log.push((await c.edit({ op: 'route', from, to: { kind: 'free', x: bx, y: by, level: 0 }, pis: [], tracks: 2 }))?.ok);
       await pause(300);
     };
     await route(T, J, true);
@@ -93,7 +93,7 @@ try {
           const n = r.net, out = [];
           for (let i = 0; i < r.tripCount; i++) {
             const prof = r.trips[i * 2], lag = r.tripLag(i), dep = r.trips[i * 2 + 1] + r.tripsEpoch + lag;
-            const at = tw.tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, 0, 0, undefined, 0, 0, r.tripBays ?? undefined, i * 4);
+            const at = tw.tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, 0, undefined, 0, 0, r.tripBays ?? undefined, i * 4);
             if (!at || !LINES.includes(at.line)) continue;
             const L = n.meta[prof * 4 + 3], d = at.run === 0 ? at.s : L - at.s;
             // id, run, m to its run's end, standing (past its run), across at its middle, m into a siding, lag
@@ -178,7 +178,7 @@ try {
           let stand = 0, waiting = 0;
           for (let i = 0; i < r.tripCount; i++) {
             const prof = r.trips[i * 2], lag = r.tripLag(i), dep = r.trips[i * 2 + 1] + r.tripsEpoch + lag;
-            const at = tw.tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, 0, 0, undefined, 0, 0, r.tripBays ?? undefined, i * 4);
+            const at = tw.tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, 0, undefined, 0, 0, r.tripBays ?? undefined, i * 4);
             if (!at || !LINES.includes(at.line) || at.run !== 1) continue;
             const L = n.meta[prof * 4 + 3];
             if (t - dep > arrive(n, prof)) stand++;
@@ -253,7 +253,7 @@ try {
           let standT = 0, siding = 0;
           for (let i = 0; i < r.tripCount; i++) {
             const prof = r.trips[i * 2], dep = r.trips[i * 2 + 1] + r.tripsEpoch + r.tripLag(i);
-            const at = tw.tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, 0, 0, undefined, 0, 0, r.tripBays ?? undefined, i * 4);
+            const at = tw.tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity, 0, undefined, 0, 0, r.tripBays ?? undefined, i * 4);
             if (!at || !LINES.includes(at.line)) continue;
             if (at.run === 1 && t - dep > arrive(n, prof)) standT++;
             if (Math.abs(at.ex) > 150) siding++;

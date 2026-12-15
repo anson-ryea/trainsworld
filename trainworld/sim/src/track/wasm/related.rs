@@ -1,35 +1,73 @@
 //! The lines related to a line (T-1168): the routes for `related::related`.
 
 use super::*;
-use crate::track::net::path_edge;
+use crate::track::net::{path_dir, path_edge};
 use crate::track::related::{self, Route, NONE};
 use crate::track::service::Run;
 
-/// A run as a related-lines route: its edges sampled every 200 m at most (tighter on curves).
+/// The first related-lines key of a part of a track cut inside its piece (T-4036), above every piece id.
+const PART_BASE: u32 = 1 << 30;
+
+/// A run as a related-lines route: its edges sampled every 200 m at most (tighter on curves). Its nodes are the run's,
+/// anchors among them (so a stop at one is marked, T-4036), and a part of a track cut inside its piece is an entry of
+/// its own, keyed by the piece and its place along it, so lines over the same part meet on it whatever their track.
 pub(super) fn route_of(net: &Network, line: u32, run: &Run) -> Route {
-    let mut r = Route { line, nodes: run.nodes.clone(), node_s: run.node_s.clone(), segs: run.segs.clone(), stop_at: vec![-1; run.nodes.len()], ..Default::default() };
-    for (i, &k) in run.stop_idx.iter().enumerate() {
-        if let Some(x) = r.stop_at.get_mut(k as usize) {
+    let mut r = Route { line, nodes: run.nodes.clone(), node_s: run.node_s.clone(), stop_at: vec![-1; run.nodes.len()], ..Default::default() };
+    for visit in run.visits() {
+        if let Some(x) = r.stop_at.get_mut(visit.idx as usize) {
             if *x < 0 {
-                *x = i as i32;
+                *x = visit.row as i32;
             }
         }
     }
+    // per entry: its piece entry, and its window along the way it runs as fractions of the piece (None: all of it)
+    let mut win: Vec<Option<(f64, f64)>> = vec![];
+    for (i, &x) in run.segs.iter().enumerate() {
+        // T-5466: a stale run's dead entry names no piece; it adds no samples (below) and keeps `win` aligned
+        if !net.d_live(x.edge()) {
+            win.push(None);
+            continue;
+        }
+        let p = net.d_pentry(x);
+        let (w0, w1, whole) = run.window(net, i);
+        let e = path_edge(p);
+        if whole {
+            r.segs.push(crate::track::net::app_entry(p));
+            win.push(None);
+            continue;
+        }
+        let len = net.edge_len[e as usize].max(1e-9);
+        let k = crate::track::net::path_part(net.d_path_entry(x));
+        r.segs.push(if k == 0 { e } else { PART_BASE + e * 64 + k.min(63) } << 1 | path_dir(p));
+        win.push(Some(if path_dir(p) == 0 { (w0 / len, w1 / len) } else { (1.0 - w1 / len, 1.0 - w0 / len) }));
+    }
     let mut pts: Vec<[f64; 2]> = vec![];
-    for (j, &p) in run.segs.iter().enumerate() {
+    for (j, &x) in run.segs.iter().enumerate() {
+        if !net.d_live(x.edge()) {
+            continue;
+        }
+        let p = net.d_pentry(x);
         pts.clear();
         geom::sample(net.edge_pieces(path_edge(p)), 200.0, 2.0, 0.0, &mut pts);
-        if p & 1 == 1 {
+        if path_dir(p) == 1 {
             pts.reverse();
         }
-        let (s0, s1) = (run.node_s[j], run.node_s[j + 1]);
-        let chord: Vec<f64> = std::iter::once(0.0)
+        let (s0, s1) = (r.node_s[j], r.node_s[j + 1]);
+        let mut chord: Vec<f64> = std::iter::once(0.0)
             .chain(pts.windows(2).scan(0.0, |a, w| {
                 *a += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
                 Some(*a)
             }))
             .collect();
-        let total = chord.last().copied().unwrap_or(0.0).max(1e-9);
+        let mut total = chord.last().copied().unwrap_or(0.0).max(1e-9);
+        if let Some((f0, f1)) = win[j] {
+            // a part: the samples inside its window, offsets from its start
+            let (c0, c1) = (f0 * total, f1 * total);
+            let keep: Vec<([f64; 2], f64)> = pts.iter().zip(&chord).filter(|x| *x.1 >= c0 - 1e-9 && *x.1 <= c1 + 1e-9).map(|(q, &c)| (*q, c - c0)).collect();
+            pts = keep.iter().map(|x| x.0).collect();
+            chord = keep.iter().map(|x| x.1).collect();
+            total = (c1 - c0).max(1e-9);
+        }
         let skip = if r.pts.is_empty() { 0 } else { 1 };
         for (q, c) in pts.iter().zip(&chord).skip(skip) {
             let s = s0 + (s1 - s0) * c / total;
@@ -56,17 +94,17 @@ impl TrackApi {
     /// Only lines through a complex on its route or on one of its edges are measured.
     pub fn line_related(&self, line: u32, complex_of: &[u32]) -> Vec<f64> {
         let (net, svc) = (&self.w.net, &self.w.svc);
-        let Some(ls) = svc.lines.get(line as usize).filter(|l| l.ok) else { return vec![] };
+        let Some(ls) = self.svc_line(line) else { return vec![] };
         let cx = |n: u32| complex_of.get(n as usize).copied().unwrap_or(NONE);
         let run = &ls.runs[0];
         let lcx: std::collections::HashSet<u32> = run.nodes.iter().map(|&n| cx(n)).filter(|&c| c != NONE).collect();
-        let ledges: std::collections::HashSet<u32> = run.segs.iter().map(|&p| path_edge(p)).collect();
+        let ledges: std::collections::HashSet<u32> = run.segs.iter().map(|&p| net.d_piece(p.edge())).collect();
         let others: Vec<Route> = svc
             .lines
             .iter()
             .enumerate()
             .filter(|&(o, os)| {
-                o != line as usize && os.ok && (os.runs[0].nodes.iter().any(|&n| lcx.contains(&cx(n))) || os.runs[0].segs.iter().any(|&p| ledges.contains(&path_edge(p))))
+                o != line as usize && self.svc_live(o as u32, os) && (os.runs[0].nodes.iter().any(|&n| lcx.contains(&cx(n))) || os.runs[0].segs.iter().any(|&p| ledges.contains(&net.d_piece(p.edge()))))
             })
             .map(|(o, os)| route_of(net, o as u32, &os.runs[0]))
             .collect();

@@ -5,10 +5,10 @@
 //   node trainworld/checks/t1799-bands.mjs [url] [more query]     (default http://localhost:6197/)
 // One PASS or FAIL line per check; figures in artifacts/trainworld/t1799/check.json.
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { ARTIFACTS, REAL_SAVE, launchChrome, importSave, collectErrors, GL } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, REAL_SAVE, launchChrome, importSave, collectErrors, GL } from './lib.mjs';
 
 const URL = process.argv[2] ?? 'http://localhost:6197/';
-/** more of the page's query, e.g. `perfOff=bandsOrder` (T-2058) */
+/** more of the page's query, e.g. `perfOff=bandGap` */
 const MORE = process.argv[3] ? `&${process.argv[3]}` : '';
 const SAVES = [['shared', `${ARTIFACTS}t1305-shared/nyc_real.save`], ['real', REAL_SAVE]];
 const out = {};
@@ -19,7 +19,7 @@ const { ctx, close } = await launchChrome({ prefix: 'tw-t1799c-', size: [1400, 9
 const page = ctx.pages()[0] ?? await ctx.newPage();
 const errors = [];
 collectErrors(page, errors);
-await page.goto(`${URL}?debug=1&new=1&paused=1&demandWorkers=1${MORE}`);
+await page.goto(`${URL}?debug=1&new=1&paused=1&demandWorkers=1${MORE}`, GAME_NAVIGATION);
 await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
 for (const [name, file] of SAVES) {
   // (the network and lines of this save, not the last one's: a build can land after the load does)
@@ -32,7 +32,8 @@ for (const [name, file] of SAVES) {
     // the Settings checkbox "Lines side by side" is off by default (T-1886): on, as the bands are what this checks
     tw.renderer.lineBands = true;
     tw.overlay.invalidate();
-    const { lineBands, BAND_RANGE, BAND_M_RANGE, BAND_STRIDE: S } = await import('/src/map/lineBands.ts');
+    const { lineBands } = await import('/src/map/lineBands.ts');
+    const { bandAt } = await import('/src/map/bandConstants.ts');
     const t0 = performance.now();
     const b = lineBands(lines, edges, n.edgePts);
     const ms = performance.now() - t0;
@@ -100,7 +101,10 @@ for (const [name, file] of SAVES) {
       await new Promise((r) => setTimeout(r, 800));
       const bandPx = tw.renderer.bandPx, mPx = tw.renderer.bandMPx;
       // a segment's band's shift at its start (0) or end (1), px: the slot plus the metres to the ribbon's middle (T-2132)
-      const shiftPx = (i, e) => L.band[i * S + e] * BAND_RANGE / 32767 * bandPx + L.band[i * S + 4 + e] * BAND_M_RANGE / 32767 * mPx;
+      const shiftPx = (i, e) => {
+        const { slot, metres } = bandAt(L.band, i, e, L.bends, tw.renderer.bandPitch);
+        return slot * bandPx + metres * mPx;
+      };
       for (const id of ids) {
         let i = -1, bd = Infinity;
         for (let k = 0; k < L.count; k++) {
@@ -122,7 +126,7 @@ for (const [name, file] of SAVES) {
       const r = tw.renderer, t = tw.clock.now();
       for (let k = 0; k < r.tripCount; k++) {
         const prof = r.trips[k * 2], dep = r.trips[k * 2 + 1] + r.tripsEpoch;
-        const at = tw.tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[k] + r.tripsEpoch : -Infinity, r.laneShiftM, r.bandShiftM, r.sampleBand, r.bandOn);
+        const at = tw.tripAt(n, prof, dep, t, r.tripEnds ? r.tripEnds[k] + r.tripsEpoch : -Infinity, r.bandShiftM, r.sampleBand, r.bandOn, r.bandPitch);
         if (!at) continue;
         const [sx, sy] = tw.overlay.toScreen(at.x, at.y);
         if (sx < 0 || sy < 0 || sx > tw.overlay.cssW || sy > tw.overlay.cssH) continue;

@@ -9,7 +9,7 @@ A pack's header block `everyday` = {"country", "rate": {purpose: outings a resid
 "source"}; the sim reads it into `Params::everyday_rate` (`DemandApi::new`). Only errands, social
 and medical come from surveys; school, university and airport keep the sim's own rates (attendance
 per enrolled student, an airport's trips), which are not per resident. The destination decay
-lengths are one worldwide set in the sim (`everyday::DECAY`, T-637), not by country; a `decay_m`
+lengths are one worldwide set in the sim (each `purpose.rs` row's `decay_m`, T-637), not by country; a `decay_m`
 left in an older block is ignored.
 
 **Counting** (notes/T-509.md section 12). The game's outing is a round trip from home, outward
@@ -31,11 +31,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import built_dirs  # noqa: E402
 import packio  # noqa: E402
-from read_pack import PACKS, ROOT  # noqa: E402
+from read_pack import PACKS  # noqa: E402
 
 PURPOSES = ("errands", "social", "medical")
-RES9 = os.path.join(ROOT, "data", "work", "res9")
 
 # outings a resident a weekday by country, from its own travel survey
 SURVEYS = {
@@ -109,13 +109,12 @@ def patch(cid, dry=False):
     if dry:
         return
     stamped = mc.written(cid) == mc.stamp(PACKS, cid)
-    for d in (PACKS, RES9):
+    for d in (PACKS, built_dirs.res9()):
         p = os.path.join(d, f"{cid}.json")
         if os.path.exists(p):
             write_header(p, b)
     if stamped:
-        with open(os.path.join(RES9, f"{cid}.merged.json"), "w") as f:
-            json.dump(mc.stamp(PACKS, cid), f)
+        mc.write_stamp(cid)
 
 
 def show():

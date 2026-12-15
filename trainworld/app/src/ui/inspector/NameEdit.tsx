@@ -7,8 +7,9 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { touchInput } from "../../map/touch";
 import { t } from "../../i18n";
+import { tipKeys } from "../tip";
 import { Icon } from "../widgets";
-import { composing, keyIsTheirs } from "../keys";
+import { composing, keyIsTheirs } from "../../game/keys";
 
 export function NameEdit({ name, onRename, prompt = false, onPrompted, control, hotkey, clearable = false, children }: {
   name: string;
@@ -115,7 +116,7 @@ export function NameEdit({ name, onRename, prompt = false, onPrompted, control, 
           <Icon.check />
         </button>
       ) : (
-        <button class="btn icon" data-tip={t("nameEdit.renameTip", { keyed: !!hotkey, key: hotkey?.toUpperCase() ?? "" })} aria-label={t("nameEdit.rename")} onClick={() => setEditing(true)}>
+        <button class="btn icon" data-tip={tipKeys(t("nameEdit.renameTip", { keyed: !!hotkey, key: hotkey?.toUpperCase() ?? "" }))} aria-label={t("nameEdit.rename")} onClick={() => setEditing(true)}>
           <Icon.pencil />
         </button>
       )}

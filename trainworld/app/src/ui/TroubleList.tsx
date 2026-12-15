@@ -4,7 +4,7 @@
 // that limit their line (redrawn with the world) and the past 24 hours' counts, asked once a game hour.
 
 import { h, render, type ComponentChildren } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef } from "preact/hooks";
 import { accountVersion } from "../game/boarding";
 import { capacityKind } from "../game/capacityKinds";
 import { clock } from "../game/clock";
@@ -15,17 +15,29 @@ import { nearestStation, stationNameNear } from "../game/places";
 import { readToday, type LineToday } from "../game/today";
 import type { LineInput, Selection, WorldView } from "../game/types";
 import { PERIOD_CODE } from "../game/periods";
-import { selection, tool } from "../game/ui";
-import { runsAgainstOneWay } from "../game/oneWay";
-import { listedLines, world } from "../game/world";
+import { display, selection, tool, troubleOpen } from "../game/ui";
+import { faultText, routeFaults, showFault, type RouteFault } from "../game/routeFaults";
+import { pickTool } from "./toolKeys";
+import { sortLines } from "../game/placeLineOrder";
+import { brokenReason, type BrokenReason } from "../game/oneWay";
+import { world } from "../game/world";
 import { nearestJunction, tramSpot } from "../map/capacityMarkers";
 import { toLngLat } from "../map/geo";
 import { reversalsOf } from "../map/reversalMarks";
-import { queryClock } from "../workers/clockClient";
 import { locateLine, locateStation } from "./locate";
+import { useClockQuery } from "./useClockQuery";
 import { vehicleOf } from "./inspector/schedule";
+import { crowdingShown } from "./inspector/CrowdingPanel";
 import { Chip, Icon } from "./widgets";
-import { t, tNumber } from "../i18n";
+import { t, tNumber, type MessageKey } from "../i18n";
+
+const BROKEN_TIP: Record<BrokenReason, MessageKey> = {
+  trackGone: "troubleList.broken",
+  otherWay: "troubleList.brokenOtherWay",
+  noRoute: "troubleList.brokenNoRoute",
+  noTurn: "troubleList.brokenNoTurn",
+  noLap: "troubleList.brokenNoLap",
+};
 
 const STORE = "anitabuilder-trouble-open";
 
@@ -57,10 +69,11 @@ const lineVehicle = (w: WorldView, id?: string) => { const st = id ? w.lineStats
 const selecting = () => tool.peek() === "select";
 const pick = (s: Selection) => { if (selecting()) selection.value = s; };
 const goLine = (l: LineInput) => () => { locateLine(l.stops); pick({ kind: "line", line: l.id }); };
+const goLineCrowding = (l: LineInput) => () => { locateLine(l.stops); pick({ kind: "line", line: l.id }); crowdingShown.value = { line: l.id }; };
 
-function itemsOf(w: WorldView, level: number, day: Map<string, LineToday>): Item[] {
+function itemsOf(w: WorldView, level: number, day: Map<string, LineToday> | null, faults?: Map<number, RouteFault>): Item[] {
   const out: Item[] = [];
-  for (const l of listedLines(w)) {
+  for (const l of w.save.lines) {
     if (!l.stops.length) {
       out.push({ key: "n" + l.id, tier: 6, size: 0, lead: <Chip line={l} size="sm" plain />, label: l.name,
         value: <span class="trouble-fig"><Icon.alert /></span>, tip: t("troubleList.noStations"), go: goLine(l) });
@@ -69,30 +82,39 @@ function itemsOf(w: WorldView, level: number, day: Map<string, LineToday>): Item
     const st = w.lineStats[l.id];
     if (!st) continue;
     if (st.status === "broken") {
+      const fault = faults?.get(l.num);
+      const why = fault ? null : brokenReason(w, st.path, st.issue);
+      const text = fault ? faultText(w, fault) : t(BROKEN_TIP[why!]);
+      const tip = why === "noTurn" || why === "noLap" ? text : text + "\n" + t("troubleList.fixBroken");
+      const go = fault ? () => {
+        if (!selecting()) pickTool("select");
+        pick({ kind: "line", line: l.id });
+        showFault(fault);
+      } : goLine(l);
       out.push({ key: "b" + l.id, tier: 0, size: 0, lead: <Chip line={l} size="sm" plain />, label: l.name,
-        value: <span class="crowd-bad"><Icon.alert /></span>, tip: t(runsAgainstOneWay(w, st.path) ? "troubleList.brokenOtherWay" : "troubleList.broken") + "\n" + t("troubleList.fixBroken"), go: goLine(l) });
+        value: <span class="crowd-bad"><Icon.alert /></span>, tip, go });
       continue;
     }
-    const d = st.status === "running" ? day.get(l.id) : undefined;
+    const d = st.status === "running" ? day?.get(l.id) : undefined;
     const vehicle = vehicleOf(st);
     if (!d) continue;
-    const wanted = d.riders + d.leftBehind;
+    const wanted = d.came;
     if (d.leftBehind >= LEFT_MIN && d.leftBehind >= LEFT_SHARE * wanted) {
       out.push({ key: "l" + l.id, tier: 3, size: d.leftBehind, lead: <Chip line={l} size="sm" plain />, label: t("troubleList.crowding", { name: l.name }),
         value: <span class="trouble-fig bad"><Icon.person />{count(d.leftBehind)}</span>,
         tip: t("troubleList.leftBehind", { left: count(d.leftBehind), wanted: count(wanted), full: count(d.fullTrains), trains: count(d.trains), vehicle }) + "\n" + t("troubleList.fixCrowded", { vehicle }),
-        go: goLine(l) });
+        go: goLineCrowding(l) });
     } else if (d.trains > 0 && d.fullTrains >= FULL_SHARE * d.trains) {
       out.push({ key: "f" + l.id, tier: 5, size: d.fullTrains / d.trains, lead: <Chip line={l} size="sm" plain />, label: t("troubleList.crowding", { name: l.name }),
         value: <span class="trouble-fig"><Icon.train />{count(d.fullTrains)}/{count(d.trains)}</span>,
-        tip: t("troubleList.full", { full: count(d.fullTrains), trains: count(d.trains), vehicle }) + "\n" + t("troubleList.fixCrowded", { vehicle }), go: goLine(l) });
+        tip: t("troubleList.full", { full: count(d.fullTrains), trains: count(d.trains), vehicle }) + "\n" + t("troubleList.fixCrowded", { vehicle }), go: goLineCrowding(l) });
     }
   }
   const lines = new Map(w.save.lines.map((l) => [l.id, l]));
   for (const r of reversalsOf(w)) {
     const ls = r.lines.map((x) => lines.get(x.id)).filter((x): x is LineInput => !!x);
     out.push({ key: "r" + r.station, tier: 1, size: ls.length, lead: <i class="trouble-rev"><Icon.uturn /></i>, label: r.name,
-      value: <span class="trouble-chips">{ls.slice(0, 3).map((l) => <Chip line={l} size="sm" plain />)}</span>,
+      value: <span class="trouble-chips">{sortLines(ls).slice(0, 3).map((l) => <Chip line={l} size="sm" plain />)}</span>,
       tip: [...r.lines.map((x) => t("troubleList.reverses", { name: x.name, n: Math.floor(x.tph * 10) / 10, vehicle: x.tram ? "tram" : "train" })), capacityKind(3, lineVehicle(w, r.lines[0]?.id), hasTerminal(w, r.station)).fix].join("\n"),
       go: () => { locateStation(r.lng, r.lat); if (r.lines[0]) pick({ kind: "line", line: r.lines[0].id }); } });
   }
@@ -142,16 +164,11 @@ function TroubleList() {
 
 function Trouble({ w }: { w: WorldView }) {
   const hour = clock.hour.value, level = clock.period.value, acct = accountVersion.value;
-  const [day, setDay] = useState<Map<string, LineToday>>(new Map());
-  const [open, setOpen] = useState(readOpen);
   // the past 24 hours once a game hour and when the riders are worked out again, not the panels'
   // four times a second
-  useEffect(() => {
-    let live = true;
-    void queryClock({ what: "today" }).then((d) => { if (live && d) setDay(readToday(d)); });
-    return () => { live = false; };
-  }, [hour, acct]);
-  const items = useMemo(() => itemsOf(w, level, day), [w, level, day]);
+  const day = useClockQuery({ what: "today" }, [hour, acct], readToday);
+  const open = troubleOpen.value, faults = open ? routeFaults.value : undefined;
+  const items = useMemo(() => itemsOf(w, level, day, faults), [w, level, day, faults, display.value.placeLineOrder]);
   // the map's attribution sits left of the button, whatever its width (a count of 10+ is wider)
   const btn = useRef<HTMLButtonElement>(null);
   const shown = items.length > 0;
@@ -166,7 +183,7 @@ function Trouble({ w }: { w: WorldView }) {
   }, [shown, items.length]);
   if (!items.length) return null;
   const toggle = () => {
-    setOpen(!open);
+    troubleOpen.value = !open;
     try { localStorage.setItem(STORE, open ? "0" : "1"); } catch { /* remembered for this visit only */ }
   };
   return (
@@ -192,6 +209,7 @@ function Trouble({ w }: { w: WorldView }) {
 
 /** Mount the trouble list in the map's container. */
 export function startTroubleList(container: HTMLElement) {
+  troubleOpen.value = readOpen();
   const root = document.createElement("div");
   container.appendChild(root);
   render(h(TroubleList, null), root);

@@ -7,13 +7,13 @@ import { pointsText } from "../../game/points";
 import { splitTip } from "../../game/splitTip";
 import { stationZone } from "../../game/listScope";
 import { builtCities } from "../../game/worldTotals";
-import { listedLines, stationsById, world } from "../../game/world";
+import { stopsById, world } from "../../game/world";
 import { WORLD_HOME } from "../../workers/saveFile";
 import { allCitiesName, allCitiesTotals, moneyTip, net } from "../Cities";
 import { locateAllCities } from "../locate";
 import { Icon } from "../widgets";
 import { HomeButton } from "./HomeButton";
-import { pct1 } from "./tripText";
+import { pct1 } from "../../game/tripText";
 
 export function AllCitiesView() {
   const w = world.value;
@@ -21,8 +21,8 @@ export function AllCitiesView() {
   const t = allCitiesTotals();
   const split = t.modes?.split ?? null, f = t.money;
   // the city view's Lines, over every city: lines with a stop at a station in one of them
-  const built = builtCities(), byId = stationsById(w);
-  const lines = listedLines(w).filter((l) => l.stops.some((s) => { const st = byId.get(s); return !!st && st.built && built.has(stationZone(st)!); })).length;
+  const built = builtCities(), byId = stopsById(w);
+  const lines = w.save.lines.filter((l) => l.stops.some((s) => { const st = byId.get(s); return !!st && st.built && built.has(stationZone(st)!); })).length;
   return (
     <>
       <div class="title">

@@ -6,7 +6,7 @@
 // Prints PASS or FAIL lines and exits 1 on failure; pictures in artifacts/trainworld/profit/. A few minutes
 // (the real save's demand solve, DEMAND_WORKERS workers, 2 by default).
 import { mkdirSync, readFileSync } from 'node:fs';
-import { ARTIFACTS, REAL_SAVE, collectErrors, demandFinal, importSave, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, REAL_SAVE, collectErrors, demandFinal, importSave, launchChrome } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6195/';
 const WORKERS = process.env.DEMAND_WORKERS ?? 2;
@@ -20,7 +20,7 @@ const errors = [];
 try {
   const page = await ctx.newPage();
   collectErrors(page, errors);
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=${WORKERS}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=${WORKERS}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.moneyState?.value, undefined, { timeout: 180000 });
   await importSave(page, readFileSync(REAL_SAVE));
   await page.waitForFunction(() => window.tw.client.lastLoad?.from === 'file' && window.tw.world.value.save.lines.length > 0, undefined, { timeout: 180000 });
@@ -58,7 +58,7 @@ try {
       lines++;
     }
     let stretchProfit = 0, bare = 0, losing = 0, n = 0;
-    for (const s of new Set(sm.stretchOf.values())) {
+    for (const s of sm.stretches) {
       stretchProfit += s.fares - s.running - s.upkeep;
       if (s.bare) bare += s.upkeep;
       if (s.fares - s.running - s.upkeep < 0) losing++;

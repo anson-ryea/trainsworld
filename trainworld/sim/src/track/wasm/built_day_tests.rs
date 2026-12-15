@@ -3,19 +3,16 @@
 use super::*;
 use crate::track::bus::{BusRoute, K_CORNER};
 use crate::track::net::DAY_UNKNOWN;
-
-fn api() -> TrackApi {
-    TrackApi::new(-73.985, 40.758, true)
-}
+use crate::track::wasm::test_util::api_bare as api;
 
 fn joint(a: &mut TrackApi, x: f64) -> u32 {
     let id = a.w.net.alloc_node();
-    a.w.apply(Op::Node { id, data: Some(NodeData { x, y: 0.0, level: 0, flying: false }) }).unwrap();
+    a.w.apply(Op::Node { id, data: Some(NodeData { x, y: 0.0, level: Lv::of(0), flying: false }) }).unwrap();
     id
 }
 
 fn piece(a: u32, b: u32, built: bool) -> EdgeData {
-    EdgeData { a, b, tracks: 2, pis: vec![], built, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }
+    EdgeData { a, b, tracks: crate::track::tracks::Tracks::new(2), pis: vec![], built, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }
 }
 
 fn built_edge(a: &mut TrackApi, from: u32, to: u32) -> u32 {
@@ -25,11 +22,11 @@ fn built_edge(a: &mut TrackApi, from: u32, to: u32) -> u32 {
 }
 
 fn station(name: &str, built: bool) -> StationData {
-    StationData { platform: 200, name: name.into(), named: false, built, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None }
+    StationData { platform: 200, name: name.into(), named: false, built, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None }
 }
 
-fn plain_line(stops: Vec<u32>, path: Vec<u32>) -> LineData {
-    LineData { rows: 0, x: Default::default(), name: "L".into(), symbol: String::new(), colour: 0, stops, path, tph: [0.0; 3], trains: Some([0; 3]), auto: None, dwell_s: 30.0, turnaround_s: 120.0, cars: 0, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, hand: false, one_way: false, limit: 0, twin: Default::default(), weekend: Default::default(), ones: vec![], only: vec![], fare_dist: false }
+fn plain_line(stops: Vec<u32>, path: Vec<crate::track::net::PathEntry>) -> LineData {
+    LineData { rows: 0, x: Default::default(), name: "L".into(), symbol: String::new(), colour: 0, stops, path, tph: [0.0; 3], trains: Some([0; 3]), auto: None, dwell_s: 30.0, turnaround_s: 120.0, cars: 0, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, one_way: false, loop_kind: crate::track::net::LoopKind::None, limit: 0, weekend: Default::default(), only: vec![], fare_dist: false, exact: false, runs: [vec![], vec![]], vias: vec![], legacy_ends: vec![], xo_drops: vec![], back: None }
 }
 
 /// Two built stations, an edge between them and a line over it, all built on day 5.
@@ -41,7 +38,8 @@ fn dated() -> (TrackApi, u32, u32) {
     a.w.apply(Op::Station { node: p, data: Some(station("P", true)) }).unwrap();
     a.w.apply(Op::Station { node: q, data: Some(station("Q", true)) }).unwrap();
     let l = a.w.net.alloc_line();
-    a.w.apply(Op::Line { id: l, data: Some(plain_line(vec![p, q], vec![e << 1])) }).unwrap();
+    let d = plain_line(vec![p, q], vec![a.w.net.entry_for(e, 0)]);
+    crate::track::tests::edit_line(&mut a.w, l, d).unwrap();
     (a, e, l)
 }
 
@@ -64,7 +62,7 @@ fn a_redrawn_or_upgraded_edge_keeps_its_day() {
     let (mut a, e, _) = dated();
     a.set_game_day(20);
     let mut d = a.w.net.edge_data(e).unwrap();
-    d.tracks = 1;
+    d.limit = 80;
     d.day = 0; // a fresh description of track that already exists
     a.w.apply(Op::Edge { id: e, data: Some(d) }).unwrap();
     assert_eq!(a.edge_built_days()[e as usize], 5);
@@ -72,7 +70,9 @@ fn a_redrawn_or_upgraded_edge_keeps_its_day() {
 
 #[test]
 fn splitting_keeps_the_earlier_day_and_undo_and_redo_restore_it() {
-    let (mut a, e, _) = dated();
+    let (mut a, _, _) = dated();
+    // (the line's turnbacks cut the ends off: the middle piece, long enough to split at 800 m)
+    let e = (0..a.w.net.edge_count() as u32).filter(|&k| a.w.net.edge_ok(k)).max_by(|&p, &q| a.w.net.edge_len[p as usize].total_cmp(&a.w.net.edge_len[q as usize])).unwrap();
     a.set_game_day(9);
     let (node, new_edge) = (a.w.net.alloc_node(), a.w.net.alloc_edge());
     a.w.apply(Op::Split { edge: e, s: 800.0, node, new_edge }).unwrap();
@@ -113,7 +113,7 @@ fn joining_pieces_keeps_the_earliest_day() {
     let late = built_edge(&mut a, p, m);
     a.set_game_day(4);
     let early = built_edge(&mut a, m, q);
-    let (ops, _) = a.unjoin_near(late, 500.0, 2000.0).expect("a plain joint to join across");
+    let (ops, _) = a.w.unjoin_near(late, 500.0, 2000.0).expect("a plain joint to join across");
     a.set_game_day(50);
     a.w.apply(Op::Batch(ops)).unwrap();
     assert_eq!(a.edge_built_days()[late as usize], 4, "the joined piece is as old as its oldest part");
@@ -157,12 +157,21 @@ fn a_game_with_no_recorded_day_saves_as_an_older_game_did() {
 #[test]
 fn an_older_save_reads_as_built_before_recording() {
     let (mut a, e, l) = dated();
-    a.w.net.edge_day[e as usize] = DAY_UNKNOWN;
+    // (every built piece, the line's turnbacks too)
+    for d in a.w.net.edge_day.iter_mut().filter(|d| **d > 0) {
+        *d = DAY_UNKNOWN;
+    }
     let id = a.w.net.alloc_edge();
     let far = joint(&mut a, 3000.0);
-    a.w.apply(Op::Edge { id, data: Some(piece(a.w.net.edge_b[e as usize], far, false)) }).unwrap();
+    // (on from Q, the station end: `e`'s own end is now a turnback's joint)
+    let q = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && a.w.net.is_station(n) && a.w.net.node_x[n as usize] > 1000.0).unwrap();
+    a.w.apply(Op::Edge { id, data: Some(piece(q, far, false)) }).unwrap();
     // stamped nothing: every built element unknown, as a save from before this build
-    a.w.net.node_day.iter_mut().for_each(|d| *d = if *d > 0 { DAY_UNKNOWN } else { 0 });
+    for n in 0..a.w.net.node_count() as u32 {
+        if let Some(s) = a.w.net.station_mut(n) {
+            s.day = if s.day > 0 { DAY_UNKNOWN } else { 0 };
+        }
+    }
     a.w.net.line_day[l as usize] = DAY_UNKNOWN;
     let bytes = save::encode(&a.w.net);
     assert!(!bytes.windows(4).any(|w| w == b"LBD1"));
@@ -171,7 +180,7 @@ fn an_older_save_reads_as_built_before_recording() {
     assert_eq!(net.edge_day[e as usize], DAY_UNKNOWN);
     assert_eq!(net.edge_day[id as usize], 0, "a blueprint has no day");
     assert_eq!(net.line_day[l as usize], DAY_UNKNOWN);
-    assert!(net.node_day.contains(&DAY_UNKNOWN));
+    assert!(net.station_days().contains(&DAY_UNKNOWN));
 }
 
 #[test]
@@ -183,7 +192,7 @@ fn days_survive_a_round_trip() {
     assert_eq!(unread, 0);
     assert_eq!(net.edge_day[e as usize], a.w.net.edge_day[e as usize]);
     assert_eq!(net.line_day[l as usize], a.w.net.line_day[l as usize]);
-    assert_eq!(net.node_day, a.w.net.node_day);
+    assert_eq!(net.station_days(), a.w.net.station_days());
     assert_eq!(save::encode(&net), bytes, "and writes back the same bytes");
 }
 
@@ -192,13 +201,13 @@ fn a_damaged_day_block_loses_only_the_days() {
     let (a, e, _) = dated();
     let bytes = save::encode(&a.w.net);
     let at = bytes.windows(4).position(|w| w == b"LBD1").unwrap();
-    for cut in at + 4..bytes.len() {
+    for cut in at + 4..save::bare_end(&bytes) {
         let (net, unread) = save::decode_read(&bytes[..cut]).unwrap_or_else(|m| panic!("cut {cut}: {m}"));
         assert_eq!(unread, 0, "cut {cut}");
         assert_eq!(net.edge_day[e as usize], DAY_UNKNOWN, "cut {cut}");
     }
     // any single byte changed in the block loads, whatever the days then say
-    for i in at + 4..bytes.len() {
+    for i in at + 4..save::bare_end(&bytes) {
         for x in [1u8, 0x7f, 0x80, 0xff] {
             let mut b = bytes.clone();
             b[i] ^= x;

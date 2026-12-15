@@ -12,6 +12,7 @@
                                                 # --left for lon, tyo, sdj (their metros keep left, T-3297)
     python pipeline/realnet.py gamesave <city>  # the `realsave` output as a game file, <city>_real.save
     python pipeline/realnet.py ship [city ...]   # the game files a sandbox starts from -> data/packs/real/<id>.save (T-731); the cities named, else all
+    python pipeline/realnet.py resave [city ...] # the shipped game files in this build's format -> $REALNET_OUT, for ship (T-3958)
 
 geom, route and gamesave write to $REALNET_OUT when set (else data/work/realnet) and read each
 other's files there first, so a rebuild can be staged while something else owns data/.
@@ -304,8 +305,8 @@ def boundary(pack="nyc"):
     g = json.load(open(os.path.join(PACKS, pack + ".boundary.geojson")))
     geoms = [shape(f["geometry"]) for f in g["features"]] if "features" in g else [shape(g)]
     geoms = [x if x.is_valid else x.buffer(0) for x in geoms]  # London's has a self-touching ring
-    from shapely import union_all
-    return union_all(geoms).buffer(0.01)  # ~1 km in degrees
+    from geom import unite
+    return unite(geoms).buffer(0.01)  # ~1 km in degrees
 
 
 def read(folder, name, **kw):
@@ -744,11 +745,11 @@ def cmd_net(city=None):
     merge_m = cfg.get("merge_m", MERGE_M)
     from shapely import prepared
     from shapely.geometry import Point
+    from geom import unite
     # `boundary`: False keeps every station; a list of packs keeps those within `boundary_km` of any
     bb = cfg.get("boundary", True)
     if isinstance(bb, list):
-        from shapely import union_all
-        bnd = prepared.prep(union_all([boundary(p).buffer(cfg.get("boundary_km", 0) / 111.0) for p in bb]))
+        bnd = prepared.prep(unite([boundary(p).buffer(cfg.get("boundary_km", 0) / 111.0) for p in bb]))
     else:
         bnd = prepared.prep(boundary(cfg["pack"])) if bb else None
 
@@ -1158,6 +1159,7 @@ def assign_levels(lines):
     (each line has its own track here; a same-level crossing would be a flat crossing). Returns
     the levels, the crossing line pairs and the crossing points left on one level."""
     from shapely import STRtree
+    from geom import overlay
     geoms = line_geoms(lines)
     tree = STRtree(geoms)
     cross = defaultdict(int)
@@ -1166,7 +1168,7 @@ def assign_levels(lines):
             j = int(j)
             if j <= i:
                 continue
-            x = g.intersection(geoms[j])
+            x = overlay(g, "intersection", geoms[j])
             n = len(getattr(x, "geoms", [x])) if not x.is_empty else 0
             if n:
                 cross[(i, j)] = n
@@ -1222,15 +1224,19 @@ def cmd_route():
     out, n_hops, n_real, why = [], 0, 0, Counter()
     for l, g in zip(net["lines"], geo):
         nodes = [np.array(p) for p in g["nodes"]]
-        fams = [f for f in (graph.family_near(p, ROUTE_R) for p in nodes) if f is not None]
-        fam = Counter(fams).most_common(1)[0][0] if fams else (1 if l.get("kind") == "metro" else 0)
+        if l.get("kind") == "tram":
+            fam = 2
+        else:
+            fams = [f for f in (graph.family_near(p, ROUTE_R) for p in nodes) if f is not None]
+            fam = Counter(fams).most_common(1)[0][0] if fams else (1 if l.get("kind") == "metro" else 0)
         hops, snaps = [], []
         for k in range(len(nodes) - 1):
             a, b = nodes[k], nodes[k + 1]
             n_hops += 1
             r = graph.route(a, b, ROUTE_R, fam)
             if r is None or len(r[0]) < 2:
-                why["no track near a station" if not (graph.candidates(a, ROUTE_R) and graph.candidates(b, ROUTE_R)) else "no route"] += 1
+                allow_tram = fam == 2
+                why["no track near a station" if not (graph.candidates(a, ROUTE_R, allow_tram=allow_tram) and graph.candidates(b, ROUTE_R, allow_tram=allow_tram)) else "no route"] += 1
                 r = None
             elif length(r[0]) > ROUTE_SLACK * np.hypot(*(b - a)) + ROUTE_SLACK_M:
                 why["detour"] += 1
@@ -1284,6 +1290,7 @@ def spread(lines):
     Only routed hops and the stations beside them move."""
     from shapely import STRtree
     from shapely.geometry import LineString
+    from geom import overlay
     geoms = line_geoms([{"nodes": l["nodes"], "hops": [h if h is not None else [] for h in l["hops"]]} for l in lines])
     near = [g.buffer(SLOT_NEAR) for g in geoms]
     tree = STRtree(geoms)
@@ -1292,7 +1299,7 @@ def spread(lines):
         for j in tree.query(b):
             j = int(j)
             if j != i:
-                shared[(i, j)] += geoms[j].intersection(b).length
+                shared[(i, j)] += overlay(geoms[j], "intersection", b).length
     nbr = defaultdict(list)
     for (i, j), s in shared.items():
         if s > 0:
@@ -1350,12 +1357,19 @@ def cmd_colours():
     print(f"{city}: {sum(1 for c in cols if c)} of {len(cols)} lines have a real colour ({len(set(c for c in cols if c))} different) -> {p}")
 
 
+def _game_bytes(header, track, level):
+    import struct
+    # The encoder may be a different build from the tree wrapping its output.
+    header["level"] = level
+    hj = json.dumps(header).encode()
+    return b"TWG1" + struct.pack("<I", len(hj)) + hj + track
+
+
 def cmd_gamesave():
     """Wrap the track save (`realsave` bin) as a game file the app's "Load a file" reads (T-029's
     format: gzip of "TWG1", u32 header length, JSON header, the track save): day 1 07:00, $6B, the fleet the
     lines need, the starting fares."""
     import gzip
-    import struct
     city = sys.argv[2] if len(sys.argv) > 2 else "nyc"
     track = open(out_or_work(f"{city}_real.twt2"), "rb").read()
     tj = json.load(open(out_or_work(f"{city}_real_track.json"), encoding="utf-8"))
@@ -1364,22 +1378,29 @@ def cmd_gamesave():
     reg = json.load(open(os.path.join(ROOT, "app", "src", "game", "registry.json"), encoding="utf-8"))
     header = {"game": "anitabuilder", "format": 1, "city": reg["cities"][0]["id"], "clock": 86400 + 7 * 3600, "cash": 6000.0,
               "fleet": int(tj["fleet"]), "fares": {"base": 1.5, "perKm": 0.1}, "ledger": []}
+    if int(tj.get("fleet_fast", 0)):
+        header["fleetFast"] = int(tj["fleet_fast"])
+    if int(tj.get("fleet_tram", 0)):
+        header["fleetTram"] = int(tj["fleet_tram"])
     cfg = CITIES.get(city, {})
     header.update(cfg.get("save_header", {}))
-    # lines with their whole trains set (T-1625): the cars they need, ordinary and high-speed apart
+    # lines with their whole trains set (T-1625): the cars they need, ordinary, high-speed and tram apart
     net = json.load(open(cfg["out"], encoding="utf-8")) if cfg.get("out") and os.path.exists(cfg["out"]) else {"lines": []}
     if any("trains" in l for l in net["lines"]):
-        need = {False: 0, True: 0}
+        need = {"rail": 0, "fast": 0, "tram": 0}
         for l in net["lines"]:
-            need[bool(l.get("fast"))] += max(l["trains"]) * l["cars"]
-        header["fleet"], header["fleetFast"] = need[False], need[True]
-    hj = json.dumps(header).encode()
-    raw = b"TWG1" + struct.pack("<I", len(hj)) + hj + track
+            k = "tram" if l.get("kind") == "tram" else ("fast" if l.get("fast") else "rail")
+            need[k] += max(l["trains"]) * l["cars"]
+        header["fleet"], header["fleetFast"] = need["rail"], need["fast"]
+        if need["tram"]:
+            header["fleetTram"] = need["tram"]
+    raw = _game_bytes(header, track, tj["level"])
     # T-1303: New York's too goes beside the others; T-007-real-nyc.save is the smoke test's own copy
     p = os.path.join(OUT, f"{city}_real.save")
     with open(p, "wb") as f:
         f.write(gzip.compress(raw, mtime=0))
-    print(f"{len(raw):,} bytes raw, {os.path.getsize(p):,} gzipped, fleet {header['fleet']:,} cars -> {p}")
+    tram_note = f", {header['fleetTram']:,} tram cars" if header.get("fleetTram") else ""
+    print(f"{len(raw):,} bytes raw, {os.path.getsize(p):,} gzipped, fleet {header['fleet']:,} cars{tram_note} -> {p}")
 
 
 # T-731: the cities a sandbox can start from their real network (the app's list, game/realNetworks.json,
@@ -1421,6 +1442,7 @@ def cmd_ship():
     registry entry there, which the app refuses)."""
     import gzip
     import struct
+    import shared_lock
     reg = json.load(open(os.path.join(ROOT, "app", "src", "game", "registry.json"), encoding="utf-8"))
     out = os.path.join(ROOT, "data", "packs", "real")
     os.makedirs(out, exist_ok=True)
@@ -1436,8 +1458,38 @@ def cmd_ship():
         # a new file, not a rewrite: data/frozen/ holds hard links to the old one (T-1751)
         with open(p + ".new", "wb") as f:
             f.write(gzip.compress(b"TWG1" + struct.pack("<I", len(hj)) + hj + raw[8 + n:], mtime=0))
-        os.replace(p + ".new", p)
+        shared_lock.replace_atomic(p + ".new", p)
         print(f"{city}: {os.path.getsize(p):,} bytes -> {p}")
+
+
+def cmd_resave():
+    """T-3958: each shipped city's game file with its network loaded as the game loads it and saved again in this
+    build's format (the `realsave` bin's `--resave`), updating only the header level -> $REALNET_OUT/<city>_real.save, for
+    `ship`. Keeps the start's settled rates, so it loads settled; for a format change, where a rebuild from the
+    sources would also take in whatever changed in them since."""
+    import gzip
+    import struct
+    import subprocess
+    import tempfile
+    import shared_lock
+    import simbin
+    exe = os.environ.get("REALSAVE_EXE") or simbin.exe(ROOT, "realsave", features="demand,track-api")
+    src = os.path.join(ROOT, "data", "packs", "real")
+    os.makedirs(OUT, exist_ok=True)
+    for city in sys.argv[2:] or SHIPPED:
+        assert city in SHIPPED, f"{city} is not a shipped real network"
+        raw = gzip.decompress(open(os.path.join(src, f"{city}.save"), "rb").read())
+        n = struct.unpack("<I", raw[4:8])[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = os.path.join(tmp, "old.twt"), os.path.join(tmp, "new.twt")
+            open(a, "wb").write(raw[8 + n:])
+            level = subprocess.check_output([str(exe), "--resave", a, b], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            track = open(b, "rb").read()
+        p = os.path.join(OUT, f"{city}_real.save")
+        with open(p + ".new", "wb") as f:
+            f.write(gzip.compress(_game_bytes(json.loads(raw[8:8 + n]), track, int(level)), mtime=0))
+        shared_lock.replace_atomic(p + ".new", p)
+        print(f"{city}: {raw[8 + n:8 + n + 4].decode()} -> {track[:4].decode()}, {os.path.getsize(p):,} bytes -> {p}")
 
 
 OVERPASS = "https://overpass-api.de/api/interpreter"
@@ -1479,4 +1531,4 @@ if __name__ == "__main__":
         import realcorridors
         sys.exit(realcorridors.build(sys.argv[2], OUT))
     {"net": cmd_net, "fetch-osm": cmd_fetch_osm, "counties": cmd_counties, "targets": cmd_targets, "geom": cmd_geom, "route": cmd_route, "colours": cmd_colours,
-     "gamesave": cmd_gamesave, "ship": cmd_ship}[cmd]()
+     "gamesave": cmd_gamesave, "ship": cmd_ship, "resave": cmd_resave}[cmd]()

@@ -15,13 +15,14 @@
 
 import { effect } from "@preact/signals";
 import type { Map as MlMap } from "maplibre-gl";
-import { pulsesBetween, QUEUE_STRIDE, stoppedAt, tripLoad, waitingAt, type BoardHour } from "../game/boarding";
+import { boardedBy, QUEUE_STRIDE, stoppedAt, tripLoad, waitingAt, type BoardHour } from "../game/boarding";
 import { clock } from "../game/clock";
 import { display } from "../game/ui";
 import type { LineInput, StationInput } from "../game/types";
 import { world } from "../game/world";
 import { Faces, type Mood, type PlatformSpot } from "./faces";
-import { lineAt, platformShapeAt, profileS, stationIndexOf, type NetworkBuffers } from "./network";
+import { lineAt, platformShapeAt, profileS, stationIndexOf } from "./networkEval";
+import type { NetworkBuffers } from "./networkTypes";
 import { toLngLat } from "./geo";
 import type { Overlay } from "./overlay";
 import { platformPoints, STATION_BOX_ZOOM } from "./stationGeometry";
@@ -30,6 +31,7 @@ import { stationZone } from "../game/listScope";
 import { moneyState } from "../game/money";
 import { zonesLoaded } from "../game/zones";
 import { profileLine, profileRun } from "./profiles";
+import { hidden, stationOff } from "./visibility";
 
 /** Samples a second. */
 const SAMPLE_MS = 125;
@@ -79,7 +81,7 @@ export function boardedAt(b: BoardHour, q: number, t: number): { boarded: number
   // the crowd just before it stopped (T-1123: it boards as the train stops)
   const stop = e < end ? Math.min(t, stoppedAt(b, e)) : t;
   const waiting = waitingAt(b, q, stop - 1e-3);
-  const boarded = e < end ? Math.max(0, waiting + Q[o + 4] * Math.max(0, E[e * 2] - stop) + pulsesBetween(b, q, stop, E[e * 2]) - E[e * 2 + 1]) : 0;
+  const boarded = e < end ? boardedBy(b, q, e) : 0;
   const p = e - 1;
   if (p < first) return { boarded, waited: 0, left: 0 };
   const gap = Math.max(0, stop - E[p * 2]), left = E[p * 2 + 1];
@@ -189,13 +191,15 @@ export function startStationLife(map: MlMap, overlay: Overlay, post: (notes: Rec
     const bounds = map.getBounds();
     const west = bounds.getWest(), east = bounds.getEast(), south = bounds.getSouth(), north = bounds.getNorth();
     const inView = new Map<string, StationInput>();
+    // T-4400: nothing at a station the player hid, or from a line they hid
+    const offs = !!(hidden.levels || hidden.modes);
     for (const s of w.save.stations) {
-      if (s.built && s.lng >= west && s.lng <= east && s.lat >= south && s.lat <= north) inView.set(s.id, s);
+      if (s.built && s.lng >= west && s.lng <= east && s.lat >= south && s.lat <= north && !(offs && stationOff(s.id))) inView.set(s.id, s);
     }
     if (!inView.size) return;
     const lines = new Map<string, VisLine>();
     for (const l of w.save.lines) {
-      if (w.lineStats[l.id]?.bus || !(l.stops.some((id) => inView.has(id)) || w.lineStats[l.id]?.backStops?.some((id) => inView.has(id)))) continue; // a bus uses no platform (T-1464)
+      if (w.lineStats[l.id]?.bus || hidden.lines.has(Number(l.id)) || !(l.stops.some((id) => inView.has(id)) || w.lineStats[l.id]?.backStops?.some((id) => inView.has(id)))) continue; // a bus uses no platform (T-1464)
       const run0: { k: number; s: StationInput }[] = [], run1: { k: number; s: StationInput }[] = [];
       // T-3348: the return run stops at its own platforms where they differ
       const back = w.lineStats[l.id]?.backStops;
@@ -212,12 +216,13 @@ export function startStationLife(map: MlMap, overlay: Overlay, post: (notes: Rec
     const speed = clock.speed.peek();
     for (let i = 0; i < r.tripCount; i++) {
       const profile = trips[i * 2];
-      const vl = lines.get(String(profileLine(profile)));
+      const owner = profileLine(profile);
+      const vl = lines.get(String(owner));
       if (!vl) continue;
       const dep = trips[i * 2 + 1] + epoch, tau = now - dep;
       if (tau < 0) continue;
-      const run = profileRun(profile);
-      const S = w.lineStats[vl.line.id]?.stopS[run];
+      const run = profileRun(profile), lst = w.lineStats[vl.line.id];
+      const S = lst?.stopS?.[run];
       if (!S) continue;
       const sNow = profileS(net, profile, tau), sPrev = profileS(net, profile, Math.max(0, prev - dep));
       if (sNow <= sPrev) continue;

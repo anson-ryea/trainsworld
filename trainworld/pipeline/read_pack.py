@@ -8,24 +8,26 @@ Written separately from build_city.py (no shared code) so it tests the format, n
 import os
 os.environ.setdefault("OMP_NUM_THREADS", "2")
 
-import json
 import math
 import sys
 
 import h3
 import numpy as np
 
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import shared_lock  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKS = os.path.join(ROOT, "data", "packs")
 DTYPES = {"u64": "<u8", "f32": "<f4", "u32": "<u4", "i32": "<i4", "f64": "<f8", "u16": "<u2", "u8": "u1"}
 R_EARTH = 6371008.8
+SOLVE_ERROR_MAX = 0.005  # intercity.SETTLED, kept here as this reader shares no code with the writers
 
 
 def load_pack(city, packs=PACKS):
-    with open(os.path.join(packs, f"{city}.json"), encoding="utf-8") as f:  # the sim writes raw UTF-8 (T-768)
-        header = json.load(f)
-    with open(os.path.join(packs, f"{city}.bin"), "rb") as f:
-        buf = f.read()
+    header = shared_lock.read_json(os.path.join(packs, f"{city}.json"))  # the sim writes raw UTF-8 (T-768)
+    buf = shared_lock.read_bytes(os.path.join(packs, f"{city}.bin"))
     arrays = {}
     for a in header["arrays"]:
         if a["dtype"] not in DTYPES:
@@ -134,10 +136,15 @@ def check_gravity(header, a):
     # take `fill` of their jobs, one at the high edge no more, one at the low edge no less
     pull = g.get("pull")
     inside = low = zjobs > 0
+    err = float(g.get("max_error", 0.0))
+    assert math.isfinite(err) and err >= 0, f"max_error {err}"
+    # the solve's recorded error widens the checks below, but never past what a joint solve may merge with
+    # (intercity.SETTLED, T-5913), so a large one cannot hide a broken pack
+    err = min(err, SOLVE_ERROR_MAX)
     if pull:
         lo, hi = pull["band"]
         fill = pull["fill"]
-        eps = 1e-4 + 2 * g.get("max_error", 0.0)
+        eps = 1e-4 + 2 * err
         pi = np.where(zjobs > 0, col / np.maximum(zjobs, 1e-300), 0.0)
         low, high = (zjobs > 0) & (pi <= lo * (1 + eps)), (zjobs > 0) & (pi >= hi * (1 - eps))
         assert not ((zjobs > 0) & ((pi < lo * (1 - eps)) | (pi > hi * (1 + eps)))).any(), "a column's pull outside its band"
@@ -147,7 +154,8 @@ def check_gravity(header, a):
         # rows' and columns' sums here, and never more than its workers and jobs (T-1000: its fill
         # of its jobs, any number held at the low edge)
         kept_h, kept_w = a["zone_home"].astype(np.float64), a["zone_work"].astype(np.float64)
-        wmax = zjobs * max(1.0, pull["fill"] if pull else 1.0) * 1.002 + 1e-3
+        # rows come out exact; columns off by up to the solve's error, as the band check allows (T-5913)
+        wmax = zjobs * max(1.0, pull["fill"] if pull else 1.0) * (1 + max(0.002, 2 * err)) + 1e-3
         assert (kept_h <= workers * 1.002 + 1e-3).all() and ((kept_w <= wmax) | (pull is not None) & low).all(), "a zone keeps more than it has"
         workers, zjobs = kept_h, kept_w
         inside = zjobs > 0

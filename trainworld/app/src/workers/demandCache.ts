@@ -10,15 +10,18 @@
 // The key: a SHA-256 of the network demand reads (the canonical form below), the SHA-256 of every
 // pack the solve covered and the market's, the demand code's version (DEMAND_KEY, T-3926), the worker
 // count (sums are added in worker order) and the perfOff flags. Any other difference means no cache, never a
-// wrong one. T-4202: a result whose key differs only in the demand code's version or the worker count (an
-// update, the same network, zones and packs) stands in while this build solves: shown as the cache is, its
-// figures replaced by the fresh final (`standsIn`).
+// wrong one. T-4202, T-4586, T-5453: a result of the same network whose key differs otherwise than in its layout or
+// flags (an update, a country run, a city pack rebuilt, other zones or levels) stands in while this build solves:
+// shown as the cache is, without bubbles whose pack changed, its figures replaced by the fresh final (`noStandIn`).
+// T-5453: so does a provisional result (`standIn`), the figures on screen kept under an edited network.
 
 import type { CityId } from "../game/cities";
-import type { CorridorRows, DayDemand, DemandView, IntercityDemand, LineDemand, PurposeDemand, StationDemand } from "../game/demand";
+import { cityFareScales } from "../game/fareDefault";
+import type { CorridorBook, CorridorRows, DayDemand, DemandView, IntercityDemand, LineDemand, PurposeDemand, StationDemand } from "../game/demand";
 import type { DemandDay } from "../game/days";
 import type { PurposeKey } from "../game/purposes";
 import type { ModeSplit } from "../game/types";
+import type { NetDigest } from "./netDigest";
 import type { NetworkSnapshot } from "./protocol";
 
 declare const __TW_BUILD__: string | undefined;
@@ -28,7 +31,9 @@ declare const __TW_DEMAND__: string | undefined;
 /** T-3926: the demand code's version, set by vite.config.ts: in a build a hash of every source and data file the
  * demand side runs (the same in every build of the same demand code), on the dev server new at each start. */
 export const DEMAND_KEY = typeof __TW_DEMAND__ === "string" ? __TW_DEMAND__ : "unknown";
-export const CACHE_FORMAT = 13; // raise when the cached result's layout changes (T-4202: an older demand code's result is read as a stand-in)
+export const CACHE_FORMAT = 14; // raise when the cached result's layout changes (T-4202: an older demand code's result is read as a stand-in)
+/** A market pack's item in a key's `packs` (demandClient's), before the zone's id. */
+export const MARKET = "market:";
 /** The view version a cached result is shown under: no solve has it, so the workers answer no
  * question about it (a click waits for the fresh solve). */
 export const CACHE_VERSION = 0;
@@ -65,25 +70,37 @@ export interface StoredDemand extends CacheKey { at: number; round: number; days
    * and the built zones'), so a cached result shows them before any worker holds the market */
   rows?: { place: number; rows: CorridorRows }[];
   /** T-2188: the figures are a city edit's local results, not a whole solve's: a load schedules the quiet refresh */
-  local?: true }
+  local?: true;
+  /** T-4585: the network's digest (netDigest.ts), kept beside the result too (saveFile.ts `readDemandNet`) for the diagnostics */
+  net?: NetDigest;
+  /** T-5453: the figures on screen kept under an edited network before its final landed: never an exact hit */
+  standIn?: true }
 /** T-1539: the network a load of a save works out, when this result is that network's: `save` the
- * clock worker's key of the save's network inputs (`saveNetKey`), `snapshot` the network it sent */
-export interface CacheAhead { save: string; snapshot: NetworkSnapshot }
+ * clock worker's key of the save's network inputs (`saveNetKey`), `snapshot` the network it sent, `build` the app
+ * build that sent it (T-5453) */
+export interface CacheAhead { save: string; snapshot: NetworkSnapshot; build?: string }
 
-/** T-1539: a key of what a save's network snapshot is made from: its track bytes (ids dense), the
- * header fields the snapshot reads, and the app build (T-3926: the clock worker that works the snapshot
- * out is not in DEMAND_KEY, so another build's stored snapshot may not be this build's). Equal keys give
- * the same snapshot. */
-export async function saveNetKey(track: Uint8Array, h: { city?: string; fares?: unknown; fleet?: number; fleetFast?: number; fleetBus?: number; mode?: string }): Promise<string> {
+/**
+ * T-1539: a key of what a save's network snapshot is made from: its track bytes (ids dense) and the header fields the
+ * snapshot reads. T-5453: not the app build, so a release does not lose the lookup; another build's clock worker may
+ * work out another snapshot, which the network's arrival finds (`dropEarly`). So only an `ahead` of this build holds
+ * the demand workers' packs back through the network's load (`holdsAhead`): a dropped one would only have delayed them.
+ */
+export async function saveNetKey(track: Uint8Array, h: { city?: string; fares?: unknown; fleet?: number; fleetFast?: number; fleetBus?: number; mode?: string; borders?: Record<string, number> }): Promise<string> {
   // T-2679: the reference country changes no fare, so no key
   const { ref: _, ...fares } = (h.fares ?? {}) as { ref?: unknown };
-  const head = new TextEncoder().encode(JSON.stringify([h.city ?? "", h.fares ? fares : null, h.fleet ?? 0, h.fleetFast ?? 0, h.fleetBus ?? 0, h.mode ?? "normal", BUILD]));
+  // T-4617: a sandbox's border multipliers, which only a sandbox reads; none leaves the key as it was
+  const borders = h.mode === "sandbox" && h.borders ? Object.entries(h.borders).sort(([a], [b]) => (a < b ? -1 : 1)) : [];
+  const head = new TextEncoder().encode(JSON.stringify([h.city ?? "", h.fares ? fares : null, h.fleet ?? 0, h.fleetFast ?? 0, h.fleetBus ?? 0, h.mode ?? "normal", ...(borders.length ? [borders] : [])]));
   const net = withoutEras(track);
   const all = new Uint8Array(net.length + head.length);
   all.set(net);
   all.set(head, net.length);
   return sha256(all);
 }
+
+/** T-5453: a kept result found ahead of the network for save key `key` whose network this build worked out */
+export const holdsAhead = (stored: { ahead?: CacheAhead } | null | undefined, key: string, build = BUILD): boolean => stored?.ahead?.save === key && stored.ahead.build === build;
 
 /** T-2588: a save's network bytes without the eras tail (sim `split_eras`): the trains changing over
  * after an edit (T-1071), which only the drawing reads and which every autosave prunes as the clock
@@ -101,10 +118,12 @@ function withoutEras(track: Uint8Array): Uint8Array {
 interface Svc {
   frame: unknown;
   fare: unknown;
-  stations: { id: string; x: number; y: number; level?: number; complex?: number; upgrades?: number; fare?: number; street?: boolean }[];
-  lines: { id: string; stops: string[]; back?: string[]; tph: unknown; hopS: unknown; hopKm?: unknown; fast?: boolean; ferry?: boolean; boat?: number; brt?: boolean; catches?: unknown; tram?: boolean; fareDist?: boolean; passFares?: unknown; dwellS: unknown; wrapS?: number; cars: number; span?: unknown }[];
+  stations: { id: string; x: number; y: number; level?: number; complex?: number; upgrades?: number; fare?: number; street?: boolean; zone?: string }[];
+  lines: { id: string; stops: string[]; back?: string[]; tph: unknown; hopS: unknown; hopKm?: unknown; fast?: boolean; ferry?: boolean; boat?: number; brt?: boolean; catches?: unknown; tram?: boolean; fareDist?: boolean; passFares?: unknown; dwellS: unknown; wrapS?: number; cars: number; span?: unknown; gaps?: unknown; islands?: number[] }[];
   passages?: [string, string][];
   apart?: [string, string][];
+  /** T-4632: the border table, absent for none */
+  borders?: string;
 }
 
 /** T-3542: five periods' values (morning, midday, afternoon, evening, night) as the three rows they
@@ -121,7 +140,7 @@ function runsAsRows(v: unknown): unknown {
 
 /** The network as demand reads it with ids replaced by places (stations, lines) and complexes
  * numbered in order of first appearance; and the ids of each place now. */
-export function canonical(svc: Svc): { text: string; stationIds: string[]; lineIds: string[] } {
+export function canonical(svc: Svc): Ids & { text: string } {
   const place = new Map(svc.stations.map((s, i) => [s.id, i]));
   const cx = new Map<number, number>();
   const stations = svc.stations.map((s) => {
@@ -131,16 +150,33 @@ export function canonical(svc: Svc): { text: string; stationIds: string[]; lineI
     if (s.level) return [s.x, s.y, c, s.upgrades ?? 0, s.fare ?? 0, s.level];
     return s.fare ?[s.x, s.y, c, s.upgrades ?? 0, s.fare] : s.upgrades ? [s.x, s.y, c, s.upgrades] : [s.x, s.y, c];
   });
-  // a circle's stand (T-798) and a service span (T-842) only where there is one, so other
+  // a circle's stand (T-798), a service span (T-842), shared stretches' gaps (T-4514) and island ids (T-3978) only where there is one, so other
   // networks keep their keys; T-3926: the way back's stations, the boat size, a busway and a bus's
   // catchment alike (the solve reads them, and the key no longer carries the clock worker's code)
-  const lines = svc.lines.map((l) => ({ stops: l.stops.map((s) => place.get(s) ?? -1), ...(l.back ? { back: l.back.map((s) => place.get(s) ?? -1) } : {}), tph: asRows(l.tph), hopS: runsAsRows(l.hopS), hopKm: l.hopKm ?? null, ...(l.fast ? { fast: true } : {}), ...(l.ferry ? { ferry: true } : {}), ...(l.boat !== undefined ? { boat: l.boat } : {}), ...(l.brt ? { brt: true } : {}), ...(l.catches ? { catches: l.catches } : {}), ...(l.tram ? { tram: true } : {}), ...(l.fareDist ? { fareDist: true } : {}), ...(l.passFares ? { passFares: l.passFares } : {}), dwellS: runsAsRows(l.dwellS), ...(l.wrapS ? { wrapS: l.wrapS } : {}), cars: l.cars, ...(l.span ? { span: l.span } : {}) }));
+  const isl = new Map<number, number>();
+  const normIsl = (a: number[]) => a.map((v) => (v ? (isl.has(v) ? isl.get(v)! : (isl.set(v, isl.size + 1), isl.size)) : 0));
+  const lines = svc.lines.map((l) => ({ stops: l.stops.map((s) => place.get(s) ?? -1), ...(l.back ? { back: l.back.map((s) => place.get(s) ?? -1) } : {}), tph: asRows(l.tph), hopS: runsAsRows(l.hopS), hopKm: l.hopKm ?? null, ...(l.fast ? { fast: true } : {}), ...(l.ferry ? { ferry: true } : {}), ...(l.boat !== undefined ? { boat: l.boat } : {}), ...(l.brt ? { brt: true } : {}), ...(l.catches ? { catches: l.catches } : {}), ...(l.tram ? { tram: true } : {}), ...(l.fareDist ? { fareDist: true } : {}), ...(l.passFares ? { passFares: l.passFares } : {}), dwellS: runsAsRows(l.dwellS), ...(l.wrapS ? { wrapS: l.wrapS } : {}), cars: l.cars, ...(l.span ? { span: l.span } : {}), ...(l.gaps ? { gaps: l.gaps } : {}), ...(l.islands ? { islands: normIsl(l.islands) } : {}) }));
   // passages (T-1281) only where there are any
   const passages = svc.passages?.length ? { passages: svc.passages.map(([a, b]) => [place.get(a) ?? -1, place.get(b) ?? -1]) } : {};
   // T-4048: the separated pairs alike
   const apart = svc.apart?.length ? { apart: svc.apart.map(([a, b]) => [place.get(a) ?? -1, place.get(b) ?? -1]) } : {};
-  return { text: JSON.stringify({ frame: svc.frame, fare: svc.fare, stations, lines, ...passages, ...apart }), stationIds: svc.stations.map((s) => s.id), lineIds: svc.lines.map((l) => l.id) };
+  // T-4617: a sandbox's border table alike (another table is other trips)
+  const borders = svc.borders ? { borders: svc.borders } : {};
+  // T-6525: station zones in the key only where stops' fare multiples are not all the same
+  let zones: { zones?: string[] } = {};
+  if (svc.stations.length > 1 && svc.fare && typeof svc.fare === "object") {
+    const f = svc.fare as Parameters<typeof cityFareScales>[1];
+    const m0 = cityFareScales(svc.stations[0].zone ?? null, f);
+    if (svc.stations.some((s) => { const m = cityFareScales(s.zone ?? null, f); return m.base !== m0.base || m.rate !== m0.rate; })) {
+      zones = { zones: svc.stations.map((s) => s.zone ?? "") };
+    }
+  }
+  return { text: JSON.stringify({ frame: svc.frame, fare: svc.fare, stations, lines, ...passages, ...apart, ...borders, ...zones }), stationIds: svc.stations.map((s) => s.id), lineIds: svc.lines.map((l) => l.id) };
 }
+
+/** The ids of each place in a network now. T-5453: `lineStops`, each line's stop count, for figures that may be of an
+ * earlier network (a provisional result's): a line's whose stops differ in number are left out. */
+export interface Ids { stationIds: string[]; lineIds: string[]; lineStops?: number[] }
 
 export async function sha256(data: BufferSource | string): Promise<string> {
   const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
@@ -159,29 +195,67 @@ export function sameKey(a: CacheKey, b: CacheKey): string | null {
   if (a.workers !== b.workers) return "workers";
   if (a.flags !== b.flags) return "flags";
   const ka = Object.keys(a.packs).sort(), kb = Object.keys(b.packs).sort();
-  if (ka.join() !== kb.join()) return "zones";
+  if (ka.join() !== kb.join()) return cityPart(a.packs).join() !== cityPart(b.packs).join() ? "zones" : "markets";
   for (const k of ka) if (a.packs[k] !== b.packs[k]) return "pack " + k;
   return null;
 }
 
-/** T-4202: a kept result whose key `a` differs from this build's `b` only in the demand code's version or the
- * worker count, so it can stand in (its layout, zones and packs the same) while this build solves the network. */
-export function standsIn(a: CacheKey, b: CacheKey): boolean {
-  return (a.demand !== b.demand || a.workers !== b.workers) && sameKey({ ...a, demand: b.demand, workers: b.workers }, b) === null;
+/** The zones' items of a key's packs, sorted: every pack but the market's. */
+const cityPart = (packs: Record<string, string>): string[] => Object.keys(packs).filter((k) => !k.startsWith(MARKET)).sort();
+
+/**
+ * T-4202, T-4586, T-5453: why the kept result with key `a` cannot stand in for this build's solve of the same network,
+ * key `b` (null: it can). Its layout and flags must be the same; the demand code's version, the worker count, the
+ * market, the zones, their city packs and their levels may differ. Lines and stations are stored by network place and
+ * zones by id, so they read in this build's; only the bubbles are in a pack's cell order (`keptModes`). Market places
+ * are never renumbered (the pipeline appends), so its corridors name this build's places.
+ */
+export function noStandIn(a: CacheKey, b: CacheKey): string | null {
+  if (a.format !== b.format) return "format";
+  if (a.flags !== b.flags) return "flags";
+  return null;
 }
 
-/** A final result's days as stored: `cities` the zones the solve covered (bare zones are left out;
- * they come from the aux worker again). */
-export function toStored(days: DayDemand[], cities: CityId[], ids: { stationIds: string[]; lineIds: string[] }): StoredDay[] {
+/** T-4202, T-5453: why the kept result `a` shows only as a stand-in for the solve with key `b` (the solve's final is
+ * written over it), null for the very result: a provisional one is never that. */
+export function standsIn(a: StoredDemand, b: CacheKey): string | null {
+  return sameKey(a, b) ?? (a.standIn ? "provisional" : null);
+}
+
+/** T-5453: `standsIn`, and a zone this solve covers that the kept result did not solve (`covered` of `need` zones kept)
+ * stands in too, so its final is written over it. */
+export const standsInNeed = (a: StoredDemand, b: CacheKey, covered: number, need: number): string | null => standsIn(a, b) ?? (covered !== need ? "zones" : null);
+
+/** T-5453: the kept bubbles, unless their zone's pack or level is not the solve's (its cells may be numbered otherwise). */
+export function keptModes(a: StoredDemand, b: CacheKey): StoredDemand["modes"] {
+  const m = a.modes;
+  return m && a.packs?.[m.city] !== undefined && a.packs[m.city] === b.packs[m.city] ? m : undefined;
+}
+
+/** T-5453: the zones a kept key's packs were solved coarse (T-1223). */
+export const coarseOf = (packs: Record<string, string>): CityId[] => cityPart(packs).filter((id) => packs[id].endsWith(":coarse"));
+
+/** A line's figures fit its stops now: `loads` per period is one per stretch of both runs (game/demand.ts `lineFiguresIn`). */
+const fits = (loads: Float32Array[], stops: number | undefined) => stops === undefined || (loads.length > 0 && stops >= 2 && loads.every((p) => p.length === 2 * (stops - 1)));
+
+/** A result's days as stored: `cities` the zones the solve covered (bare zones are left out; they come from the aux
+ * worker again). T-5453: figures shown under an earlier network than `ids` leave out the lines and stations it no
+ * longer has and the lines whose stops changed in number. */
+export function toStored(days: DayDemand[], cities: CityId[], ids: Ids): StoredDay[] {
   const st = new Map(ids.stationIds.map((id, i) => [id, i])), ln = new Map(ids.lineIds.map((id, i) => [id, i]));
-  const stations = (m: Map<string, StationDemand>): Stations => [...m].map(([id, s]) => s.transfers === undefined ? [st.get(id)!, s.boardings, s.alightings] : [st.get(id)!, s.boardings, s.alightings, s.transfers]);
+  const line = (id: string, loads: Float32Array[]) => { const i = ln.get(id); return i !== undefined && fits(loads, ids.lineStops?.[i]) ? i : undefined; };
+  const stations = (m: Map<string, StationDemand>): Stations => [...m].flatMap(([id, s]): Stations => {
+    const i = st.get(id);
+    if (i === undefined) return [];
+    return [s.transfers === undefined ? [i, s.boardings, s.alightings] : [i, s.boardings, s.alightings, s.transfers]];
+  });
   return days.map((d) => {
     const v = d.view!;
     const view: StoredView = {
       split: v.split, trainShareByPeriod: v.trainShareByPeriod, peakHourFactor: v.peakHourFactor, tripsPerDay: v.tripsPerDay, railTripsPerDay: v.railTripsPerDay,
-      lines: [...v.lines].map(([id, l]) => { const { estimate: _e, ...rest } = l; return [ln.get(id)!, rest]; }),
+      lines: [...v.lines].flatMap(([id, l]): StoredView["lines"] => { const i = line(id, l.loads); if (i === undefined) return []; const { estimate: _e, ...rest } = l; return [[i, rest]]; }),
       stations: stations(v.stations),
-      purposes: v.purposes && [...v.purposes].map(([k, p]) => [k, { lines: [...p.lines].map(([id, l]) => [ln.get(id)!, l]), stations: stations(p.stations) }]),
+      purposes: v.purposes && [...v.purposes].map(([k, p]) => [k, { lines: [...p.lines].flatMap(([id, l]) => { const i = line(id, l.loads); return i === undefined ? [] : [[i, l] as [number, typeof l]]; }), stations: stations(p.stations) }]),
     };
     const own: [CityId, CityFigures][] = [...d.cities].filter(([id]) => cities.includes(id)).map(([id, c]) => [id, { split: c.split, trainShareByPeriod: c.trainShareByPeriod, tripsPerDay: c.tripsPerDay, railTripsPerDay: c.railTripsPerDay }]);
     const intercity = d.intercity && (({ version: _v, ...rest }) => rest)(d.intercity);
@@ -189,20 +263,32 @@ export function toStored(days: DayDemand[], cities: CityId[], ids: { stationIds:
   });
 }
 
-/** The stored days as the page shows them, under `CACHE_VERSION`, with today's ids. */
-export function fromStored(stored: StoredDemand, ids: { stationIds: string[]; lineIds: string[] }): DayDemand[] {
-  const stations = (s: Stations) => new Map(s.map(([i, b, a, t]): [string, StationDemand] => [ids.stationIds[i], t === undefined ? { boardings: b, alightings: a } : { boardings: b, alightings: a, transfers: t }]));
+/** The stored days as the page shows them, under `CACHE_VERSION`, with today's ids. T-4586: a stand-in's corridor book
+ * made before places were added (`places` the market's now) reads none for them, not past its end. */
+export function fromStored(stored: StoredDemand, ids: Ids, places: number): DayDemand[] {
+  const grown = new Map<CorridorBook, CorridorBook>();
+  const pad = (a: Float64Array, n: number) => { const out = new Float64Array(n); out.set(a.subarray(0, n)); return out; };
+  const bookOf = (b: CorridorBook): CorridorBook => {
+    if (!b.key || b.totals.length >= 3 * places) return b;
+    let g = grown.get(b);
+    if (!g) grown.set(b, (g = { ...b, totals: pad(b.totals, 3 * places), own: pad(b.own, 2 * places), ...(b.apart ? { apart: pad(b.apart, places) } : {}) }));
+    return g;
+  };
+  // T-5453: a place the network now lacks, or a line whose stops differ in number, reads nothing (no undefined id)
+  const stations = (s: Stations) => new Map(s.filter(([i]) => ids.stationIds[i] !== undefined).map(([i, b, a, t]): [string, StationDemand] => [ids.stationIds[i], t === undefined ? { boardings: b, alightings: a } : { boardings: b, alightings: a, transfers: t }]));
+  const lines = <L extends { loads: Float32Array[] }>(s: [number, L][]) => new Map(s.filter(([i, l]) => ids.lineIds[i] !== undefined && fits(l.loads, ids.lineStops?.[i])).map(([i, l]) => [ids.lineIds[i], l]));
   return stored.days.map((d, day) => {
     const v = d.view;
     const view: DemandView = {
       version: CACHE_VERSION, day: day as DemandDay, round: stored.round, final: true,
       split: v.split, trainShareByPeriod: v.trainShareByPeriod, peakHourFactor: v.peakHourFactor, tripsPerDay: v.tripsPerDay, railTripsPerDay: v.railTripsPerDay,
-      lines: new Map(v.lines.map(([i, l]) => [ids.lineIds[i], l])),
+      lines: lines(v.lines),
       stations: stations(v.stations),
-      purposes: v.purposes && new Map(v.purposes.map(([k, p]) => [k, { lines: new Map(p.lines.map(([i, l]) => [ids.lineIds[i], l])), stations: stations(p.stations) }])),
+      purposes: v.purposes && new Map(v.purposes.map(([k, p]) => [k, { lines: lines(p.lines), stations: stations(p.stations) }])),
     };
     const cities = new Map<CityId, DemandView>(d.cities.map(([id, c]) => [id, { ...view, ...c }]));
-    return { view, cities, intercity: d.intercity && { ...d.intercity, version: CACHE_VERSION } };
+    const ic = d.intercity;
+    return { view, cities, intercity: ic && { ...ic, version: CACHE_VERSION, ...(ic.corridors ? { corridors: { ...ic.corridors, book: bookOf(ic.corridors.book) } } : {}) } };
   });
 }
 

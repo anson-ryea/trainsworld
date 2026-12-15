@@ -1,13 +1,13 @@
 // T-2232: passing tracks in the panels. A new sandbox game with T-2228's test line (180 km of
 // high-speed ground track, 7 stations 30 km apart, a local at all of them and an express at the
-// first, middle and last, both every 10 minutes): the express panel's button adds passing tracks at
-// the five middle stations in one edit at the price it shows, then the express loses its "Behind
+// first, middle and last, both every 10 minutes): one stationUpgrade edit adds passing tracks at the
+// five middle stations (the line view's own button went in T-5326), then the express loses its "Behind
 // slower trains" and the local gains "Waiting for faster trains". Screenshots light and dark in
 // artifacts/trainworld/t2232/. From the maps root:
 //   node trainworld/checks/t2232-passing-panels.mjs [url] [local headway s] [express headway s]
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
 
 const OUT = join(ARTIFACTS, 't2232');
 await mkdir(OUT, { recursive: true });
@@ -44,7 +44,7 @@ try {
   const page = await chrome.ctx.newPage();
   await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', v: 2 })); } catch {} });
   collectErrors(page, errors);
-  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`);
+  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.client, undefined, { timeout: 180000 });
   await page.evaluate(() => window.tw.client.post({ kind: 'sandbox' }));
   await page.waitForTimeout(1000);
@@ -54,11 +54,11 @@ try {
     const xy = PTS.map(([lng, lat]) => { const p = tw.lngLatToPack(lng, lat); return [p.x, p.y]; });
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p[0], n.y - p[1]); if (d < bd) { bd = d; best = n.id; } } return best; };
     const log = [];
-    const r0 = await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: 0 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: 0 }, pis: [], single: false, hsr: true, design: 320 });
+    const r0 = await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: 0 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: 0 }, pis: [], tracks: 2, hsr: true, design: 320 });
     log.push(r0?.ok);
     for (let k = 2; k < xy.length; k++) {
       await pause(250);
-      const r = await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: 0 }, pis: [], single: false, hsr: true, design: 320 });
+      const r = await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: 0 }, pis: [], tracks: 2, hsr: true, design: 320 });
       log.push(r?.ok);
     }
     await pause(500);
@@ -82,54 +82,39 @@ try {
   check(built.log.every(Boolean), 'the test line was built');
   await page.evaluate(([lng, lat]) => window.tw.map.jumpTo({ center: [lng, lat], zoom: 8.5 }), PTS[3]);
 
-  // the express before: following the local, and the button
+  // the express before: following the local
   await select(page, { kind: 'line', line: String(built.express) });
-  await page.waitForFunction(() => [...document.querySelectorAll('#inspector button')].some((b) => b.textContent.startsWith('Add passing tracks')), undefined, { timeout: 20000 }).catch(() => {});
+  await page.waitForFunction(() => [...document.querySelectorAll('#inspector ul.rows > li')].some((li) => li.textContent.startsWith('Behind slower trains')), undefined, { timeout: 20000 }).catch(() => {});
   const before = await readPanel(page);
   const behind0 = before.rows.find((r) => r[0] === 'Behind slower trains');
-  const btn = before.buttons.find((b) => b.text.startsWith('Add passing tracks'));
-  console.log('express before', JSON.stringify(before.rows), JSON.stringify(btn));
+  console.log('express before', JSON.stringify(before.rows));
   check(!!behind0, `the express shows "Behind slower trains" before (${behind0?.[1]})`);
-  check(!!btn && /at 5 stations for \$[\d.]+[MB]$/.test(btn.text), `the button reads "${btn?.text}"`);
-  check(btn?.tip === 'At B, C, D, E and F', `its hover names the five stations ("${btn?.tip}")`);
   for (const sh of ['light', 'dark']) {
     await shade(page, sh);
-    await shot(page, `express-before-${sh}.png`, '#inspector button:has-text("Add passing tracks")');
+    await shot(page, `express-before-${sh}.png`);
   }
   await shade(page, 'light');
 
-  // one click: one edit, all five, the station value up by the price shown (the charge also buys
-  // the trains the local now needs for its headway)
-  const priceShown = Number(btn?.text.match(/\$([\d.]+)M$/)?.[1] ?? NaN);
-  const value0 = await page.evaluate(() => window.tw.world.value.money.builtValue);
-  await page.evaluate(() => {
-    const c = window.tw.client;
-    window.__edits = [];
-    const orig = c.edit.bind(c);
-    c.edit = (op, ...rest) => { const p = orig(op, ...rest); window.__edits.push({ op: op.op, nodes: op.nodes, bit: op.bit }); void p.then((a) => { window.__edits[window.__edits.length - 1].charge = a?.charge; }); return p; };
-  });
-  await page.locator('#inspector button:has-text("Add passing tracks")').first().click();
-  await page.waitForFunction(() => window.__edits?.length && window.__edits[0].charge !== undefined, undefined, { timeout: 20000 });
+  // one edit adds all five to the blueprint, then Construct builds them
+  const added = await page.evaluate((nodes) => window.tw.client.edit({ op: 'stationUpgrade', nodes, bit: 8, on: true }), built.stops.slice(1, 6));
+  check(!!added?.ok, 'one stationUpgrade edit added passing tracks at the five middle stations');
   await page.waitForTimeout(2500);
-  const edits = await page.evaluate(() => window.__edits);
-  console.log('edits', JSON.stringify(edits));
-  check(edits.length === 1 && edits[0].op === 'stationUpgrade' && edits[0].bit === 8 && edits[0].nodes?.length === 5, `one stationUpgrade edit with five stations (${edits.length} edits)`);
-  const value1 = await page.evaluate(() => window.tw.world.value.money.builtValue);
-  const tracks = (value1 - value0) / 1e6;
-  check(Math.abs(tracks - priceShown) < 0.05, `passing tracks cost $${tracks.toFixed(1)}M against $${priceShown}M shown (charged $${edits[0]?.charge?.toFixed(1)}M with trains)`);
-  const bits = await page.evaluate((stops) => { const st = window.tw.world.value.save.stations; return stops.map((n) => (st.find((s) => s.num === n)?.upgrades ?? 0) & 8); }, built.stops);
-  check(bits.join(',') === '0,8,8,8,8,8,0', `passing tracks at the five middle stations (${bits.join(',')})`);
-  const notice = await page.evaluate(() => [...document.querySelectorAll('body *')].map((e) => e.childElementCount === 0 ? e.textContent : '').find((t) => t.startsWith('Passing tracks built')) ?? '');
-  check(notice.startsWith(`Passing tracks built at 5 stations for $${btn?.text.match(/\$([\d.]+M)$/)?.[1]}.`), `the notice reads "${notice}"`);
+  const builtRes = await page.evaluate(() => window.tw.client.edit({ op: 'constructAll' }));
+  check(!!builtRes?.ok, 'constructAll built the passing tracks');
+  await page.waitForTimeout(2500);
+  const trackCounts = await page.evaluate((stops) => {
+    const w = window.tw.world.value;
+    return stops.map((n) => Math.max(0, ...w.edges.filter((e) => e.a === n || e.b === n).map((e) => e.tracks ?? 2)));
+  }, built.stops);
+  check(trackCounts.join(',') === '2,4,4,4,4,4,2', `four tracks at the five middle stations (${trackCounts.join(',')})`);
 
-  // the express after: no following, no button
+  // the express after: no following
   await page.waitForTimeout(1500);
   const after = await readPanel(page);
   console.log('express after', JSON.stringify(after.rows));
   const behind1 = after.rows.find((r) => r[0] === 'Behind slower trains');
   // (the plan's best phase can leave the express a few seconds behind, 8 s a trip at 10/10, T-2245)
   check(!behind1 || /^\d+s$/.test(behind1[1]) && parseInt(behind1[1]) <= 30, `"Behind slower trains" is gone from the express or under 30 s${behind1 ? ' (' + behind1[1] + ')' : ''}`);
-  check(!after.buttons.some((b) => b.text.startsWith('Add passing tracks')), 'the button is gone');
   await shot(page, 'express-after-light.png');
 
   // the local after: its waits, and where
@@ -156,9 +141,9 @@ try {
   // the station panel's fourth upgrade
   await select(page, { kind: 'station', station: String(built.stops[2]) });
   await page.waitForTimeout(800);
-  const up = await page.evaluate(() => { const b = document.querySelector('#inspector button[aria-label="Passing tracks"]'); return b && { tip: b.dataset.tip, pressed: b.getAttribute('aria-pressed') }; });
+  const up = await page.evaluate(() => { const b = document.querySelector('#inspector button[aria-label="Passing tracks"]'); return b && { tip: b.dataset.tip, pressed: b.getAttribute('aria-pressed'), disabled: b.disabled }; });
   console.log('station upgrade', JSON.stringify(up));
-  check(!!up && up.pressed === 'true' && up.tip.startsWith('Passing tracks\nAllow faster trains to pass slower trains that are stopped here.\nCosts $'), 'the station panel shows passing tracks built, with its hover');
+  check(!!up && up.pressed === 'true' && up.disabled && up.tip === 'Passing tracks\nAllow faster trains to pass slower trains that are stopped here.', 'the station panel shows passing tracks built, disabled, with its hover');
   await page.evaluate(() => { let s = document.querySelector('#inspector'); while (s && s.scrollHeight <= s.clientHeight + 1) s = s.parentElement; if (s) s.scrollTop = 0; });
   await page.locator('#inspector button[aria-label="Passing tracks"]').hover();
   await page.waitForTimeout(700);

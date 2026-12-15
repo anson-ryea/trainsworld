@@ -18,11 +18,15 @@ impl TrackApi {
         if bit.count_ones() != 1 || bit & upgrades::ALL == 0 {
             return self.refuse(Issue::NoSuchNode { node: nodes.first().copied().unwrap_or(u32::MAX) });
         }
-        let (mut ops, mut built) = (vec![], false);
-        for &node in nodes {
+        // T-3972: passing tracks are track, laid by `add_passing_tracks`; taken away as track is
+        if bit == upgrades::PASSING {
+            return if on { self.add_passing_tracks(nodes) } else { self.refuse(Issue::PassingHere { node: nodes.first().copied().unwrap_or(u32::MAX) }) };
+        }
+        let (mut ops, mut built, mut quoted) = (vec![], false, 0.0);
+        for node in self.stop_nodes(nodes) {
             let Some(mut d) = self.w.net.station_data(node) else { return self.refuse(Issue::NoSuchNode { node }) };
-            // T-3332: a one-track station has no terminal and no passing tracks
-            if on && d.one != 0 && bit & (upgrades::TERMINAL | upgrades::PASSING) != 0 {
+            // T-3332: a one-track station has no terminal
+            if on && d.one != 0 && bit == upgrades::TERMINAL {
                 return self.refuse(Issue::OneTrackHere { node });
             }
             // T-3419: a port takes the waiting room and nothing else
@@ -36,7 +40,12 @@ impl TrackApi {
             }
             let ups = if on { d.upgrades | bit } else { d.upgrades & !bit };
             if ups != d.upgrades {
-                built |= d.built;
+                if d.built {
+                    built = true;
+                    if on {
+                        quoted += self.node_upgrade_price(node, bit);
+                    }
+                }
                 d.upgrades = ups;
                 ops.push(Op::Station { node, data: Some(d) });
             }
@@ -46,29 +55,96 @@ impl TrackApi {
             self.issues.clear();
             return 1;
         }
+        // T-5049, T-5350: turning Terminal on lays the opposing crossover of the two-way (scissors) crossover
+        // for any line already terminating here (built on built station+track at the quoted upgrade price,
+        // blueprint on blueprint, degrading cleanly if room only allows one leg); turning it off cleans up
+        // unused blueprint facing crossovers.
+        if bit == upgrades::TERMINAL && self.turnbacks_enabled() {
+            let stops = self.stop_nodes(nodes);
+            let (extra_ops, alloc_nodes, alloc_edges, placed) = self.plan_terminal_scissors_ops(&ops, &stops, on);
+            if !extra_ops.is_empty() {
+                let mut all = ops.clone();
+                all.extend(extra_ops);
+                let r = if built {
+                    self.commit(Op::Batch(all), EditMode::priced(quoted, true))
+                } else {
+                    self.commit(Op::Batch(all), EditMode::free(false))
+                };
+                if r == 0 {
+                    for (k, rec) in placed {
+                        self.placed_turnbacks.insert(k, rec);
+                    }
+                    return 0;
+                }
+                self.release(&alloc_nodes, &alloc_edges);
+                if self.money_short.is_some() {
+                    return r;
+                }
+            }
+        }
         let op = if ops.len() == 1 { ops.pop().unwrap() } else { Op::Batch(ops) };
-        if built { self.run_charged(op) } else { self.run(op) }
+        if built { self.commit(op, EditMode::charged()) } else { self.run(op) }
     }
 
-    /// One upgrade's price at a station, US$M (0 for no station).
-    pub fn station_upgrade_cost(&self, node: u32, bit: u8) -> f64 {
+    fn node_upgrade_price(&self, node: u32, bit: u8) -> f64 {
         let net = &self.w.net;
-        if !net.is_station(node) {
+        let i = node as usize;
+        upgrades::price(bit, net.node_level[i], net.water_mask.is_water(net.node_x[i], net.node_y[i]), net.node_price_kind(node))
+    }
+
+    /// One upgrade's price at a station, US$M (0 for no station): at each of its stop nodes, as `set_station_upgrade`
+    /// through `node` charges it. T-3972: for passing tracks what laying them adds to the blueprint (`add_passing_tracks`),
+    /// NaN where they are refused, so the station panel offers none.
+    pub fn station_upgrade_cost(&mut self, node: u32, bit: u8) -> f64 {
+        if bit == upgrades::PASSING {
+            return self.passing_cost(&[node]);
+        }
+        if !self.w.net.is_station(node) {
             return 0.0;
         }
-        let i = node as usize;
-        upgrades::price(bit, net.node_level[i], net.water_mask.is_water(net.node_x[i], net.node_y[i]), net.node_platform[i], net.node_price_kind(node))
+        self.stop_nodes(&[node])
+            .into_iter()
+            .map(|n| self.node_upgrade_price(n, bit))
+            .sum()
     }
 
-    /// T-2231: the stations where `line`'s trains get passed or would pass a slower line's, with no
-    /// passing tracks yet (`overtake::passing_spots`), in the line's order: what the line panel's
-    /// button adds passing tracks at (one `set_station_upgrade` with `upgrades::PASSING`).
-    pub fn passing_spots(&self, line: u32) -> Vec<u32> {
-        crate::track::overtake::passing_spots(&self.w.net, &self.w.svc.lines, line)
+    /// T-3972 (notes/T-4758.md "Passing tracks as real track"; `track::passing`): passing tracks at each station of
+    /// `nodes` as real track, one more track each way outside its tracks with a platform, in one undoable edit; on
+    /// constructed track the new tracks wait in the blueprint for Construct. A station they can't go at is skipped, and
+    /// with none left the edit is refused with the first one's reason.
+    pub fn add_passing_tracks(&mut self, nodes: &[u32]) -> u32 {
+        match self.passing_plan(nodes) {
+            Ok((ops, fresh)) => {
+                let r = self.run(Op::Batch(ops));
+                if r != 0 {
+                    self.release(&fresh.0, &fresh.1);
+                }
+                r
+            }
+            Err(i) => self.refuse(i),
+        }
     }
 
-    /// T-2231: where `line` waits for faster trains at passing stations at a demand level (resource
-    /// kind 13): per station, direction and faster line, `[station, faster line, wait per train s]`,
+    /// T-3972: read-only quote of what `add_passing_tracks` at `nodes` adds to the blueprint, US$M; NaN where refused.
+    pub fn passing_cost(&self, nodes: &[u32]) -> f64 {
+        let (mut sum, mut any) = (0.0, false);
+        for node in self.stop_nodes(nodes) {
+            let c = self.w.net.passing_quote(node);
+            if c.is_finite() {
+                sum += c;
+                any = true;
+            }
+        }
+        if any { sum } else { f64::NAN }
+    }
+
+    /// T-3972: whether station `node` already has passing tracks: 0 = none, 1 = planned in the blueprint, 2 = built.
+    pub fn station_passing_state(&self, node: u32) -> u8 {
+        self.w.net.station_passing_state(node)
+    }
+
+    /// T-2231: where `line` (all shares, T-3335) waits for faster trains at passing stations at a demand level
+    /// (resource kind 13): per station, direction and faster line, `[station, faster line, wait per train s]`,
     /// flat, largest first.
     pub fn line_waits(&self, line: u32, level: usize) -> Vec<f64> {
         self.line_waits_at(line, self.w.net.row_slot(line as usize, level.min(crate::track::params::ROWS - 1)))
@@ -82,7 +158,11 @@ impl TrackApi {
         let mut v: Vec<[f64; 3]> = (0..cap.res.len())
             .filter_map(|r| {
                 let f = cap.wait_for(r)?;
-                (cap.delay[r][lev] > 0.0 && cap.users_of(r).iter().any(|u| u.owner && u.line == line)).then(|| [cap.res[r].node as f64, f as f64, cap.delay[r][lev]])
+                let d = cap.delay[r][lev];
+                if d <= 0.0 || !cap.users_of(r).iter().any(|u| u.owner && u.line == line) {
+                    return None;
+                }
+                Some([cap.res[r].node as f64, f as f64, d])
             })
             .collect();
         v.sort_by(|a, b| b[2].total_cmp(&a[2]));
@@ -93,8 +173,8 @@ impl TrackApi {
     pub fn station_upgrades(&self) -> Vec<u32> {
         let net = &self.w.net;
         (0..net.node_count() as u32)
-            .filter(|&n| net.is_station(n) && net.node_upgrades[n as usize] != 0)
-            .flat_map(|n| [n, net.node_upgrades[n as usize] as u32])
+            .filter(|&n| net.is_station(n) && net.station_upgrades(n) != 0)
+            .flat_map(|n| [n, net.station_upgrades(n) as u32])
             .collect()
     }
 
@@ -109,8 +189,8 @@ impl TrackApi {
     pub fn station_fares(&self) -> Vec<u32> {
         let net = &self.w.net;
         (0..net.node_count() as u32)
-            .filter(|&n| net.is_station(n) && net.node_fare[n as usize] != 0)
-            .flat_map(|n| [n, net.node_fare[n as usize]])
+            .filter(|&n| net.is_station(n) && net.station_fare(n) != 0)
+            .flat_map(|n| [n, net.station_fare(n)])
             .collect()
     }
 
@@ -143,7 +223,7 @@ impl TrackApi {
     pub fn tidy_station_fares(&mut self, areas: &[u32]) -> u32 {
         let net = &self.w.net;
         let ops: Vec<Op> = (0..net.node_count() as u32)
-            .filter(|&n| net.is_station(n) && net.node_fare[n as usize] != 0 && !areas.contains(&(net.node_fare[n as usize] >> 8)))
+            .filter(|&n| net.is_station(n) && net.station_fare(n) != 0 && !areas.contains(&(net.station_fare(n) >> 8)))
             .filter_map(|node| net.station_data(node).map(|d| Op::Station { node, data: Some(StationData { fare: 0, ..d }) }))
             .collect();
         let n = ops.len() as u32;
@@ -152,7 +232,7 @@ impl TrackApi {
         }
         // the edit before (an undo this follows) stays the last one, whose changes the caller still reads
         let last = self.last.take();
-        let r = self.run_unrecorded(Op::Batch(ops));
+        let r = self.commit(Op::Batch(ops), EditMode::off_history(false));
         self.last = last;
         if r != 0 { 0 } else { n }
     }
@@ -165,12 +245,12 @@ impl TrackApi {
         let reach = NEIGHBOUR_FARE_M * net.k_at(y);
         let (mut best, mut code) = (reach * reach, 0);
         for n in 0..net.node_count() {
-            if net.node_fare[n] == 0 || !net.is_station(n as u32) {
+            if net.station_fare(n as u32) == 0 || !net.is_station(n as u32) {
                 continue;
             }
-            let d = (net.node_x[n] - x).powi(2) + (net.node_y[n] - y).powi(2);
+            let d = crate::track::frame::wrap_dx(net.node_x[n] - x).powi(2) + (net.node_y[n] - y).powi(2);
             if d <= best {
-                (best, code) = (d, net.node_fare[n]);
+                (best, code) = (d, net.station_fare(n as u32));
             }
         }
         code
@@ -179,6 +259,42 @@ impl TrackApi {
     /// Stations whose name the player typed (T-2683): their nodes.
     pub fn named_stations(&self) -> Vec<u32> {
         let net = &self.w.net;
-        (0..net.node_count() as u32).filter(|&n| net.is_station(n) && net.node_named[n as usize]).collect()
+        (0..net.node_count() as u32).filter(|&n| net.is_station(n) && net.station_named(n)).collect()
+    }
+}
+
+impl TrackApi {
+    /// T-3972: `add_passing_tracks`' ops and the node and edge ids they take: each station's laid on the network as the
+    /// ones before it leave it (sketched, so stations on one piece each cut it as it then is), refused stations skipped.
+    fn passing_plan(&mut self, nodes: &[u32]) -> Result<(Vec<Op>, (Vec<u32>, Vec<u32>)), Issue> {
+        let (mut ops, mut fresh, mut invs, mut why) = (vec![], (vec![], vec![]), vec![], None);
+        for node in self.stop_nodes(nodes) {
+            let r = self.w.passing_ops(node, false).and_then(|(o, f)| match self.w.sketch(Op::Batch(o.clone()), false) {
+                Ok(inv) => Ok((o, f, inv)),
+                Err(v) => {
+                    self.release(&f.0, &f.1);
+                    Err(v.into_iter().next().unwrap_or(Issue::PassingHere { node }))
+                }
+            });
+            match r {
+                Ok((o, f, inv)) => {
+                    ops.extend(o);
+                    fresh.0.extend(f.0);
+                    fresh.1.extend(f.1);
+                    invs.push(inv);
+                }
+                Err(i) => {
+                    why.get_or_insert(i);
+                }
+            }
+        }
+        for inv in invs.into_iter().rev() {
+            self.w.unsketch(inv);
+        }
+        match (ops.is_empty(), why) {
+            (true, Some(i)) => Err(i),
+            (true, None) => Err(Issue::NoSuchNode { node: nodes.first().copied().unwrap_or(u32::MAX) }),
+            _ => Ok((ops, fresh)),
+        }
     }
 }

@@ -10,8 +10,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { demandAt, lineSeconds } from "../../game/clock";
 import { trainsNowAt } from "../../game/lineRunning";
 import { stopKey } from "../../game/complexView";
+import { busPlaces, placeRowKey } from "../../game/busLinks";
 import { BAR, CHIP, CHIP_GAP, CHIP_W, groupLayout, pathPlaces, PITCH, type GroupLayout } from "../../game/groupLayout";
-import { bulletDraw, bulletText } from "../bullet";
+import { bulletDraw, bulletText } from "../../game/bullet";
 import { shapeOf } from "../../game/lineShapeState";
 import { groupAllStops, groupBullet, groupHover, groupLabel, groupMeta, groupName, lineGroups } from "../../game/lineGroups";
 import { GroupParent } from "./LineGroup";
@@ -19,13 +20,13 @@ import { byHand, handOrder } from "../../game/handOrder";
 import { LINE_PALETTE } from "../../game/palette";
 import { ColourPicker } from "../ColourPicker";
 import { GroupPill } from "../GroupPill";
-import { composing } from "../keys";
 import { LINE, ROUND_MAX, TALL_MAX, barOffset, pillHeight } from "../../game/relatedLayout";
 import { today, useToday } from "../../game/today";
 import { count } from "../../game/format";
-import { DEMAND_INDEX, planStopsOf, type LineInput, type WorldView } from "../../game/types";
+import type { LineInput, WorldView } from "../../game/types";
 import { selection } from "../../game/ui";
-import { edit, stationNames, stationsById, world } from "../../game/world";
+import { sortByLine } from "../../game/placeLineOrder";
+import { busStopsById, edit, stationNames, stopsById, world } from "../../game/world";
 import { drawnReversed } from "../../game/northUp";
 import { scrollerOf } from "../scroller";
 import type { EditOp } from "../../workers/protocol";
@@ -37,6 +38,7 @@ import { TwoRows } from "./LineInspector";
 import { GroupChartButton } from "./SchedulePanel";
 import { t, tSeries } from "../../i18n";
 import { mobileDevice } from "../../workers/deviceMemory";
+import { composing } from "../../game/keys";
 
 /** A stop pill's height in a named row with no crossing bars, a tick's height, px. */
 const PILL = 9, TICK = 3;
@@ -49,7 +51,7 @@ const STOP_CHIPS = 2;
 function trainsNow(w: WorldView, l: LineInput) {
   const st = w.lineStats[l.id];
   const lev = demandAt(lineSeconds(st));
-  return { n: st?.status === "running" ? trainsNowAt(l.id, DEMAND_INDEX[lev]) : 0, lev };
+  return { n: st?.status === "running" ? trainsNowAt(l.id) : 0, lev };
 }
 
 /** One stop edit at a time: a second click before the world has the first would count from stale indices. */
@@ -115,6 +117,12 @@ export function GroupInspector({ group }: { group: number }) {
   if (!w || !ls || !byNum) return <p class="muted">{t("groupInspector.none")}</p>;
   const names = stationNames(w);
   const nm = (s: string) => names.get(s) ?? "";
+  // a row is a station complex, or a bus place where several lines' stops are one stop for demand (`busPlaces`)
+  const rowKey = placeRowKey(busPlaces(w), stopKey);
+  const openStop = (id: string) => {
+    const b = busStopsById(w).get(id);
+    selection.value = b ? { kind: "busStop", stop: id, at: [b.lng, b.lat] } : { kind: "station", station: id };
+  };
   const name = groupName(byNum, group);
   const rename = (n: string) => void edit({ op: "groupName", group, name: n });
   // T-1813: the bullet's text and colour set by hand, sent together
@@ -129,24 +137,23 @@ export function GroupInspector({ group }: { group: number }) {
   };
   const copy = async (l: LineInput) => { setCopying(false); await edit({ op: "copyLine", line: l.num }); };
 
-  // lines outside the group stopping at each place, busiest there first (as the line panel's bullets)
+  // lines outside the group stopping at each place, ordered as the line panel's bullets
   const inGroup = new Set(ls.map((l) => l.id));
   const d = today.value;
   const outside = new Map<string, { l: LineInput; n: number }[]>();
   for (const o of w.save.lines) {
     if (inGroup.has(o.id)) continue;
     const at = new Map<string, number>();
-    o.stops.forEach((s, k) => { const key = stopKey(s); at.set(key, (at.get(key) ?? 0) + (d.get(o.id)?.stops[k] ?? 0)); });
+    o.stops.forEach((s, k) => { const key = rowKey(s); at.set(key, (at.get(key) ?? 0) + (d.get(o.id)?.stops[k] ?? 0)); });
     for (const [key, n] of at) (outside.get(key) ?? outside.set(key, []).get(key)!).push({ l: o, n });
   }
-  const across = (key: string) => (outside.get(key) ?? []).sort((a, b) => b.n - a.n).map((x) => x.l);
+  const across = (key: string) => sortByLine((outside.get(key) ?? []).sort((a, b) => b.n - a.n), (x) => x.l, (x) => x.n).map((x) => x.l);
 
-  // T-3474: the diagram is each line's plan, which its cells edit (`passed` is the plan's too)
-  const ins = ls.map((l) => ({ num: l.num, places: pathPlaces(planStopsOf(l), w.lineStats[l.id]?.passed ?? [], stopKey) }));
+  const ins = ls.map((l) => ({ num: l.num, places: pathPlaces(l.stops, w.lineStats[l.id]?.passed ?? [], rowKey) }));
   const keys = [...new Set(ins.flatMap((x) => x.places.map((p) => p.key)))];
   const crossN = new Map(keys.map((k) => [k, (outside.get(k) ?? []).length]));
-  const at = stationsById(w);
-  const ups = ls.map((l) => { const p = planStopsOf(l); return drawnReversed(at.get(p[0]), at.get(p[p.length - 1]), p.length > 2 && p[0] === p[p.length - 1]); });
+  const at = stopsById(w);
+  const ups = ls.map((l) => { const p = l.stops; return drawnReversed(at.get(p[0]), at.get(p[p.length - 1]), p.length > 2 && p[0] === p[p.length - 1]); });
   // T-2016: each line's bullet width, so a two-character pill sits as snugly beside its neighbours
   const chipW = ls.map((l) => { const b = bulletText(l.letter, "sm"); return b ? bulletDraw(b, shapeOf(l.id)).w : CHIP_W; });
   const sig = JSON.stringify([all, ins, [...crossN], ups, chipW]);
@@ -268,10 +275,7 @@ export function GroupInspector({ group }: { group: number }) {
                   const c = row.cells[k];
                   if (!c) return null;
                   const st = w.lineStats[l.id];
-                  const plan = planStopsOf(l);
-                  const n = plan.length;
-                  // T-3474: the cells are the plan's stops; where its trains turn back and what boards are the served part's
-                  const svc = c.index - (l.stopStart ?? 0), served = svc >= 0 && svc < l.stops.length;
+                  const n = l.stops.length;
                   const rail = !!st && !st.bus;
                   const B = tipBullet(l.letter, l.colour, shapeOf(l.id));
                   const [x0, x1] = hitOf(k, r), x = lay.xs[k][r];
@@ -289,13 +293,13 @@ export function GroupInspector({ group }: { group: number }) {
                   }
                   // a stop comes out unless the line needs it: a bus line, a line of two stops, a loop's
                   // ends (and a loop of three), or where its trains turn back
-                  const turns = served && !!st?.reversals.includes(svc);
-                  const loop = l.planStops ? n >= 3 && plan[0] === plan[n - 1] : !!st?.loop;
+                  const turns = !!st?.reversals.includes(c.index);
+                  const loop = !!st?.loop;
                   const keep = !rail || n <= 2 || turns || (loop && (c.index === 0 || c.index === n - 1 || n <= 3));
                   const here = nm(c.station);
                   const end = c.index === 0 || c.index === n - 1;
                   const day = today.value.get(l.id);
-                  const boards = day && served ? "\n" + t("stationInspector.boardings24", { count: count(day.stops[svc] ?? 0) }) : "";
+                  const boards = day ? "\n" + t("stationInspector.boardings24", { count: count(day.stops[c.index] ?? 0) }) : "";
                   const tip = (keep
                     ? (turns ? t("groupInspector.turnsBack", { line: B, station: here }) : t("groupInspector.stopsAt", { line: B, station: here }))
                     : t("groupInspector.removeStop", { line: B, station: here }) + (end || loop || n < 3 || mobileDevice() ? "" : "\n" + t("groupInspector.shiftEnd", { line: B }))) + boards;
@@ -336,7 +340,7 @@ export function GroupInspector({ group }: { group: number }) {
               const chips = xs.slice(0, tall ? TALL_MAX : STOP_CHIPS), rest = xs.slice(chips.length);
               return (
                 <div class={"group-name" + (cells.some((c) => c.stop) ? "" : " muted")} style={{ top: row.y - row.h / 2 + "px", height: row.h + "px" }} data-tip={rowTip(r)}>
-                  <span class="grow" onClick={() => (selection.value = { kind: "station", station: cells[0].station })}>{[...new Set(cells.map((c) => nm(c.station)))].join(" / ")}</span>
+                  <span class="grow" onClick={() => openStop(cells[0].station)}>{[...new Set(cells.map((c) => nm(c.station)))].join(" / ")}</span>
                   {tall
                     ? <TwoRows lines={chips} />
                     : chips.map((o) => <Chip line={o} size="sm" />)}

@@ -84,20 +84,77 @@ fn the_service_span_prices_stops_with_no_train_due() {
     assert_eq!(api.same, (1 << PERIODS) - 1 - 2);
 }
 
+/// T-4514: the shared stretches' gaps reach each period's network as set, one per period and route node or none; a
+/// new one forgets only the periods it moved, and one of another length is refused.
+#[test]
+fn gaps_reach_the_period_networks() {
+    let nr = 68;
+    let (mut api, xy, n, stops, times, tph, cars) = small();
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    assert!(DemandApi::period_net(api.svc.as_ref().unwrap(), 1).gap_f.is_empty());
+    let g: Vec<f32> = (0..PERIODS * nr).map(|i| if i / nr == 1 && i % nr == 3 { 1.4 } else { 1.0 }).collect();
+    api.set_gaps(&g);
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    assert_eq!(api.same, (1 << PERIODS) - 1 - 2);
+    assert_eq!(DemandApi::period_net(api.svc.as_ref().unwrap(), 1).gap_f, g);
+    api.set_gaps(&[1.2; 5]);
+    assert!(api.set_network(&xy, &n, &stops, &times, &tph, &cars).is_err());
+}
+
+/// T-3978: island platform ids reach each period's network, invalidate cached periods on change,
+/// and refuse a wrong length.
+#[test]
+fn islands_reach_the_period_networks() {
+    let nr = 68;
+    let (mut api, xy, n, stops, times, tph, cars) = small();
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    assert!(DemandApi::period_net(api.svc.as_ref().unwrap(), 0).rn_island.is_empty());
+    let mut isl = vec![0u32; nr];
+    isl[1] = 7;
+    isl[4] = 7;
+    api.set_islands(&isl);
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    assert_eq!(api.same, 0);
+    assert_eq!(DemandApi::period_net(api.svc.as_ref().unwrap(), 0).rn_island, isl);
+    api.set_islands(&[1u32; 5]);
+    assert!(api.set_network(&xy, &n, &stops, &times, &tph, &cars).is_err());
+}
+
 /// T-4048: stations within the merge distance are one demand station, unless the player separated them.
 #[test]
 fn separated_stations_are_never_merged() {
     let xy = [0.0, 0.0, 50.0, 0.0, 90.0, 0.0];
-    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[]);
+    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[], &[], &[]);
     assert_eq!(map, vec![0, 0, 0]);
-    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[1, 0, 2, 0]);
+    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[1, 0, 2, 0], &[], &[]);
     assert_eq!(map, vec![0, 1, 1], "0 kept from both; 1 and 2 still one");
     // a third station within the merge distance of both (a bus stop between them, say) takes one of them, not both
     let xy = [0.0, 0.0, 80.0, 0.0, 40.0, 0.0];
-    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[]);
+    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[], &[], &[]);
     assert_eq!(map, vec![0, 0, 0]);
-    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[0, 1]);
+    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[0, 1], &[], &[]);
     assert_eq!(map, vec![0, 1, 0], "the station between goes with the first, the other stays apart");
+}
+
+/// T-5166: snapshot stations whose route nodes share an island id merge into one demand station
+/// even past `station_merge_m` (long overhanging platforms), while still respecting `apart` and
+/// consecutive stops on one line.
+#[test]
+fn island_stations_merge_past_merge_distance() {
+    // Line 0: st 0 (-1000, 0) -> st 1 (0, 0); Line 1: st 2 (340, 0) -> st 3 (1340, 0).
+    // Stations 1 and 2 are 340 m apart (> 100 m merge) and share island id 7.
+    let xy = [-1000.0, 0.0, 0.0, 0.0, 340.0, 0.0, 1340.0, 0.0];
+    let off = [0, 2, 4];
+    let stops = [0, 1, 2, 3];
+    let islands = [0, 7, 7, 0, 7, 0, 0, 7];
+    let (sx, _, map) = merge_stations(&xy, &off, &stops, 100.0, &[], &[], &[]);
+    assert_eq!(map, vec![0, 1, 2, 3], "340 m apart stays separate without an island");
+    assert_eq!(sx.len(), 4);
+    let (sx, _, map) = merge_stations(&xy, &off, &stops, 100.0, &[], &[], &islands);
+    assert_eq!(map, vec![0, 1, 1, 2], "shared island merges 1 and 2 past 100 m");
+    assert!((sx[1] - 170.0).abs() < 1e-4, "merged centre is midpoint: {}", sx[1]);
+    let (_, _, map) = merge_stations(&xy, &off, &stops, 100.0, &[1, 2], &[], &islands);
+    assert_eq!(map, vec![0, 1, 2, 3], "separated stations stay apart even with shared island id");
 }
 
 /// T-161: snapshot complexes carried to demand stations; a demand station in two complexes
@@ -659,6 +716,26 @@ fn a_lines_own_base_multiplier_reaches_the_solve_and_the_fares() {
         let xf: f32 = api.base_extra(0).iter().sum();
         assert!(api.summary(0).iter().all(|v| v.is_finite()), "bent {bent}: {:?}", api.summary(0));
         assert!(free > high && xf < 0.0 && xf.is_finite(), "bent {bent}: rail {free} against {high}, extra {xf}");
+
+        // T-6525: per-station base multiple (`set_base_at`): all 1 is bit-identical, higher cuts riders,
+        // and with no line base_mul `base_extra` stays 0.
+        api.set_base_mul(&[]).unwrap();
+        api.set_fares(1.5, 0.1, &km).unwrap();
+        api.solve(0);
+        let base_plain = api.summary(0)[2];
+        let n_st = xy.len() / 2;
+        api.set_base_at(&vec![1.0; n_st]).unwrap();
+        api.solve(0);
+        assert_eq!(api.summary(0)[2].to_bits(), base_plain.to_bits(), "bent {bent}: all-1 set_base_at is bit-identical");
+        assert!(api.set_base_at(&[2.0]).is_err());
+        let mut st_base = vec![1.0; n_st];
+        for v in st_base.iter_mut().skip(n_st / 2) { *v = 4.0; }
+        api.set_base_at(&st_base).unwrap();
+        api.solve(0);
+        let dear_at = api.summary(0)[2];
+        assert!(dear_at < base_plain, "bent {bent}: dearer station base cuts rail ({dear_at} vs {base_plain})");
+        assert!(api.base_extra(0).iter().all(|&v| v == 0.0), "bent {bent}: set_base_at alone adds no base_extra");
+        api.set_base_at(&[]).unwrap();
     }
 }
 
@@ -708,16 +785,16 @@ fn fare_distances_follow_each_runs_track_and_base_is_once() {
 /// walkers (walking is in the choice), and the views count what it leaves.
 fn short_commutes_walk_unless_the_train_is_better() {
     let city = pack::City { name: "short".into(), h3: vec![1, 2],
-        x: vec![0.0, 300.0], y: vec![0.0, 0.0],
+        x: vec![0.0, 600.0], y: vec![0.0, 0.0],
         pop: vec![100.0, 0.0], jobs: vec![0.0, 100.0], region: vec![], gravity: None };
     let (h, b) = pack::write(&city);
     let mut api = DemandApi::new(&h, &b).unwrap();
     let baseline = api.info()[3];
-    assert!(baseline > 0.8, "same-zone trips overwhelmingly walk");
+    assert!(baseline > 0.8, "same-zone trips overwhelmingly walk: {baseline}");
     api.params_mut().asc_rail = 20.0;
     let times = [10.0,0.0,10.0,0.0,10.0,0.0,0.0,10.0,0.0,10.0,0.0,10.0];
-    api.set_network(&[0.0,0.0,300.0,0.0], &[2], &[0,1], &times, &[60.0;3], &[4.0]).unwrap();
-    api.set_fares(0.0, 0.0, &[0.3,0.0,0.0,0.3]).unwrap();
+    api.set_network(&[0.0,0.0,600.0,0.0], &[2], &[0,1], &times, &[60.0;3], &[4.0]).unwrap();
+    api.set_fares(0.0, 0.0, &[0.6,0.0,0.0,0.6]).unwrap();
     for q in 0..5 {
         api.solve(q);
         api.crowd(q);
@@ -1486,7 +1563,6 @@ fn a_boat_is_two_cars_and_no_bus() {
     api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
     let net = DemandApi::period_net(api.svc.as_ref().unwrap(), 0);
     assert_eq!((net.line_seats[1], net.line_rated[1], net.line_crush[1]), (2.0 * SEATS_PER_CAR, 2.0 * RATED_PER_CAR, 2.0 * CRUSH_PER_CAR));
-    assert_eq!(net.line_crush[1] as f64, crate::track::params::BOAT_CRUSH);
     assert!(!net.bus_line(1));
 }
 
@@ -1652,7 +1728,7 @@ fn commute_fans_ride_where_a_ferry_is_their_way() {
 
 /// T-3892: the commute's fans are the mix of two choices: everyone at the ordinary costs and
 /// everyone at the fans' (`er` with each station pair a ferry is a fan's way at the fans' exp), at
-/// `COMMUTE_FAN_SHARE`, with the walk tier and the walking rule off; with the rule on, close. (Every
+/// `WORK_ROW.fan_share`, with the walk tier and the walking rule off; with the rule on, close. (Every
 /// origin here has a station some fan reaches cheaper by the ferry: its rides reach every one.)
 #[test]
 fn commute_fans_are_the_mix_of_two_choices() {
@@ -1811,4 +1887,86 @@ fn trips_towards_an_unsearched_station_are_counted() {
     assert!(dropped > 0.0, "nothing counted");
     assert!((dropped - logged).abs() <= 1e-3 * dropped, "counted {dropped}, logged {logged}");
     assert!(kernel::DROP_LOG.with(|l| l.borrow().iter().all(|e| e.0 != 0)), "station 0 was searched");
+}
+
+/// T-5849: `commute_lengths` sums to `2 * gr.total * day_rate(day, WORK)` on weekday and average day.
+#[test]
+fn commute_lengths_match_two_times_gravity_total() {
+    use crate::demand::days::{day_rate, AVERAGE, WEEKDAY};
+    use crate::demand::purpose::WORK;
+    let (api, _, _, _, _, _, _) = small();
+    assert!(api.total_pop() > 0.0);
+    for day in [WEEKDAY, AVERAGE] {
+        let bands = api.commute_lengths(day);
+        let got: f64 = bands.iter().sum();
+        let want = 2.0 * api.gr.total * day_rate(day, WORK) as f64;
+        assert!((got - want).abs() <= 1e-6 * want, "day {day}: {got} vs {want}");
+    }
+    // T-5980: no trip under the cut, commutes or outings
+    let cut = crate::demand::lengths::len_bin(MIN_TRIP_KM);
+    let base = api.len_base();
+    assert!(base.trips[..cut].iter().chain(&base.walk[..cut]).all(|&v| v == 0.0));
+    // the zones' factors lose the same trips as the total
+    let (z, total) = (&*api.z, api.gr.total);
+    let homes: f64 = (0..z.n).map(|i| z.pop[i] * api.home_k[i] as f64).sum();
+    let jobs: f64 = (0..z.n).map(|i| z.jobs[i] * api.work_k[i] as f64).sum();
+    assert!((homes / total - 1.0).abs() < 1e-4 && (jobs / total - 1.0).abs() < 1e-4, "{homes} {jobs} {total}");
+    let (h, mut b) = small_pack();
+    let mut h: serde_json::Value = serde_json::from_str(&h).unwrap();
+    for name in ["errand_jobs", "leisure_jobs"] {
+        let offset = b.len();
+        b.extend(api.city.jobs.iter().flat_map(|v| v.to_le_bytes()));
+        h["arrays"].as_array_mut().unwrap().push(serde_json::json!({"name": name, "dtype": "f32", "per": "cell", "count": api.city.len(), "offset": offset}));
+    }
+    let e = crate::demand::everyday::EverydayApi::new(&h.to_string(), &b).unwrap();
+    assert!(e.totals.iter().sum::<f64>() > 0.0);
+    assert!((0..e.totals.len()).all(|k| e.lens[k * 6 * N_LEN..][..cut].iter().all(|&v| v == 0.0)));
+}
+
+/// T-5980: a one-cell zone's own commuters, all under the cut between cells, walk between zone
+/// centres (`walk_c`), not `NO_WALK`.
+#[test]
+fn one_cell_zones_own_pair_walks_between_centres() {
+    let city = pack::City { name: "one".into(), h3: vec![1, 2], x: vec![0.0, 6000.0], y: vec![0.0, 0.0], pop: vec![600.0, 400.0], jobs: vec![100.0, 500.0], region: vec![], gravity: None };
+    let (header, bin) = pack::write(&city);
+    let api = DemandApi::new(&header, &bin).unwrap();
+    let (z, gr) = (&*api.z, &*api.gr);
+    assert!(z.n == 2 && !gr.wf_off.is_empty());
+    for i in 0..z.n {
+        let k = (gr.base(z, i) + gr.key(z, i)) as usize;
+        assert!(gr.fine_at(i, i, k).is_none());
+        assert!(gr.walk_cost_pair(z, i, i) == gr.walk_c(k) && gr.walk_c(k) < kernel::NO_WALK);
+    }
+}
+
+/// T-5874: `total_pop` sums the pack's `pop` array (residents), not `commute_home` (`city.pop`).
+#[test]
+fn total_pop_counts_pack_residents_not_commute_home() {
+    let city = pack::City {
+        name: "res".into(),
+        h3: vec![1, 2],
+        x: vec![0.0, 2000.0],
+        y: vec![0.0, 0.0],
+        pop: vec![600.0, 400.0],
+        jobs: vec![100.0, 500.0],
+        region: vec![],
+        gravity: None,
+    };
+    let (header, mut bin) = pack::write(&city);
+    let plain = DemandApi::new(&header, &bin).unwrap();
+    assert!((plain.total_pop() - 1000.0).abs() <= 1e-6);
+
+    let mut h: serde_json::Value = serde_json::from_str(&header).unwrap();
+    for (name, vals) in [("commute_home", [200.0f32, 150.0]), ("commute_work", [50.0f32, 300.0])] {
+        let offset = bin.len();
+        bin.extend(vals.into_iter().flat_map(|v| v.to_le_bytes()));
+        h["arrays"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": name, "dtype": "f32", "per": "cell", "count": 2, "offset": offset
+        }));
+    }
+    let api = DemandApi::new(&h.to_string(), &bin).unwrap();
+    let commute_home_sum: f64 = api.city.pop.iter().map(|&p| p as f64).sum();
+    assert!((commute_home_sum - 350.0).abs() <= 1e-6);
+    assert!((api.total_pop() - 1000.0).abs() <= 1e-6);
+    assert!((api.with_weights(vec![1.0, 2.0], vec![3.0, 4.0]).total_pop() - 1000.0).abs() <= 1e-6);
 }

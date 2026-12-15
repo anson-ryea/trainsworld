@@ -1,33 +1,50 @@
 // Asking the clock worker an inspector question and keeping the last answer in a panel.
 
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { queryClock } from "../workers/clockClient";
 
 export type ClockQuery = Parameters<typeof queryClock>[0];
+
+const UNASKED = {};
+/** `queryClock`'s `fresh` for a panel's asks: the returned check, called as a read is sent, is true for the first ask
+ * since mounting and the first after `target` changes. Marked when sent, not when answered, so asks again before
+ * the first answer (the clock or the riders moving while trips calculate) wait their turn instead of each going at
+ * once (T-5631). */
+export function useFirstAsk(): (target?: unknown) => boolean {
+  const last = useRef<unknown>(UNASKED);
+  return (target) => {
+    const first = last.current !== target;
+    last.current = target;
+    return first;
+  };
+}
 
 /** The worker's answer to `req`, parsed, asked again when `deps` change; null until it comes (and
  * with a null `req`). A newer ask drops an older answer still on its way. The last answer stays
  * while the next is awaited, unless `reset`: then the panel is null in between. */
 export function useClockQuery<T>(req: ClockQuery | null, deps: unknown[], parse: (d: Float64Array) => T, reset = false): T | null {
   const [value, set] = useState<T | null>(null);
+  const first = useFirstAsk();
   useEffect(() => {
     if (!req) return;
     let on = true;
     if (reset) set(null);
-    void queryClock(req).then((d) => { if (on && d) set(parse(d)); });
+    void queryClock(req, false, () => on, first()).then((d) => { if (on && d) set(parse(d)); });
     return () => { on = false; };
   }, deps);
   return value;
 }
 
 /** The latest answer of `ask`, asked again when `deps` change; null until one comes. A null answer
- * (a worker busy with something newer) keeps the last one, and `ask` null asks nothing. */
-export function useLatestAnswer<T>(ask: (() => Promise<T | null>) | null, deps: unknown[]): T | null {
+ * (a worker busy with something newer) keeps the last one, and `ask` null asks nothing. `live` turns false once the
+ * answer is no longer wanted (`deps` changed, the panel gone): an ask of several questions checks it before each, as
+ * every question sent waits in the clock worker's one queue ahead of edits, previews and save switches (T-4541). */
+export function useLatestAnswer<T>(ask: ((live: () => boolean) => Promise<T | null>) | null, deps: unknown[]): T | null {
   const [value, set] = useState<T | null>(null);
   useEffect(() => {
     if (!ask) return;
     let on = true;
-    void ask().then((r) => { if (on && r) set(r); });
+    void ask(() => on).then((r) => { if (on && r) set(r); });
     return () => { on = false; };
   }, deps);
   return value;

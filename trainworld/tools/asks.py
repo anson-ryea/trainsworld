@@ -1,29 +1,35 @@
-"""Open asks by command (T-3667). Run from the maps root:
-  venv\Scripts\python.exe trainworld/tools/asks.py add --title "few words" --text "the whole question" --by <name>
+r"""Open asks by command (T-3667). Run from the maps root:
+  venv\Scripts\python.exe trainworld/tools/asks.py add --title "few words" --text "the whole question" --by <name> [--new]
+add prints earlier asks on the same subject with her answers, and refuses (exit 1) unless --new says it is a new question.
   venv\Scripts\python.exe trainworld/tools/asks.py answer <id> --note "what she said, or why it closed" [--by <name>]
   venv\Scripts\python.exe trainworld/tools/asks.py list [--full]
-notes/asks.json is the board's list of asks that are not tasks: [{id, title, text, since, by}], oldest first.
+notes/asks.json is the board's list of asks that are not tasks: [{id, title, text, since, by, role?}], oldest first.
 Ids are a-YYYY-MM-DD-N and are never reused: every add and answer is also appended to notes/asks-log.jsonl, and the
 next N for a day is one past the highest seen in the file or the log. Nothing else edits asks.json.
---root <dir> runs on another copy of trainworld/ (for testing)."""
+--root <dir> runs on another copy of trainworld/ (default: the main tree's, tools/twpaths.py)."""
 import argparse
 import json
 import os
 import re
 import sys
-import time
 from datetime import date, datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 from filelock import FileLock
+import inbox  # noqa: E402
+import goals  # noqa: E402
+import twpaths  # noqa: E402
 
-ID = re.compile(r"^a-(\d{4}-\d{2}-\d{2})-(\d+)$")
+ID =re.compile(r"^a-(\d{4}-\d{2}-\d{2})-(\d+)$")
+LONG_WORD = re.compile(r"[a-z]{5,}")
+TASK_ID = re.compile(r"T-\d+")
 
 
 class Store:
     def __init__(self, root):
+        self.root = root
         self.file = os.path.join(root, "notes", "asks.json")
         self.log = os.path.join(root, "notes", "asks-log.jsonl")
         self.lock = os.path.join(root, "notes", "asks.lock")
@@ -79,16 +85,38 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def cmd_add(s, a):
+def asked_before(s, title, text):
+    """Earlier asks on the same subject, newest 5, each with her answer: a shared task id in the title or text, or two
+    shared title words of 5+ letters."""
+    log = s.logged()
+    notes = {e.get("id"): e.get("note", "") for e in log if e.get("event") == "answer"}
+    words, tids = set(LONG_WORD.findall(title.lower())), set(TASK_ID.findall(f"{title} {text}"))
+    hits = [e for e in log if e.get("event") == "add" and (
+        tids & set(TASK_ID.findall(f"{e.get('title', '')} {e.get('text', '')}"))
+        or len(words & set(LONG_WORD.findall(e.get("title", "").lower()))) >= 2)]
+    return [f"  {e.get('id')} ({e.get('since', '')}) {e.get('title', '')}: {notes.get(e.get('id')) or 'still open'}"
+            for e in reversed(hits[-5:])]
+
+
+def cmd_add(s, a, source=""):
     with locked(s.lock):
         asks = s.asks()
+        before = asked_before(s, a.title, a.text)
+        if before and not a.new:
+            print("Asked before:\n" + "\n".join(before) + "\ndifferent question? rerun with --new")
+            return 1
         day = date.today().isoformat()
         aid = s.next_id(asks, day)
-        entry = {"id": aid, "title": a.title.strip(), "text": a.text.strip(), "since": day, "by": a.by}
+        entry = {"id": aid, "title": a.title.strip(), "text": a.text.strip() + source, "since": day, "by": a.by}
+        roles = inbox.session_roles(s.root)
+        if roles:
+            entry["role"] = roles[0]
         asks.append(entry)
         s.append({"event": "add", "at": now(), **entry})
         s.save(asks)
     print(f"{aid}: added ({len(asks)} open)")
+    if before:
+        print("Asked before:\n" + "\n".join(before))
     return 0
 
 
@@ -99,8 +127,25 @@ def cmd_answer(s, a):
         if hit is None:
             print(f"{a.id}: not an open ask (answered already, or a wrong id); `asks.py list` shows the open ones")
             return 1
+        event = {"event": "answer", "at": now(), "id": a.id, "title": hit.get("title", ""), "note": a.note, "by": a.by or ""}
+        if getattr(a, "yes", None) is not None:
+            ids = goals.split_ids(a.yes)
+            try:
+                catalog = goals.read_goals(s.root)
+                goals.validate(catalog, ids)
+            except ValueError as exc:
+                print(exc)
+                return 1
+            if not a.note.strip():
+                print("--yes needs her words in --note")
+                return 1
+            for gid in ids:
+                if not re.search(rf"\b{re.escape(gid)}\b", f"{hit.get('title', '')} {hit.get('text', '')}"):
+                    print(f"{a.id}: the ask does not name goal {gid}")
+                    return 1
+            event["goals_true"] = [{"id": gid, "sentence": catalog[gid].sentence} for gid in ids]
         asks = [x for x in asks if x is not hit]
-        s.append({"event": "answer", "at": now(), "id": a.id, "title": hit.get("title", ""), "note": a.note, "by": a.by or ""})
+        s.append(event)
         s.save(asks)
     print(f"{a.id}: answered, removed ({len(asks)} open)")
     return 0
@@ -129,21 +174,24 @@ def cmd_list(s, a):
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", default=os.path.dirname(HERE))
+    ap.add_argument("--root")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("add")
     p.add_argument("--title", required=True)
     p.add_argument("--text", required=True)
     p.add_argument("--by", required=True)
+    p.add_argument("--new", action="store_true")
     p = sub.add_parser("answer")
     p.add_argument("id")
     p.add_argument("--note", required=True)
+    p.add_argument("--yes", help="goals she explicitly confirmed, e.g. T5,L2 (quote her in --note)")
     p.add_argument("--by")
     p = sub.add_parser("list")
     p.add_argument("--full", action="store_true")
     a = ap.parse_args()
-    s = Store(a.root)
+    s = Store(a.root or str(twpaths.main()))
     sys.exit({"add": cmd_add, "answer": cmd_answer, "list": cmd_list}[a.cmd](s, a))
 
 
-main()
+if __name__ == "__main__":   # reports.py show --file-asks imports it
+    main()

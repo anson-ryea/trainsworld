@@ -3,15 +3,16 @@
 import { demandAt, lineSeconds } from "../game/clock";
 import { PERIODS, periodAt } from "../game/periods";
 import { t } from "../i18n";
+import { tipKeys } from "./tip";
 import { tPlace } from "../i18n/places";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Fragment, type JSX } from "preact";
 import { COUNT_MS, countingRiders, openings } from "../game/openingDay";
 import { createLine } from "../game/lineActions";
 import { boatsText, busesText, count, money } from "../game/format";
-import { DEMAND_INDEX, type Demand, type LineInput, type LineStats } from "../game/types";
+import type { Demand, LineInput, LineStats } from "../game/types";
 import { lineSort, selection, uiScale } from "../game/ui";
-import { busStopsById, listedLines, edit, renameLine, stationsById } from "../game/world";
+import { busStopsById, edit, renameLine, stationsById } from "../game/world";
 import { closedGroups, groupName, groupTree, lineGroups, setAllGroups, toggleGroup } from "../game/lineGroups";
 import "../game/groupsClosed";
 import { byHand, handOrder, setHandOrder } from "../game/handOrder";
@@ -28,25 +29,21 @@ import { DAY_KINDS } from "../game/days";
 import { demandView, lineFiguresIn } from "../game/demand";
 import { useClockQuery } from "./useClockQuery";
 import { Chip, Icon, SortHead } from "./widgets";
-import { composing } from "./keys";
 import { lineMoneyTip, Money } from "./MoneyText";
 import { locateLine } from "./locate";
-import { byNear, natural, Near, ScopeToggle } from "./listParts";
+import { byNear, linesFind, linesFindOpen, ListFind, ListFindButton, nameHas, natural, Near, ScopeToggle } from "./listParts";
+import { normalise } from "../game/nameMatch";
 import { pendingLabel, type PendingKind } from "../game/lineFigures";
 import { hiddenLines, setLinesHidden, showAllLines, visToggles } from "../game/lineVisibility";
 import { vehicleOf } from "../game/vehicle";
+import { lineTypeRank } from "../game/placeLineOrder";
 import { stationCity } from "../game/money";
 import { linesView, type LineCol } from "../game/linesView";
 import { LinesGear, TYPE_ICONS, typeName } from "./LinesGear";
+import { composing } from "../game/keys";
 
 /** the word for a line that is not running; nothing for a running one */
 const statusText = (s: string) => (s === "planned" ? t("linesTab.planned") : s === "broken" ? t("linesTab.broken") : "");
-/** T-3798: the Type sort's order: train, high speed, tram, bus, ferry */
-const lineTypeRank = (st: LineStats | undefined) => {
-  if (!st) return 0;
-  const v = vehicleOf(st);
-  return v === "train" ? (st.fast ? 1 : 0) : v === "tram" ? 2 : v === "bus" ? 3 : 4;
-};
 /** T-3808: a row's type, its icon with its name in the hover */
 function TypeCell({ rank }: { rank: number }) {
   const I = TYPE_ICONS[rank];
@@ -101,7 +98,7 @@ function MoneyToday({ l, st }: { l: LineInput; st: LineStats }) {
   if (!d || !profitKnown(l)) return <span class="val w-linemoney" />;
   const run = runningToday(l, st), up = upkeepToday(l, st), net = d.dayFares - run - up;
   return (
-    <span class="val w-linemoney" data-tip={lineMoneyTip(d.dayFares, run, up, st.bus?.ferry ? "boats" : st.tram ? "trams" : !!st.bus, dayNote(l, st))}>
+    <span class="val w-linemoney" data-tip={lineMoneyTip(d.dayFares, run, up, vehicleOf(st), dayNote(l, st))}>
       <Money dollars={net} />
     </span>
   );
@@ -185,7 +182,7 @@ export function LinesTab() {
   // T-1677, T-2279: every running train line's crowding by period on its own kind of day, for the
   // trains cells, asked again when the network or the boarding account changes: one ask per kind of
   // day, a fixed six so the hooks hold
-  const crowdLines = (w ? listedLines(w) : []).filter((l) => w!.lineStats[l.id]?.status === "running");
+  const crowdLines = (w ? w.save.lines : []).filter((l) => w!.lineStats[l.id]?.status === "running");
   const acct = accountVersion.value;
   const kindOf = (l: LineInput) => kindIn(lineCountry(l.stops), Math.floor(lineSeconds(w!.lineStats[l.id]) / 86400));
   const byKind = DAY_KINDS.map((k) => crowdLines.filter((l) => kindOf(l) === k).map((l) => l.num));
@@ -234,8 +231,6 @@ export function LinesTab() {
   const usable = (l: LineInput, v: Float64Array | undefined) => (v && v.length >= PERIODS.length * PERIOD_STRIDE && lineFiguresIn(demandView.value, l.id, l.stops.length) ? v : undefined);
   const crowdOf = (l: LineInput) => usable(l, kindAt[kindOf(l)].get(l.num));
   const sel = selection.value;
-  // T-309: each line's demand level now in its own local time
-  const levOf = (id: string) => DEMAND_INDEX[demandAt(lineSeconds(w.lineStats[id]))];
   const tod = today.peek();
   const newLine = async () => {
     if (creating) return;
@@ -244,7 +239,7 @@ export function LinesTab() {
   };
   // a line that is not running has no train count and no riders: it sorts as zero
   // T-3521: today's kind of day's trains
-  const trains = (id: string) => (w.lineStats[id]?.status === "running" ? trainsNowAt(id, levOf(id)) : 0);
+  const trains = (id: string) => (w.lineStats[id]?.status === "running" ? trainsNowAt(id) : 0);
   // T-1813: while the player's hand order holds, no sort
   const hand = handOrder.value.lines;
   // T-3799: the columns the gear turned off
@@ -254,10 +249,10 @@ export function LinesTab() {
   const key = hand.length ? null : sortOff ? "name" : lineSort.value.key, dir = sortOff ? 1 : lineSort.value.dir;
   const isSel = (id: string) => (sel?.kind === "line" || sel?.kind === "train") && sel.line === id;
   // T-332: only the viewed place unless the world is chosen
-  const sc = scopedLists(w.save.stations, listedLines(w), (k, id) => k === "line" && isSel(id), key === "near");
+  const sc = scopedLists(w.save.stations, w.save.lines, (k, id) => k === "line" && isSel(id), key === "near");
   // T-3816: the gear's filters, on top of the scope. The choices are the whole game's, so they hold still as the
   // view moves; a turned-off choice the game does not offer now (another game's city) counts for nothing.
-  const listed = listedLines(w);
+  const listed = w.save.lines;
   const stAt = stationsById(w), busAt = busStopsById(w);
   const cityIds = new Map<string, Set<string>>();
   for (const l of listed) {
@@ -278,8 +273,19 @@ export function LinesTab() {
     return !offCities.size || !cs.size || [...cs].some((c) => !offCities.has(c));
   };
   const leftOut = offModes.size || offCities.size ? listed.filter((l) => !passes(l)).length : 0;
+  const groups = lineGroups(listed), tree = groupTree(listed);
+  // the name filter: a line of that name, and every line in a group of that name (the group's row then shows them all)
+  const q = normalise(linesFind.value);
+  const named = new Set<string>();
+  if (q) {
+    for (const l of listed) if (nameHas(l.name, q)) named.add(l.id);
+    for (const [g, n] of tree) {
+      const ls = groups.get(g) ?? n.lines;
+      if (nameHas(groupName(ls, g), q)) for (const l of ls) named.add(l.id);
+    }
+  }
   /** the selected line stays listed, as the scope keeps it */
-  const shows = (l: LineInput) => passes(l) || isSel(l.id);
+  const shows = (l: LineInput) => (passes(l) && (!q || named.has(l.id))) || isSel(l.id);
   // T-670: on the whole world, a city column once lines start in two or more cities (a line's city is where its first stop is)
   const cityOf = new Map<string, string>();
   if (sc.zone === null && col("city")) {
@@ -292,8 +298,7 @@ export function LinesTab() {
   // T-1791: a group is one row, sorted by its lines' figures added up; it shows, with all its
   // lines, when any of them is in the viewed place. T-3423: a group's members are lines and groups,
   // to any depth; `ls` is every line in it. T-3816: a group shows if any line in it passes the gear's filters, and
-  // inside it only those that pass; its figures are still every line's.
-  const groups = lineGroups(listed), tree = groupTree(listed);
+  // inside it only those that pass; its figures are still every line's. The name filter goes the same way.
   const parentOf = (g: number) => { const p = tree.get(g)?.parent ?? 0; return tree.has(p) ? p : 0; };
   /** the group a line sits straight in, 0 for none */
   const homeOf = (l: LineInput) => (l.group && tree.has(l.group) ? l.group : 0);
@@ -539,7 +544,7 @@ export function LinesTab() {
           <>
             {col("riders") && <RidersToday l={l} />}
             {col("money") && <MoneyToday l={l} st={st} />}
-            {col("trains") && <TrainsNow line={l.id} n={trainsNowAt(l.id, levOf(l.id))} period={periodOf(l)} at={periodAt(lineSeconds(st))} bus={!!st.bus} ferry={!!st.bus?.ferry} tram={!!st.tram} v={crowdOf(l)} lev={demandAt(lineSeconds(st))} stops={l.stops.length} flip={lineReversed(l, w, !!st.loop)} ends={endNames(l)} />}
+            {col("trains") && <TrainsNow line={l.id} n={trainsNowAt(l.id)} period={periodOf(l)} at={periodAt(lineSeconds(st))} bus={!!st.bus} ferry={!!st.bus?.ferry} tram={!!st.tram} v={crowdOf(l)} lev={demandAt(lineSeconds(st))} stops={l.stops.length} flip={lineReversed(l, w, !!st.loop)} ends={endNames(l)} />}
           </>
         )}
         {col("kind") && <TypeCell rank={lineTypeRank(st)} />}
@@ -582,23 +587,27 @@ export function LinesTab() {
   };
   const ghost = drag?.on ? w.save.lines.find((l) => l.id === drag.id) : undefined;
   const ghostGroup = drag?.on && drag.id.startsWith("g:") ? findGroup(Number(drag.id.slice(2))) : undefined;
+  const hasLines = w.save.lines.length > 0;
+  const findOpen = hasLines && (linesFindOpen.value || linesFind.value.length > 0);
   return (
     <>
       <div class="line-list-actions">
         <span style={{ display: "flex", gap: "6px" }}>
-          <button class="btn text" data-guide="line" data-tip={t("linesTab.newLineTip", { key: "N" })} onClick={newLine} disabled={creating}><Icon.plus />{t("linesTab.newLine")}<span class="key muted">N</span></button>
+          <button class="btn text" data-guide="line" data-tip={tipKeys(t("linesTab.newLineTip", { key: "N" }))} onClick={newLine} disabled={creating}><Icon.plus />{t("linesTab.newLine")}<span class="key muted">N</span></button>
         </span>
         <span class="list-vis">
           {/* T-3420: hide mode; leaving it shows every line again */}
           <button class={"btn icon" + (eyes ? " on" : "")} data-tip={eyes ? t("linesTab.showAllLines") : t("linesTab.hideLines")} aria-label={eyes ? t("linesTab.showAllLines") : t("linesTab.hideLines")} aria-pressed={eyes}
             onClick={() => { if (visToggles.peek()) showAllLines(); visToggles.value = !visToggles.peek(); }}><Icon.eye /></button>
-          <ScopeToggle />
           <LinesGear modes={modeChoices} cities={cityChoices} leftOut={leftOut} />
+          {hasLines && <ListFindButton open={linesFindOpen} text={linesFind} on={findOpen} />}
+          <ScopeToggle />
         </span>
       </div>
-      {items.length === 0 && <p class="muted">{listedLines(w).length === 0 ? t("linesTab.none") : t("linesTab.noneHere")}</p>}
+      {findOpen && <ListFind text={linesFind} open={linesFindOpen} />}
+      {items.length === 0 && <p class="muted">{w.save.lines.length === 0 ? t("linesTab.none") : q && sorted.some((it) => it.ls.some((l) => shownIds.has(l.id) && passes(l))) ? t("linesTab.noMatch") : t("linesTab.noneHere")}</p>}
       <div ref={boxRef} class={"lines-box" + (showCity ? " with-city" : "") + (key === "near" ? " near-on" : "") + (eyes ? " vis-on" : "")}>
-      {listedLines(w).length > 0 && <SortHead sort={lineSort} hand={hand.length ? () => setHandOrder("lines", []) : undefined} cols={[
+      {w.save.lines.length > 0 && <SortHead sort={lineSort} hand={hand.length ? () => setHandOrder("lines", []) : undefined} cols={[
         { key: "name", label: t("linesTab.colName"), tip: t("linesTab.sortName"), first: 1 },
         ...(showCity ? [{ key: "city" as const, label: t("linesTab.colCity"), tip: t("linesTab.sortCity"), first: 1 as const, cls: "w-city", left: true }] : []),
         ...([

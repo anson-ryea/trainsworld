@@ -24,13 +24,13 @@ try {
   check(tb.pressed['Double track'] === true, 'double is the default');
   const double = await price();
   tb = await g.act.tool('track', { tracks: 1 });
-  check(tb.pressed['Single track'] && !tb.pressed['Quad track'], 'picking single sets it');
+  check(tb.pressed['Single track'] && !tb.pressed['4 tracks'], 'picking single sets it');
   const single = await price();
   check(single.startsWith('0.6') && double.startsWith('1.0') || single !== double, `price shows the single multiple (${double} -> ${single})`);
   tb = await g.act.tool('track', { tracks: 4 });
-  check(tb.pressed['Quad track'] && !tb.pressed['Single track'], 'quad clears single');
+  check(tb.pressed['4 tracks'] && !tb.pressed['Single track'], 'quad clears single');
   tb = await g.act.tool('track', { tracks: 1 });
-  check(tb.pressed['Single track'] && !tb.pressed['Quad track'], 'single clears quad');
+  check(tb.pressed['Single track'] && !tb.pressed['4 tracks'], 'single clears quad');
   tb = await g.act.tool('track', { type: 'hsr' }).catch(() => g.see.toolbar());
   check(tb.type === 'High speed' ? !tb.pressed['Single track'] : true, 'high speed clears single');
   tb = await g.act.tool('track', { type: 'regular', tracks: 1 }).catch(() => g.see.toolbar());
@@ -46,19 +46,19 @@ try {
   const st = await g.act.placeStation([(W[0] + E[0]) / 2, (W[1] + E[1]) / 2]);
   check(st.ok, `a station goes on single track ${JSON.stringify({ ok: st.ok, issue: st.ok ? null : st.notes.map((n) => n.text).join(" / ") })}`);
 
-  // double up on single track, and a single branch off double track: both answer without a fault
+  // Add a track on single track (T-4024; was double up), and a single branch off double track: both answer without a fault
   const odd = await g.page.evaluate(async () => {
     const tw = window.tw, c = tw.client;
     const pause = (ms) => new Promise((d) => setTimeout(d, ms));
     const one = tw.world.value.edges.find((e) => e.tracks === 1);
-    const up = await c.edit({ op: 'doubleUp', edge: one.id });
+    const up = await c.edit({ op: 'addTrack', edges: [one.id], side: 0 });
     await pause(300);
     const p = tw.lngLatToPack(-79.6, 40.5), q = tw.lngLatToPack(-79.55, 40.5);
-    const dbl = await c.edit({ op: 'route', from: { kind: 'free', x: p.x, y: p.y, level: 0 }, to: { kind: 'free', x: q.x, y: q.y, level: 0 }, pis: [], single: false });
+    const dbl = await c.edit({ op: 'route', from: { kind: 'free', x: p.x, y: p.y, level: 0 }, to: { kind: 'free', x: q.x, y: q.y, level: 0 }, pis: [], tracks: 2 });
     await pause(400);
     const e = tw.world.value.edges.filter((x) => x.tracks === 2).pop();
     const n = tw.world.value.nodes.get(e.a), m = tw.world.value.nodes.get(e.b);
-    const br = await c.edit({ op: 'route', from: { kind: 'edge', edge: e.id, x: (n.x + m.x) / 2, y: (n.y + m.y) / 2 }, to: { kind: 'free', x: (n.x + m.x) / 2 + 200, y: (n.y + m.y) / 2 + 600, level: 0 }, pis: [], single: true, ramp: true });
+    const br = await c.edit({ op: 'route', from: { kind: 'edge', edge: e.id, x: (n.x + m.x) / 2, y: (n.y + m.y) / 2 }, to: { kind: 'free', x: (n.x + m.x) / 2 + 200, y: (n.y + m.y) / 2 + 600, level: 0 }, pis: [], tracks: 1, ramp: true });
     await pause(400);
     return { up: up?.ok ?? up, dbl: dbl?.ok, br: br?.ok, brTracks: tw.world.value.edges.slice(-1)[0]?.tracks };
   });

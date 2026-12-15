@@ -7,9 +7,10 @@
 // and a shot of the sheet (sheet.png) and of each city once playable (<city>.png).
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
 
-const OUT = join(ARTIFACTS, 't3225');
+const OUT = join(ARTIFACTS, 't3225', process.env.T3225_OUT ?? '');
+const until = process.env.T3225_UNTIL ?? 'playable';
 await mkdir(OUT, { recursive: true });
 const url = process.argv[2] ?? 'http://localhost:6136/';
 const all = JSON.parse(await readFile(new URL('../app/src/game/realNetworks.json', import.meta.url), 'utf8'));
@@ -24,7 +25,7 @@ for (const city of cities) {
   try {
     page = await chrome.ctx.newPage();
     collectErrors(page, errors);
-    await page.goto(`${url}?debug=1&v=${Date.now()}`);
+    await page.goto(`${url}?debug=1&v=${Date.now()}`, GAME_NAVIGATION);
     // a fresh profile opens on the new game sheet (t2850-main-menu.mjs)
     await page.waitForSelector('.start-menu .new-game-mode', { timeout: 120000 });
     await page.click('.start-menu .new-game-mode [data-mode="sandbox"]');
@@ -44,7 +45,7 @@ for (const city of cities) {
       document.querySelector('.start-menu .new-game-start').click();
       return t;
     });
-    await page.waitForFunction(() => window.__t?.playable !== undefined, undefined, { timeout: 900000, polling: 1000 });
+    await page.waitForFunction(key => window.__t?.[key] !== undefined, until, { timeout: 900000, polling: 1000 });
     Object.assign(row, await page.evaluate(() => {
       const w = window.tw.world.value;
       return { ...Object.fromEntries(Object.entries(window.__t).map(([k, v]) => [k, +(v / 1000).toFixed(1)])),
@@ -67,5 +68,5 @@ for (const city of cities) {
   await writeFile(join(OUT, `load-${city}.json`), JSON.stringify(row, null, 1));
 }
 const bad = rows.filter((r) => r.failed || r.errors.length);
-console.log(`${rows.length - bad.length} of ${rows.length} loaded and reached playable with no errors${bad.length ? '; not: ' + bad.map((r) => r.city).join(' ') : ''}`);
+console.log(`${rows.length - bad.length} of ${rows.length} loaded and reached ${until} with no errors${bad.length ? '; not: ' + bad.map((r) => r.city).join(' ') : ''}`);
 process.exit(bad.length ? 1 : 0);

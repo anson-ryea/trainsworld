@@ -54,7 +54,7 @@ export interface Cluster {
   nodeGlobal: Uint32Array;
   /** everything its result depends on, so an unchanged cluster can keep its result */
   sig: string;
-  /** T-1862: `sig` less the service values (run times, trains an hour, span) */
+  /** T-1862: `sig` less the service values (run times, trains an hour, span, gaps) */
   shape: string;
   /** T-124: per period, everything that period's result depends on: `sig` less the other demand
    * levels' run times and trains an hour */
@@ -93,13 +93,16 @@ function hashOf(parts: (ArrayBufferView | string)[]): string {
 
 /**
  * The network's clusters, each holding at least one population. `whole` (`?perfOff=clusters`)
- * gives one cluster of everything, the network as it came; `oneMarket` (`?perfOff=split`) joins the
+ * gives one cluster of everything, the network as it came; `oneMarket` (`?perfOff=oneMarket`) joins the
  * market's zones into one node. Lines and stations no population can
  * reach belong to no cluster: nobody rides them, so their figures are zero.
  */
 export function splitClusters(n: DemandNetwork, cities: { id: CityId; box: Box }[], marketZones: Float64Array | null, rounds: number, whole = false, oneMarket = false): Cluster[] {
   const market = !!marketZones;
   const S = n.stXY.length / 2, L = n.lineN.length, P = cities.length;
+  // (each cluster's run times and trains an hour are cut out period by period; the sim's older layout of three rows,
+  // which `per_period` still takes, would hand a cluster another line's, T-4707)
+  if (n.times.length !== TIMES_PER_STOP * n.stops.length || n.tph.length !== PERIODS.length * L) throw new Error(`demand network: ${n.times.length} run times and ${n.tph.length} trains an hour for ${L} lines of ${n.stops.length} stops, not ${TIMES_PER_STOP} a stop and ${PERIODS.length} a line`); // i18n-ignore
   const lineOff = lineOffsets(n);
   // T-377: per open 6 km zone its world id, then its sites' box in degrees (`IntercityApi.zone_boxes`)
   const M = marketZones ? marketZones.length / 5 : 0;
@@ -171,7 +174,7 @@ export function splitClusters(n: DemandNetwork, cities: { id: CityId; box: Box }
         }
       }
     }
-    // `?perfOff=split`: the market's zones as one node
+    // `?perfOff=oneMarket`: the market's zones as one node
     if (oneMarket) for (let k = 1; k < M; k++) join(MARKET, MARKET + k);
   }
   // the clusters, in the order of their first population
@@ -323,7 +326,7 @@ export function reachView(n: DemandNetwork, c: Cluster, reach: Uint8Array): PopV
     o += p;
   });
   const at = spans.flatMap(([l, a, b]) => Array.from({ length: b - a + 1 }, (_, k) => lineOff[l] + a + k)), ls = spans.map(([l]) => l);
-  const net: DemandNetwork = { frame: n.frame, stXY, complex, ...passagesOf(n, stLocal), ...slicedOf(n, ls, at, stations), lineN, stops, ...backOf(back, stops), times, tph, cars, fare: n.fare, hopKm, ...fareWOf(n, nodeGlobal), ...fzLinesOf(n, nodeGlobal, hopKm), span: spanOf(n, nodeGlobal), ...catchesOf(n, at) };
+  const net: DemandNetwork = { frame: n.frame, stXY, complex, ...passagesOf(n, stLocal), ...slicedOf(n, ls, at, stations), lineN, stops, ...backOf(back, stops), times, tph, cars, fare: n.fare, hopKm, ...fareWOf(n, nodeGlobal), ...fzLinesOf(n, nodeGlobal, hopKm), span: spanOf(n, nodeGlobal), ...gapsOf(n, nodeGlobal), ...islandsOf(n, nodeGlobal), ...catchesOf(n, at) };
   return { net, stLocal, nodeGlobal, pads: Uint32Array.from(pads) };
 }
 
@@ -378,6 +381,8 @@ function backOf(back: Uint32Array | null, stops: Uint32Array): { back?: Uint32Ar
 export const SLICED = {
   ups: "station", // T-1281, T-3740: upgrades
   fz: "station", // fare zones
+  fareS: "station", // T-6525: per-station rate fare multiple (default 1)
+  baseS: "station", // T-6525: per-station base fare multiple (default 1)
   ferry: "line", // T-2196
   tram: "line", // T-2926
   pierLines: "line", // T-3888
@@ -387,14 +392,16 @@ export const SLICED = {
 /** The whole network's `SLICED` fields for a view's `lines`, stops `at` (whole-network stop indices, in the view's
  * stop order) and `stations`. An array that is not one per line, stop or station is logged and left out. */
 function slicedOf(n: DemandNetwork, lines: number[], at: number[], stations: number[]): Pick<DemandNetwork, keyof typeof SLICED> {
-  const out: Record<string, Uint8Array | Uint32Array> = {};
+  const out: Record<string, Uint8Array | Uint32Array | Float32Array> = {};
   const size = { line: n.lineN.length, stop: n.stops.length, station: n.stXY.length / 2 };
   for (const [name, kind] of Object.entries(SLICED)) {
     const all = n[name as keyof typeof SLICED];
     if (!all) continue;
     if (all.length !== size[kind]) { console.error(`demand network: ${name} has ${all.length} entries, one per ${kind} wants ${size[kind]}`); continue; }
     const idx = kind === "line" ? lines : kind === "stop" ? at : stations;
-    if (idx.some((i) => all[i])) out[name] = all instanceof Uint8Array ? Uint8Array.from(idx, (i) => all[i]) : Uint32Array.from(idx, (i) => all[i]);
+    if (all instanceof Float32Array) {
+      if (idx.some((i) => all[i] !== 1)) out[name] = Float32Array.from(idx, (i) => all[i]);
+    } else if (idx.some((i) => all[i])) out[name] = all instanceof Uint8Array ? Uint8Array.from(idx, (i) => all[i]) : Uint32Array.from(idx, (i) => all[i]);
   }
   return out;
 }
@@ -421,11 +428,26 @@ function fzLinesOf(n: DemandNetwork, nodeGlobal: Uint32Array, hopKm: Float32Arra
 
 /** T-842: the whole network's span for the route nodes `nodeGlobal` names, period by period. */
 function spanOf(n: DemandNetwork, nodeGlobal: Uint32Array): Float32Array {
+  return perPeriodNode(n.span, n, nodeGlobal);
+}
+/** T-4514: the whole network's shared stretches' gaps for the route nodes `nodeGlobal` names, as `spanOf` */
+function gapsOf(n: DemandNetwork, nodeGlobal: Uint32Array): { gaps?: Float32Array } {
+  const g = perPeriodNode(n.gaps, n, nodeGlobal);
+  return g.length ? { gaps: g } : {};
+}
+/** T-3978: the whole network's island platform ids for the route nodes `nodeGlobal` names; absent when all 0 */
+function islandsOf(n: DemandNetwork, nodeGlobal: Uint32Array): { islands?: Uint32Array } {
+  if (!n.islands) return {};
+  const out = Uint32Array.from(nodeGlobal, (r) => n.islands![r]);
+  return out.some((v) => v) ? { islands: out } : {};
+}
+/** a value per period and route node of the whole network, for the route nodes `nodeGlobal` names; empty where all are 1 */
+function perPeriodNode(v: Float32Array | undefined, n: DemandNetwork, nodeGlobal: Uint32Array): Float32Array {
   const all = 2 * n.stops.length, here = nodeGlobal.length;
-  if (!n.span || n.span.length !== PERIODS.length * all) return new Float32Array(0);
+  if (!v || v.length !== PERIODS.length * all) return new Float32Array(0);
   const out = new Float32Array(PERIODS.length * here);
-  for (let q = 0; q < PERIODS.length; q++) for (let r = 0; r < here; r++) out[q * here + r] = n.span[q * all + nodeGlobal[r]];
-  return out.some((v) => v !== 1) ? out : new Float32Array(0);
+  for (let q = 0; q < PERIODS.length; q++) for (let r = 0; r < here; r++) out[q * here + r] = v[q * all + nodeGlobal[r]];
+  return out.some((x) => x !== 1) ? out : new Float32Array(0);
 }
 
 function subNetwork(n: DemandNetwork, lineOff: Uint32Array, cities: CityId[], market: boolean, marketKey: string, stations: number[], lines: number[], rounds: number, frameKey: string): Cluster {
@@ -451,13 +473,14 @@ function subNetwork(n: DemandNetwork, lineOff: Uint32Array, cities: CityId[], ma
   });
   const span = spanOf(n, nodeGlobal);
   const at = lines.flatMap((l) => Array.from({ length: n.lineN[l] }, (_, k) => lineOff[l] + k));
-  const net: DemandNetwork = { frame: n.frame, stXY, complex, ...passagesOf(n, stLocal), ...slicedOf(n, lines, at, stations), lineN, stops, ...backOf(back, stops), times, tph, cars, fare: n.fare, hopKm, ...fareWOf(n, nodeGlobal), ...fzLinesOf(n, nodeGlobal, hopKm), span, ...catchesOf(n, at) };
+  const net: DemandNetwork = { frame: n.frame, stXY, complex, ...passagesOf(n, stLocal), ...slicedOf(n, lines, at, stations), lineN, stops, ...backOf(back, stops), times, tph, cars, fare: n.fare, hopKm, ...fareWOf(n, nodeGlobal), ...fzLinesOf(n, nodeGlobal, hopKm), span, ...gapsOf(n, nodeGlobal), ...islandsOf(n, nodeGlobal), ...catchesOf(n, at) };
   const head = `${cities.join(",")}|${market}|${marketKey}|${rounds}|${n.fare.base}|${n.fare.perKm}|${frameKey}${curveKnots(n.fare).join(",")}|${JSON.stringify(n.fare.scales ?? {})}${n.fare.byCity ? `|c${JSON.stringify(n.fare.cityScales ?? {})}` : ""}${transferFare(n.fare) ? `|x${transferFare(n.fare)}` : ""}${net.fz && n.fare.zones?.length ? `|z${JSON.stringify(n.fare.zones.map((a) => [a.id, chargedPrices(n.fare, a)]))}` : ""}`;
   // the optional parts only where there are any, each after its name: two of one shape (passages and separated
   // pairs, T-4048) never read as each other
-  const opt = { ups: net.ups, passages: net.passages, apart: net.apart, catchN: net.catchN, catchXY: net.catchXY, fareW: net.fareW, baseW: net.baseW, ferry: net.ferry, tram: net.tram, pierLines: net.pierLines, streetStops: net.streetStops, back: net.back, fz: net.fz, fzDist: net.fzDist, fzPassOff: net.fzPassOff, fzPass: net.fzPass };
+  const opt = { ups: net.ups, passages: net.passages, apart: net.apart, catchN: net.catchN, catchXY: net.catchXY, fareW: net.fareW, baseW: net.baseW, fareS: net.fareS, baseS: net.baseS, ferry: net.ferry, tram: net.tram, pierLines: net.pierLines, streetStops: net.streetStops, back: net.back, fz: net.fz, fzDist: net.fzDist, fzPassOff: net.fzPassOff, fzPass: net.fzPass, islands: net.islands };
   const ups = Object.entries(opt).flatMap(([k, v]) => (v ? [k, v] : []));
-  const sig = hashOf([head, stXY, complex, ...ups, lineN, stops, times, tph, cars, hopKm, span]);
+  // (T-4514: the gaps only where there are any, so other networks keep their keys)
+  const sig = hashOf([head, stXY, complex, ...ups, lineN, stops, times, tph, cars, hopKm, span, ...(net.gaps ? ["gaps", net.gaps] : [])]);
   const shape = hashOf([head, stXY, complex, ...ups, lineN, stops, cars, hopKm]);
   // T-3542: each period's own run times and trains an hour
   const P = PERIODS.length;
@@ -472,8 +495,11 @@ function subNetwork(n: DemandNetwork, lineOff: Uint32Array, cities: CityId[], ma
     });
     return hashOf([`${head}|period ${q}`, stXY, complex, ...ups, lineN, stops, lt, lp, cars, hopKm]); // i18n-ignore
   });
-  // T-842: a period's own span, where there is one
-  const nr = 2 * nStops;
-  const psig = PERIODS.map((_, q) => span.length ? hashOf([periodSig[q], span.subarray(q * nr, (q + 1) * nr)]) : periodSig[q]);
+  // T-842: a period's own span, where there is one; T-4514: its own gaps alike
+  const nr = 2 * nStops, gaps = net.gaps;
+  const psig = PERIODS.map((_, q) => {
+    const own = span.length ? hashOf([periodSig[q], span.subarray(q * nr, (q + 1) * nr)]) : periodSig[q];
+    return gaps ? hashOf([own, "gaps", gaps.subarray(q * nr, (q + 1) * nr)]) : own;
+  });
   return { cities, market, marketKey, net, lines: Uint32Array.from(lines), stLocal, nodeGlobal, sig, shape, psig };
 }

@@ -5,21 +5,45 @@ agent judgement (docs/world-run.md "Running the pipeline"; design notes/T-535.md
     python -I pipeline/world_run.py run    [select] [options]  build, gate, register, join, clean up
     python -I pipeline/world_run.py join   [--countries ..] [--jobs N]
                                                                the joint solve for every gated row
+    python -I pipeline/world_run.py join --reseam [--ids a,b] [--dry]
+                                                               seams.py, then the solves again of the
+                                                               shipped packs whose seamless factor moved (T-2112)
     python -I pipeline/world_run.py status                     rows by status, parked reasons, locks
+    python -I pipeline/world_run.py sweep-osm [--dry-run]      delete the OSM downloads of fully shipped extracts
+    python -I pipeline/world_run.py mark-gated --batch B [--rows a,b] [--dry]
+                                                               built rows batch B's gate shipped, their packs no
+                                                               newer than the verdict, set gated (T-5883)
 
-    select   --rows a,b,c  (in plan order, any status but shipped or gated) | --countries GB,PT |
+    select   --rows a,b,c  (in plan order, any status but shipped; gated ones go straight to the join) |
+             --countries GB,PT (planned, built and gated rows) |
              --limit N (the next N planned or half-done rows in plan order; default 10)
+             --rows a,b,c --rebuild T-123  shipped (parked, built) rows built again on today's code
+                              (T-4659, T-5711): the whole call is refused if any row is gated, held, claimed by a
+                              live run, or shipped but not registered; then the shared files and the packs of every
+                              country their joint solve touches are backed up (tools/country/backup.py T123 <batch>),
+                              and the rows set planned and claimed in one plan write, so no other run or replan takes
+                              them between. A row built, gated, shipped, or parked with its pack intact since a
+                              --rebuild of the same task set it planned (source.rebuilt_for, T-5889, T-5931) keeps its
+                              status: a retry builds only what the last try did not. Builds replace the old pack; the
+                              newest freeze keeps it, unpublished, until the new one gates (freeze.py carried/). The
+                              run exits 3 if any of them ends unshipped (restore.py names the undo). With `plan`, what
+                              it would do; nothing written.
+             --retry-unchanged "<why>"  retry a parked or failed --rows row unchanged since it failed (T-5719), else skipped
+             --origins f.json with --rebuild, {id: [lon, lat]}: those rows' new origins, set in the
+                              same plan write (old kept as source.origin_was; T-1765,
+                              checks/zone_new_origins.py --out makes one)
     options  --jobs N         cores in all (default 2; 12 only on an overnight run Anita approves)
              --workers W      rows built at once (default N, each step on one thread: a build
                               step uses about 0.9 cores whatever threads it is given, T-966)
              --port P         the runner's own Vite for the gate's browser check (default 6360);
                               runners at once need a port each
              --no-browser     gate without the browser check
-             --no-join        stop after the regions: gated rows stay registered, status "gated",
-                              for one `join` once every parallel run is done (T-786)
+             --no-join        stop after the regions, gated rows registered, for one `join` once
+                              every parallel run is done (T-786)
              --build-only     download, read and build only: rows stay "built", for a later run
                               to gate (once a rented machine's wave, T-1065)
-             --keep-downloads keep the region's .osm.pbf and OSM caches
+             --keep-downloads keep the run's .osm.pbf and OSM caches
+             --merged-solve   a joint solve takes a member with no res-9 copy on its merged pack (T-6177 trial)
              --coarse T       4 km blocks where every 2 km zone makes under T trip ends a weekday
                               (T-852, coarse_zones.py, a step before routes); off by default
              --root DIR       a scratch tree instead of this one (below)
@@ -33,38 +57,41 @@ see the solve's changes.
 A run goes a region at a time: rows sharing a Geofabrik extract, chained, in plan order. For each:
 download (or reuse) and read its extracts, then per row build_city, places, routes, merge_cells,
 everyday_rates (status "built"); meanwhile the gate on the built rows in chunks (T-1978),
-each registered with its market pack against a snapshot taken before the chunk (status "shipped",
-or "parked" with the failing checks, unregistered again); then the region's downloads are deleted.
+each registered with its market pack against a snapshot taken before the chunk (status "gated" with
+the hash of its .json and .bin, T-5883, or "parked" with the failing checks, unregistered again).
 The next region downloads and reads while this one builds (T-1980, one ahead). After the last
-region, the joint gravity groups the batch's gated packs joined, one solve a group for the whole
-batch (T-723), the group re-gated after it (a FAIL restores the group and parks its new packs);
+region, seams.py (the seamless pairs of the registered packs, T-2112), then the joint gravity groups the batch's gated packs joined, one solve a group for the whole
+batch (T-723), the group re-gated after it, both in its stage (solve_stage.py; a FAIL leaves the live packs and parks its new ones);
 then market_zones and local trips, the routed drives of the new places (market_drives.py, T-2054), and
 a freeze of the data for publishing (pipeline/freeze.py,
-T-928). Status and a record of
+T-928), status "shipped". Last, the downloads of each extract whose rows of the run all shipped or
+parked are deleted (T-5888). A run whose extracts would take the OSM downloads kept on disk past
+osm_sweep.KEEP_MAX (15 GB) is refused at its start, before anything is downloaded or reset: split it
+by region. Status and a record of
 times live in each row of pipeline/world_plan.json; a report a batch goes to
 ../artifacts/trainworld/world_run/<batch>/.
 
 Stop: ctrl-c, or create trainworld/data/work/world_run/STOP (`status` and the run's first line print
-the path; with --root, that tree's). The city under way finishes its steps first; gating and joining
-wait for the next run, which takes up rows where they were. A run fault (the TW_SIM_DIR copy without
+the path; with --root, that tree's). The city under way finishes its steps first; the rows a gate
+shipped stay gated, whatever ends the run, and the next run (or `join`) takes up rows where they were:
+built ones are gated, gated ones joined, unless their pack changed since its verdict. A run fault (the TW_SIM_DIR copy without
 its `data`/`app` junctions, a gate or re-gate that leaves no result) stops the run without parking
-anything for it. A step whose log has not grown for QUIET_S dumps its stack into its log. The run
-ends by printing `status`.
+anything for it. A step dumps stacks into its log after QUIET_S of silence and once at STEP_ALARM_S (1 h), when
+the runner messages the orchestrator via inbox.send (also on the first parked/failed row and run/join end; skipped under REBUILDQ_JOB, --dry, --root, or non-main trees). The run
+ends by printing `status`, then exits 0 only if it did what it was asked (Run.end, T-5736): 2 a run fault, 1 a row asked
+for not shipped or a report problem (3 with --rebuild).
 
 Each step runs in its own process (`world_run.py step ...`, `python -I`), with OMP_NUM_THREADS and
 CARGO_BUILD_JOBS from --jobs; TW_SIM_DIR and TW_CARGO_TARGET_DIR pass through, for a copy of sim/
 while the tree's own is mid-edit. With --root, every step's paths into data/packs, data/work,
 app/ and the world plan point into that tree instead (data/raw there should be a junction to this
-tree's, so caches are shared; sim/ a copy, for the gate's rates test), and the browser check is
+tree's, so caches are shared; sim/ a copy, for the gate's rates program), and the browser check is
 off, since Vite serves only this tree.
 """
 import ast
 import contextlib
 import datetime
-import hashlib
 import importlib
-import importlib.abc
-import importlib.machinery
 import json
 import os
 import re
@@ -75,29 +102,50 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path, PurePath
+from pathlib import Path
 
 HERE = Path(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, str(HERE))
+import built_dirs  # noqa: E402
+import gate_record  # noqa: E402
+import osm_sweep  # noqa: E402
+import row_caches  # noqa: E402
+import run_report  # noqa: E402
+import solve_stage  # noqa: E402
+import work_from_home  # noqa: E402
+from gate_record import pack_sha  # noqa: E402
+from rebuild import Rebuild  # noqa: E402
+from run_redirect import Redirect  # noqa: E402
 REAL = HERE.parent
 MAPS = REAL.parent
 OSM = REAL / "data/raw/osm"
 UA = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-requests)"}
 BUILD_STEPS = ["build", "stations", "places", "routes", "merge", "everyday"]
 VITE_FILES = (".json", ".bin", ".boundary.geojson", ".places.json", ".market.json")  # vite.config.ts copies these
-CACHES = (".points.fgb", ".stations.fgb", ".areas.fgb", ".water.fgb", ".ways2.npz")  # an extract's OSM caches
+CACHES = (".points.fgb", ".stations.fgb", ".areas.fgb", ".water.fgb", ".piers.fgb", ".ways2.npz")  # an extract's OSM caches
 QUIET_S = 1200  # a step whose log has not grown this long dumps its stack into the log (T-764)
+STEP_ALARM_S = 3600  # a step still running after 1 h dumps its stack once and alerts the orchestrator (T-6037)
 MODULE_OUTLINES = {"england", "france", "germany", "usa"}  # plan_hooks giving a boundary_file (T-555)
 # A step still running after this long is stopped and its row parks (four times as long for a row
 # over BIG_PEOPLE): the longest seen, a 20M pack's build, takes under an hour on 3 cores.
-STEP_LIMIT_S = {"build_city": 5400, "routes": 3600, "pack_gate": 5400, "intercity": 7200, None: 1800}
+STEP_LIMIT_S = {"build_city": 5400, "routes": 3600, "pack_gate": 5400, "intercity": 7200, "fit_board": 7200, None: 1800}
 MARKET_BASE_S, MARKET_S_PER_ZONE = 1800, 2  # the join's market step: 1800 s plus 2 s per registered zone (T-2627)
 DRIVES_S = 3600  # the join's routed drives (T-2054): minutes for a country; routing every place, after a recipe change, is longer
 BIG_PEOPLE = 15e6
-# T-1978: while a region builds, its built rows are gated in chunks of at least this many (each
-# chunk pays a snapshot, a register and a Vite start, about 2 minutes); the rest once its builds
-# end. 0: one gate after the builds. A chunk takes GATE_SLOTS of the run's build slots.
-GATE_CHUNK = int(os.environ.get("TW_GATE_CHUNK", 10))
+# T-1978, T-5932: a region's built rows are gated in chunks of at most this many (while building once
+# GATE_CHUNK wait, and in chunks of GATE_CHUNK after builds end so a fault costs one small chunk;
+# at least 1). A chunk takes GATE_SLOTS of the run's build slots.
+GATE_CHUNK = max(1, int(os.environ.get("TW_GATE_CHUNK", 10)))
 GATE_SLOTS = 2
+
+
+def named_rows(opts, plan_rows=()):
+    """Row ids a `world_run.py run` names, before --limit, claim or retry skips."""
+    if opts.get("rows"):
+        return [w for w in opts["rows"].split(",") if w]
+    cs = set(opts["countries"].split(",")) if opts.get("countries") else None
+    st = ("planned", "built", "gated") if cs else ("planned", "built")  # --limit alone leaves gated to `join` (T-5883)
+    return [r["id"] for r in plan_rows if r.get("status") in st and (cs is None or r.get("iso2") in cs)]
 
 
 class RunFault(Exception):
@@ -106,8 +154,8 @@ class RunFault(Exception):
 
 def browser_fault(results):
     """T-2399: the message when 3 or more gated rows' browser checks all failed the same way (results: {id: the
-    gate's result}), which says the app or the check is broken, not the rows; None otherwise."""
-    sigs = {i: (r.get("browser") or {}).get("sig") for i, r in results.items()}
+    gate's result; a row not sampled has no `pass`, T-5884), which says the app or the check is broken, not the rows."""
+    sigs = {i: b.get("sig") for i, r in results.items() if "pass" in (b := r.get("browser") or {})}
     if len(sigs) >= 3 and all(sigs.values()) and len(set(sigs.values())) == 1:
         return f"the browser check failed the same way on all {len(sigs)} rows ({next(iter(sigs.values()))}), so the app or the check is at fault"
     return None
@@ -139,95 +187,36 @@ class Slots:
 
 
 def shared():
-    """pipeline/shared_lock (the runner runs with -I, so the pipeline is not on the path)."""
-    if str(HERE) not in sys.path:
-        sys.path.insert(0, str(HERE))
-    import shared_lock
-    return shared_lock
+    """pipeline/shared_lock, imported at first use (HERE is on the path from the top of this file)."""
+    return importlib.import_module("shared_lock")
+
+
+def run_commit():
+    """pipeline/run_commit, imported at first use."""
+    return importlib.import_module("run_commit")
+
+
+def simbin_mod():
+    """pipeline/simbin, imported at first use."""
+    return importlib.import_module("simbin")
+
+
+def step_compile_error(log, tail=None):
+    """T-5050: the cargo/rustc compile error in the latest step written to `log` (from its last
+    `### ` header), or in `tail` when the log is absent (tests). None when not a compile error."""
+    text = None
+    if log is not None:
+        p = Path(log)
+        if p.exists():
+            raw = p.read_text(encoding="utf-8", errors="replace")
+            idx = raw.rfind("\n### ")
+            text = raw[idx + 1:] if idx >= 0 else raw
+    if text is None and tail is not None:
+        text = str(tail)
+    return simbin_mod().compile_error(text)
 
 
 # ================================================================ a step, in its own process
-
-def _norm(p):
-    return os.path.normcase(os.path.normpath(str(p)))
-
-
-class Redirect:
-    """Points every loaded pipeline module's paths into data/packs, data/work, app/ and the world
-    plan of this tree at a scratch tree instead; the tree root itself too, so paths a module joins
-    at run time land there. Module constants, and function defaults, are rewritten as each module
-    finishes loading."""
-    KEEP = {("osm_units", "PACKS")}  # the real packs, which a new outline is cut along
-
-    def __init__(self, root):
-        self.root = os.path.normpath(str(root))
-        self.rootn = _norm(root)
-        r = os.path.normpath(str(REAL))
-        self.real = _norm(r)
-        self.prefixes = [(_norm(os.path.join(r, *p.split("/"))), os.path.join(self.root, *p.split("/")))
-                         for p in ("data/packs", "data/work", "app", "pipeline/world_plan.json", "pipeline/borders.json")]
-        self.code = [_norm(HERE), _norm(REAL / "checks")]
-
-    def value(self, v):
-        if isinstance(v, (str, PurePath)) and len(str(v)) >= len(self.real):
-            o = os.path.normpath(str(v))
-            s = os.path.normcase(o)
-            new = None
-            if s == self.rootn or s.startswith(self.rootn + os.sep):
-                return v  # already in the scratch tree (a scratch tree inside data/work, say)
-            if s == self.real:
-                new = self.root
-            else:
-                for src, dst in self.prefixes:
-                    if s == src or s.startswith(src + os.sep):
-                        new = dst + o[len(src):]
-                        break
-            if new is not None:
-                return type(v)(new) if isinstance(v, PurePath) else new
-        elif isinstance(v, tuple):
-            return tuple(self.value(x) for x in v)
-        return v
-
-    def module(self, m):
-        for k, v in list(vars(m).items()):
-            if k.startswith("__") or (m.__name__, k) in self.KEEP:
-                continue
-            if callable(v) and getattr(v, "__module__", None) == m.__name__ and hasattr(v, "__defaults__"):
-                if v.__defaults__:
-                    v.__defaults__ = self.value(v.__defaults__)
-                if v.__kwdefaults__:
-                    v.__kwdefaults__ = {a: self.value(x) for a, x in v.__kwdefaults__.items()}
-                continue
-            nv = self.value(v)
-            if nv is not v:
-                setattr(m, k, nv)
-        if m.__name__ == "intercity" and isinstance(getattr(m, "REGISTRY", None), dict):
-            m.REGISTRY = json.loads((Path(self.root) / "app/src/game/registry.json").read_text(encoding="utf-8"))
-
-    def ours(self, origin):
-        o = _norm(origin)
-        return any(o.startswith(c + os.sep) for c in self.code)
-
-    def install(self):
-        red = self
-
-        class Finder(importlib.abc.MetaPathFinder):
-            def find_spec(self, name, path, target=None):
-                spec = importlib.machinery.PathFinder.find_spec(name, path)
-                if spec is None or not spec.origin or not red.ours(spec.origin) or spec.loader is None:
-                    return None
-                run = spec.loader.exec_module
-
-                def exec_module(module, run=run):
-                    run(module)
-                    red.module(module)
-                spec.loader.exec_module = exec_module
-                return spec
-        sys.meta_path.insert(0, Finder())
-        for name, m in list(sys.modules.items()):
-            if name != "__main__" and getattr(m, "__file__", None) and self.ours(m.__file__):
-                self.module(m)
-
 
 def run_main(modname, args):
     """A pipeline script's `if __name__ == "__main__":` block, run in its already imported (and,
@@ -251,10 +240,10 @@ def step_main(argv):
         import faulthandler
         faulthandler.dump_traceback_later(int(os.environ["TW_FAULT_S"]), repeat=True, file=sys.stderr)
     elif os.environ.get("TW_STEP_LOG"):
-        quiet_watch(os.environ["TW_STEP_LOG"], int(os.environ.get("TW_QUIET_S", QUIET_S)))
+        quiet_watch(os.environ["TW_STEP_LOG"], int(os.environ.get("TW_QUIET_S", QUIET_S)), int(os.environ.get("TW_STEP_ALARM_S", STEP_ALARM_S)))
     sys.path[:0] = [str(HERE), str(REAL / "checks")]
     if argv and any(a in ("--help", "-h") for a in argv[1:]):
-        return step_help(argv[0])  # before anything imports or runs: no step may see --help (T-2398)
+        return run_report.step_help(argv[0], HERE, REAL)  # before anything imports or runs: no step may see --help (T-2398)
     root = os.environ.get("TW_RUN_ROOT")
     if root:
         Redirect(root).install()
@@ -262,7 +251,7 @@ def step_main(argv):
     if not name.startswith("@"):
         return run_main(name, args)
     out = {"@read_extract": read_extract, "@groups": groups_of,
-           "@preview": preview, "@corridors": corridors_file}[name](args)
+           "@preview": run_report.preview, "@corridors": corridors_file}[name](args)
     if out is not None:
         print("RESULT " + json.dumps(out))
 
@@ -270,6 +259,8 @@ def step_main(argv):
 def corridors_file(args):
     """T-4199: the market's corridor file (tools/corridor_file.mjs) over the run root's rows, drives and demand WASM."""
     root = Path(os.environ.get("TW_RUN_ROOT") or REAL)
+    if root.resolve() == REAL.resolve():  # it loads this tree's demand WASM and app/ sources
+        shared().wait_app(REAL)
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     r = subprocess.run(["node", str(root / "tools/corridor_file.mjs"), "--strict", "--need-drives", *args], cwd=str(root.parent),
                        stdout=sys.stdout, stderr=subprocess.STDOUT, creationflags=flags)
@@ -277,32 +268,23 @@ def corridors_file(args):
         raise SystemExit(r.returncode)
 
 
-def step_help(name):
-    """`step <name> --help` (or -h): the script's docstring, read from its source without importing
-    or running it. Whatever flags the step parses itself, it never gets to see the help flag."""
-    print(f"world_run.py step {name} [args...]")
-    if name.startswith("@"):
-        print("a runner piece (@read_extract, @groups, @preview, @corridors); see its function in world_run.py")
-        return
-    path = next((p for d in (HERE, REAL / "checks") for p in [d / (name + ".py")] if p.exists()), None)
-    if path is None:
-        raise SystemExit(f"no step named {name} in pipeline/ or checks/")
-    doc = ast.get_docstring(ast.parse(path.read_text(encoding="utf-8-sig")))
-    print(f"\n{path}\n\n{doc or '(no docstring; read the script for its arguments)'}")
-    print("\nThe step was not run. Its own flags are in its source; --help is never passed on.")
-
-
-def quiet_watch(log, secs):
-    """Every thread's stack into the step's log once the log has not grown for `secs`, and again
-    after each further `secs` of silence. faulthandler's timer is C, so it fires even while C code
-    holds the GIL; a thread re-arms it whenever the log grows."""
+def quiet_watch(log, secs, alarm=STEP_ALARM_S):
+    """Dump stacks into the step's log after `secs` of silence (C timer, fires even while C holds the GIL),
+    re-armed whenever the log grows, plus a one-off dump at `alarm` seconds from step start (T-6037)."""
     import faulthandler
     faulthandler.dump_traceback_later(secs, repeat=True, file=sys.stderr)
+    t0 = time.time()
 
     def watch():
-        size = -1
+        size, dumped = -1, False
         while True:
             time.sleep(min(30, secs / 4))
+            if not dumped and alarm and time.time() - t0 >= alarm:
+                dumped = True
+                with contextlib.suppress(OSError):
+                    sys.stderr.write(f"\n--- step still running after {alarm / 60:.0f} min (STEP_ALARM_S); thread stacks ---\n")
+                    sys.stderr.flush()
+                    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
             try:
                 s = os.path.getsize(log)
             except OSError:
@@ -334,46 +316,16 @@ def groups_of(ids):
     return intercity.solve_units(reg, intercity.ROOT, only=ids)
 
 
-def preview(ids):
-    """For a dry run: each id's planned extent against the registered packs and the other ids,
-    within GAP_KM (the groups it would join)."""
-    import shapely
-    from shapely.geometry import shape
-    import intercity
-    root = intercity.ROOT
-    reg = json.loads((root / "app/src/game/registry.json").read_text(encoding="utf-8"))
-    ext = json.loads((root / "data/work/worldplan/extents.geojson").read_text(encoding="utf-8"))
-    plan = {f["properties"]["id"]: shapely.make_valid(shape(f["geometry"])) for f in ext["features"]}
-    packs = {c["id"]: intercity.outline(root / f"data/packs/{c['id']}.boundary.geojson") for c in reg["cities"]
-             if (root / f"data/packs/{c['id']}.boundary.geojson").exists()}
-    out = {}
-    for i in ids:
-        g = plan.get(i)
-        if g is None:
-            out[i] = {"error": "no extent in data/work/worldplan/extents.geojson"}
-            continue
-        near = {}
-        for j, s in list(packs.items()) + [(k, plan[k]) for k in ids if k != i and k in plan]:
-            gb, sb = g.bounds, s.bounds
-            if sb[0] - 2 < gb[2] and gb[0] - 2 < sb[2] and sb[1] - 2 < gb[3] and gb[1] - 2 < sb[3]:
-                d = intercity.gap_km(g, s)
-                if d <= intercity.GROUP_GAP_KM:
-                    near[j] = round(d, 1)
-        out[i] = {"near": near}
-    return out
-
-
 # ================================================================ the run, in the parent
 
-class Run:
+class Run(Rebuild):
     def __init__(self, opts):
         self.o = opts
         self.root = Path(opts["root"]).resolve() if opts.get("root") else REAL
+        built_dirs.res9(self.root)
         self.scratch = self.root != REAL
-        self.plan_path = self.root / "pipeline/world_plan.json"
-        self.reg_path = self.root / "app/src/game/registry.json"
-        self.packs = self.root / "data/packs"
-        self.work = self.root / "data/work"
+        self.plan_path, self.reg_path = self.root / "pipeline/world_plan.json", self.root / "app/src/game/registry.json"
+        self.packs, self.work = self.root / "data/packs", self.root / "data/work"
         self.stop_file = self.work / "world_run/STOP"
         self.batch = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         base = (self.root / "artifacts") if self.scratch else (MAPS / "artifacts/trainworld/world_run")
@@ -389,10 +341,13 @@ class Run:
         self.slots = Slots(self.workers)
         self.gate_turn = threading.Lock()
         self.streak = (None, 0)  # T-775: the last park's reason, as compared, and how many in a row
+        self._short_told = False  # T-6037: at most one "first row short" message per run (guarded by self.lock)
         self.stopping = False
         self.vite = None
-        self.frozen = None  # the gate's copy of app/ (freeze_app, T-2298)
-        self.everyday = None  # the gate's rates test, built once a run (build_everyday)
+        self.frozen = None  # the run's copy of app/ every gate serves (freeze_app, T-2298, T-5885)
+        self.frozen_sim = None  # the run's copy of sim/ (freeze_sim, T-5050)
+        self.code = None  # simbin.code_on at the run's start (may_start), in each park's stamp: a fix landing mid-run was not tried
+        self.everyday = None  # the gate's rates program, built once a run (build_everyday)
         self.report = {"batch": self.batch, "root": str(self.root), "jobs": self.jobs, "rows": {}, "regions": []}
 
     # ---------------------------------------------------------------- files
@@ -433,7 +388,6 @@ class Run:
         with self.held("registry", f"unregister {' '.join(ids)}"[:200]):
             reg = self.registry()
             before = len(reg["cities"])
-            gone = [c["center"] for c in reg["cities"] if c["id"] in ids and c.get("center")]
             reg["cities"] = [c for c in reg["cities"] if c["id"] not in ids]
             gone = len(reg["cities"]) != before
             if gone:
@@ -464,20 +418,126 @@ class Run:
         if stale:
             ok, _, tail = self.step("market_zones", stale, self.logs / "market-heal.log")
             if not ok:
-                self.report.setdefault("problems", []).append(f"market packs naming gone places not rewritten ({' '.join(stale)[:200]}): {str(tail)[-300:]}")
+                self.problem(f"market packs naming gone places not rewritten ({' '.join(stale)[:200]}): {str(tail)[-300:]}")
+
+    def problem(self, msg, note=False):
+        """A part of what the run was asked to do that it did not do, so the run ends not done (end); with note, only
+        worth knowing (report.txt's note lines)."""
+        self.report.setdefault("notes" if note else "problems", []).append(msg)
+
+    def end(self, asked=(), want="shipped", undo=None):
+        """T-5736: the exit code says whether the run did what it was asked, so a queue job is done only when its output
+        shipped: 2 a run fault; else 3 (--rebuild, printing its undo) or 1 when a row asked for ended short of `want`
+        (built < gated < shipped) or the report has a problem; else 0."""
+        if "fault" in self.report:
+            sys.exit(2)
+        now, steps, n = {r["id"]: r["status"] for r in self.rows()}, ("built", "gated", "shipped"), len(self.report.get("problems", []))
+        left = [f"{i} {now.get(i)}" for i in asked if now.get(i) not in steps[steps.index(want):]]
+        why = [f"not {want}: {', '.join(left)}"] * bool(left) + [f"{n} problems (above)"] * bool(n)
+        if undo:
+            print(f"--rebuild: to undo the whole batch (nothing else may have written since): {undo}" if left or self.report.get("fit_held") else
+                  f"--rebuild: every row shipped; the backup goes once checked clean ({undo.split(' --go')[0]} lists it)", flush=True)
+        if why:
+            print(f"not done: {'; '.join(why)}", flush=True)
+            sys.exit(3 if undo and left else 1)
+
+    def tell(self, text):
+        """Send one line to the active orchestrator via inbox.send; scratch or non-main runs send nothing."""
+        if self.scratch:
+            return None
+        try:
+            if not shared().twpaths.is_main(REAL):  # shared() also adds tools/ to sys.path before any lock
+                return None
+            import inbox
+            head = f"[world_run, automatic] batch {self.batch}" + (f" (rq {rq})" if (rq := os.environ.get("REBUILDQ_JOB")) else "")
+            return inbox.send(" ".join(f"{head}: {text}".split()))
+        except Exception as e:  # noqa: BLE001 (messaging must never fail a run or mask its exit code)
+            print(f"world_run.tell failed ({type(e).__name__}: {e})", file=sys.stderr)
+            return None
+
+    def tell_end(self, code=0, err=None):
+        """Send one run-end message; skipped for dry runs, scratch runs, and under REBUILDQ_JOB."""
+        if os.environ.get("REBUILDQ_JOB") or self.o.get("dry"):
+            return None
+        try:
+            return self.tell(run_report.end_body(self.report, self.logs, code, err))
+        except Exception as e:  # noqa: BLE001 (messaging must never mask the run's exit code)
+            print(f"world_run.tell_end failed ({type(e).__name__}: {e})", file=sys.stderr)
+            return None
 
     def stop_asked(self):
         return self.stopping or self.stop_file.exists()
 
+    # ---------------------------------------------------------------- gated rows (T-5883)
+
+    def regate_changed(self, ids):
+        """Of these gated rows, those whose pack changed since their verdict (gate_record.changed) go back to `built`,
+        to be gated again; returns them."""
+        rows = {r["id"]: r for r in self.rows()}
+        moved = gate_record.changed(rows, self.packs, ids)
+        if moved:  # out of the registry too: no join, seams or freeze may take a pack no verdict judged
+            with self.held("packs", "unregister stale packs"):
+                self.unregister(moved)
+        for i in moved:
+            self.set_row(i, "built", gated=None, gate_sha=None)
+            print(f"  {i}: its pack changed since its gate ({rows[i]['run'].get('gated')}); back to built, to be gated again", flush=True)
+        return moved
+
+    def register_gated(self, ids, L):
+        """The rows to join, under the packs lock: gated rows the registry lost since their gate (a restore, a hand
+        unregister) registered again with their market packs, as the gate did; a register failure is a run fault,
+        the rows staying gated. Their verdict stands: the gate judged the pack, which is unchanged (regate_changed)."""
+        have = {c["id"] for c in self.registry()["cities"]}
+        gone = [i for i in ids if i not in have]
+        if gone:
+            log = f"{L}.register-gated.log"
+            ok, _, tail = self.step("register", gone + ["--market"], log)
+            if ok:
+                print(f"  gated, registered again: {' '.join(gone)}", flush=True)
+            else:
+                self.unregister(gone)
+                err = step_compile_error(log, tail)
+                why = f"sim/ did not compile ({err})" if err else str(tail)[-300:]
+                raise RunFault(f"register failed ({why}); {' '.join(gone)} stay gated (see {log})")
+        return ids
+
+    def disk_cap(self, rows, reset, dry=False):
+        """T-5888: the extracts this run reads (a row to build; `reset` rows are built afresh) and those of rows other
+        live runs claim and still build, against osm_sweep.KEEP_MAX before anything is downloaded or reset: SystemExit
+        naming them (dry: the message returned) when they would take the downloads kept on disk past it."""
+        mine = {e for r in rows if r["id"] in reset or self.needs_build(r) for e in r["extracts"]}
+        if not mine:
+            return None
+        import geofabrik
+        why = osm_sweep.over_cap(OSM, mine, {e for r in self.rows() if self.claimed(r) and self.needs_build(r) for e in r["extracts"]}, geofabrik.size)
+        if why and not dry:
+            raise SystemExit(f"refused, nothing changed: {why}")
+        return why
+
+    def mark_gated(self):
+        """`mark-gated --batch B [--rows a,b] [--dry]`: built rows batch B's gate shipped, set gated (gate_record.mark)."""
+        b = self.o.get("batch") or ""
+        if not b:
+            raise SystemExit("mark-gated needs --batch <batch>")
+        main = osm_sweep.main_tree(REAL).parent / "artifacts/trainworld/world_run"  # a worktree's batches are the main tree's
+        gd = next((p for p in (self.logs.parent / b / "gate", main / b / "gate") if p.is_dir()), None)
+        if gd is None:
+            raise SystemExit(f"no gate results for batch {b} under {self.logs.parent}")
+        gate_record.mark(self.plan_path, self.packs, gd, self.claimed, {c["id"] for c in self.registry()["cities"]},
+                         set(self.o["rows"].split(",")) if self.o.get("rows") else None, self.o.get("dry"), b)
+
     # ---------------------------------------------------------------- one step
 
-    def step(self, name, args, log, threads=None, env=None, quiet=False, big=False, limit=None):
+    def step(self, name, args, log, threads=None, env=None, quiet=False, big=False, limit=None, abort=None):
         """(ok, seconds, the RESULT line's value or the log's last lines). A step outside a row's
         build gets every core of --jobs: a run's regions go one at a time, so its builds are idle."""
         t = threads or self.jobs
         e = dict(os.environ, OMP_NUM_THREADS=str(t), OPENBLAS_NUM_THREADS=str(t), MKL_NUM_THREADS=str(t),
                  RAYON_NUM_THREADS=str(t), CARGO_BUILD_JOBS=str(t), PYTHONIOENCODING="utf-8", **(env or {}))
-        if self.scratch:
+        if self.frozen_sim and "TW_SIM_DIR" not in e:
+            e["TW_SIM_DIR"] = str(self.frozen_sim / "sim")
+            e.setdefault("TW_CARGO_TARGET_DIR", str(self.frozen_sim / "target"))
+        if self.scratch and not (env or {}).get("TW_RUN_ROOT"):  # a solve's step runs in its stage
             e["TW_RUN_ROOT"] = str(self.root)
         log = Path(log)
         e["TW_STEP_LOG"] = str(log)
@@ -491,18 +551,25 @@ class Run:
             p = subprocess.Popen([sys.executable, "-I", "-u", os.path.abspath(__file__), "step", name, *args],
                                  stdout=f, stderr=subprocess.STDOUT, env=e, cwd=str(MAPS), creationflags=flags)
             limit = limit or STEP_LIMIT_S.get(name, STEP_LIMIT_S[None]) * (4 if big else 1)
-            size, still, said = -1, time.time(), False
+            alarm = int(e.get("TW_STEP_ALARM_S", STEP_ALARM_S))
+            size, still, said, alarmed, why = -1, time.time(), False, False, None
             while True:
                 try:
-                    code = p.wait(timeout=min(30, hush / 4))
+                    code = p.wait(timeout=2 if abort else min(30, hush / 4))
                     break
                 except subprocess.TimeoutExpired:
                     pass
                 now = time.time()
-                if now - t0 >= limit:
+                why = abort() if abort else None
+                if why or now - t0 >= limit:
                     self.kill(p)
                     code = None
                     break
+                if not alarmed and alarm and now - t0 >= alarm:
+                    alarmed = True
+                    what = f"{name} {run_report.clip(' '.join(args), 120)}".strip()
+                    tail = "" if e.get("TW_FAULT_S") else " | stack dumped into the log at the hour"
+                    self.tell(f"step still running after {(now - t0) / 60:.0f} min: {what} | log {log}{tail}")
                 s = log.stat().st_size
                 if s != size:
                     size, still, said = s, now, False
@@ -512,17 +579,14 @@ class Run:
                     said = True
         secs = round(time.time() - t0, 1)
         text = log.read_text(encoding="utf-8", errors="replace")
-        res = None
-        for ln in text.splitlines():
-            if ln.startswith("RESULT "):
-                res = json.loads(ln[7:])
+        res = run_report.step_result(text)
         if code is None:
-            res = f"stopped after {limit / 60:.0f} minutes (STEP_LIMIT_S); last lines: " + " | ".join(text.rstrip().splitlines()[-3:])
+            res = why or f"stopped after {limit / 60:.0f} minutes (STEP_LIMIT_S); last lines: " + " | ".join(text.rstrip().splitlines()[-3:])
         elif res is None:
             res = "\n".join(text.rstrip().splitlines()[-6:])
         if not quiet:
             print(f"    {name} {' '.join(a for a in args if len(a) < 60)[:80]}: "
-                  f"{'ok' if code == 0 else 'TIMED OUT' if code is None else 'FAILED'} {secs:.0f} s", flush=True)
+                  f"{'ok' if code == 0 else 'STOPPED' if why else 'TIMED OUT' if code is None else 'FAILED'} {secs:.0f} s", flush=True)
         return code == 0, secs, res
 
     @staticmethod
@@ -543,31 +607,51 @@ class Run:
 
     def select(self):
         rows = sorted(self.rows(), key=lambda r: r["order"])
-        busy = {r["id"]: self.claimed(r) for r in rows if self.claimed(r)}
-        if self.o.get("rows"):
-            want = self.o["rows"].split(",")
-            missing = [w for w in want if w not in {r["id"] for r in rows}]
-            if missing:
-                raise SystemExit(f"not plan rows: {missing}")
-            gated = [r["id"] for r in rows if r["id"] in want and r["status"] == "gated"]
-            if gated:
-                print(f"gated, for `join`: {' '.join(gated)}")
-            pick = [r for r in rows if r["id"] in want and r["status"] not in ("shipped", "gated")]
-        else:
-            pick = [r for r in rows if r["status"] in ("planned", "built")]
-            if self.o.get("countries"):
-                cs = set(self.o["countries"].split(","))
-                pick = [r for r in pick if r.get("iso2") in cs]
-        if busy:
-            taken = [f"{r['id']} ({busy[r['id']]})" for r in pick if r["id"] in busy]
-            if taken:
-                print(f"claimed by a live run, left out: {' '.join(taken)}")
-            pick = [r for r in pick if r["id"] not in busy]
+        busy, self.left_out = {r["id"]: self.claimed(r) for r in rows if self.claimed(r)}, []
+        if self.o.get("origins") and not self.o.get("rebuild"):
+            raise SystemExit("--origins goes with --rebuild only")
+        if self.o.get("rebuild"):
+            return self.rebuild_rows(rows, busy)
+        want = named_rows(self.o, rows)
+        if self.o.get("rows") and (missing := [w for w in want if w not in {r["id"] for r in rows}]):
+            raise SystemExit(f"not plan rows: {missing}")
+        want_set = set(want)
+        pick = [r for r in rows if r["id"] in want_set and (not self.o.get("rows") or r["status"] != "shipped")]
+        self.left_out = [r["id"] for r in pick if r["id"] in busy] if self.o.get("countries") else []
+        if busy and (taken := [f"{r['id']} ({busy[r['id']]})" for r in pick if r["id"] in busy]):
+            print(f"claimed by a live run, left out: {' '.join(taken)}")
+        pick = [r for r in pick if r["id"] not in busy]
+        pick = self.skip_unchanged(pick)
         return pick if self.o.get("rows") else pick[:int(self.o.get("limit") or 10)]
+
+    def skip_unchanged(self, rows):
+        """T-5719: parked or failed rows unchanged since their failure (simbin.ran_on) are left out, not counted
+        against the run, unless --retry-unchanged "<why>"."""
+        if simbin_mod().why_given(self.o.get("retry_unchanged"), "--retry-unchanged"):
+            return rows
+        sb, same, code = simbin_mod(), {}, None
+        for r in rows:
+            run = r.get("run") or {}
+            if r["status"] != "parked" and not run.get("failed"):
+                continue
+            if code is None:
+                code = sb.code_on(self.root)
+            if r["status"] == "parked" and sb.unchanged(self.root, run, r, code=code):
+                same[r["id"]] = ("parked", run.get("parked", "?"), run.get("reason", ""))
+            elif run.get("failed") and sb.unchanged(self.root, run["failed"], r, code=code):
+                f = run["failed"]
+                same[r["id"]] = (f"failed ({f.get('stage', '?')})", f.get("at", "?"), f.get("reason", ""))
+        for i in sorted(set(same) - set(self.report.setdefault("skipped", {}))):
+            what, when, why = same[i]
+            print(f"{i}: skipped, unchanged since {what} {when} ({why[:120]})", flush=True)
+        self.report["skipped"].update({i: why for i, (_, _, why) in same.items()})
+        return [r for r in rows if r["id"] not in same]
 
     def claim(self, rows):
         """Mark the rows as this run's, under the plan lock; rows another live run claimed in the
-        meantime are dropped. Returns the rows kept."""
+        meantime are dropped. Returns the rows kept. With --rebuild, every row not planned is set planned
+        in the same write (T-4659), so it builds afresh, the status it had kept in run.rebuilt_from."""
+        origins = self.new_origins()
         with self.held("plan", "claim rows"):
             doc = shared().read_json(self.plan_path)
             by = {r["id"]: r for r in doc["metros"] if r.get("units")}
@@ -578,7 +662,18 @@ class Run:
                     print(f"  {r['id']}: claimed by {self.claimed(cur)} meanwhile, left out", flush=True)
                     continue
                 cur.setdefault("run", {})["claim"] = self.batch
-                keep.append(r)
+                reset = self.resets(cur)
+                if self.o.get("rebuild") and not self.rebuilt_already(cur):
+                    cur.setdefault("source", {})["rebuilt_for"] = self.o["rebuild"]  # a row planned already too (T-5889)
+                if reset:
+                    print(f"  {cur['id']} {cur['name']}: {cur['status']} -> planned, rebuilt for {self.o['rebuild']}", flush=True)
+                    cur["run"]["rebuilt_from"] = cur["status"]
+                    cur["status"] = "planned"
+                if r["id"] in origins and cur["origin"] != origins[r["id"]]:
+                    cur.setdefault("source", {})["origin_was"] = cur["origin"]
+                    cur["origin"] = origins[r["id"]]
+                    print(f"  {cur['id']}: origin {cur['source']['origin_was']} -> {cur['origin']}", flush=True)
+                keep.append(cur)
             shared().write_atomic(self.plan_path, json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
         return keep
 
@@ -615,28 +710,35 @@ class Run:
 
     def dry(self):
         rows = self.select()
+        if self.o.get("rebuild"):
+            origins = self.new_origins()
+            for r in rows:
+                print(f"--rebuild {self.o['rebuild']}: {r['id']} {r['name']} {r['status']}"
+                      f"{' (kept: rebuilt for it already)' if self.rebuilt_already(r) else ' -> planned' if r['status'] != 'planned' else ''}"
+                      f"{'; origin ' + str(r['origin']) + ' -> ' + str(origins[r['id']]) if r['id'] in origins else ''}")
+            reset = [r["id"] for r in rows if self.resets(r)]
+            if reset:
+                self.rebuild_backup(reset, dry=True)
+        why = self.disk_cap(rows, [r["id"] for r in rows if self.resets(r)], dry=True)
+        print(f"OSM downloads: {why or 'within the cap'}")
         regs = self.regions(rows)
         print(f"{len(rows)} rows in {len(regs)} regions; jobs {self.jobs}: {self.workers} at a time, {self.threads} threads each; "
               f"browser check {'on, Vite on ' + str(self.port) if self.browser else 'off'}; root {self.root}")
         ok, _, prev = self.step("@preview", [r["id"] for r in rows], self.work / "world_run/preview.log", threads=1, quiet=True)
-        prev = prev if ok and isinstance(prev, dict) else {}
-        for k, reg in enumerate(regs, 1):
-            exs = sorted({e for r in reg for e in r["extracts"]})
-            print(f"region {k}: {', '.join(exs)}")
-            for e in exs:
-                stem = OSM / e.replace("/", "_")
-                have = [c for c in CACHES if Path(str(stem) + c).exists()]
-                pbf = Path(str(stem) + ".osm.pbf").exists()
-                print(f"  {e}: {'cached' if len(have) == len(CACHES) else ('pbf on disk' if pbf else 'to download')}"
-                      f"{'; caches ' + ' '.join(have) if have and len(have) < len(CACHES) else ''}")
-            for r in reg:
-                p = prev.get(r["id"], {})
-                near = ", ".join(f"{j} {d:g} km" for j, d in sorted(p.get("near", {}).items(), key=lambda x: x[1]))
-                print(f"  {r['order']:>4} {r['id']} {r['name']} ({r.get('iso2')}, {r['people'] / 1e6:.2f}M, "
-                      f"{sum(len(v) for v in r['units'].values())} units, {r['archetype']}{', ' + r['module'] if r.get('module') else ''})"
-                      f" status {r['status']}{'; joins ' + near if near else ''}")
+        run_report.dry_plan(regs, prev if ok and isinstance(prev, dict) else {}, OSM, CACHES)
 
     # ---------------------------------------------------------------- the run
+
+    def may_start(self, sim=True):
+        """SystemExit, nothing run, while the STOP file is there or (sim) sim/ does not build."""
+        if self.stop_file.exists():
+            raise SystemExit(f"{self.stop_file} exists: delete it to run")
+        self.code = simbin_mod().code_on(self.root)
+        try:
+            if sim:
+                self.check_sim()
+        except RunFault as x:
+            raise SystemExit(f"RUN FAULT, nothing run: {x}")
 
     def start(self):
         """The batch's log folder (a second run started in the same second gets its pid added) and
@@ -651,78 +753,94 @@ class Run:
         return self.held(f"batch-{self.batch}", "the run")
 
     def go(self):
+        # asked: every --rows row (a skipped or claimed one too), else the rows selected and --countries' claimed ones
+        asked = self.o["rows"].split(",") if self.o.get("rows") else []
+        want, undo = "built" if self.o.get("build_only") else "gated" if self.o.get("no_join") else "shipped", None
         if not self.select():
             print("nothing to build")
-            return
-        if self.stop_file.exists():
-            raise SystemExit(f"{self.stop_file} exists: delete it to run")
+            return self.end(asked or self.left_out, want)
         if self.browser:
             self.check_port()
-        try:
-            self.check_sim()
-        except RunFault as x:
-            raise SystemExit(f"RUN FAULT, nothing run: {x}")
+        self.may_start()
         with self.start():
-            rows = self.claim(self.select())
-            if not rows:
-                print("nothing to build: every row is claimed by another live run")
-                return
-            try:
-                self.run_rows(rows)
-            finally:
-                self.unclaim()
+            rows = self.select()
+            asked = asked or [r["id"] for r in rows] + self.left_out
+            reset = [r["id"] for r in rows if self.resets(r)]
+            self.disk_cap(rows, reset)
+            if reset:
+                undo = self.rebuild_backup(reset)
+            rows = self.claim(rows)
+            moved = self.regate_changed([r["id"] for r in rows if r["status"] == "gated"])
+            for r in rows:
+                if r["id"] in moved:
+                    r["status"] = "built"
+            if rows:
+                try:
+                    self.run_rows(rows)
+                finally:
+                    self.unclaim()
+        if not rows:
+            print("nothing to build: every row is claimed by another live run")
+            return self.end(asked, want)
         print()
         status(self.root)
-        if "fault" in self.report:
-            sys.exit(2)
+        self.clean_up(asked)
+        self.end(asked, want, undo)
+
+    def clean_up(self, asked):
+        """A run's or join's end (T-5888): its finished extracts' downloads, then the sweep of fully shipped ones."""
+        if not self.o.get("keep_downloads"):
+            self.clean_finished(asked)
+            if "fault" not in self.report and not self.scratch:
+                osm_sweep.run(self.rows(), REAL, OSM, go=True)
 
     def run_rows(self, rows):
         signal.signal(signal.SIGINT, self.on_ctrl_c)
         t0 = time.time()
+        # T-5883: rows gated earlier (their packs unchanged since, regate_changed) go straight to the join
+        ready = [r["id"] for r in rows if r["status"] == "gated"]
+        rows = [r for r in rows if r["status"] != "gated"]
         regs = self.regions(rows)
-        print(f"batch {self.batch}: {len(rows)} rows in {len(regs)} regions; jobs {self.jobs} ({self.workers} x {self.threads}); "
+        print(f"batch {self.batch}: {len(rows)} rows in {len(regs)} regions{f', {len(ready)} gated before' if ready else ''}; "
+              f"jobs {self.jobs} ({self.workers} x {self.threads}); "
               f"{'no joint solve (--no-join); ' if self.o.get('no_join') else ''}"
               f"logs {self.logs}; to stop, create {self.stop_file}", flush=True)
         self.sim_vs_head()
         gated = []
         try:
+            self.freeze_sim()
+            if self.browser and rows and not self.o.get("build_only"):
+                self.freeze_app()
             self.everyday = None if self.o.get("build_only") else self.build_everyday()
             self.country_inputs(rows)
-            gated = self.run_regions(regs)
+            gated = ready + self.run_regions(regs)
             if self.o.get("build_only"):
                 built = [i for i in self.report["rows"] if self.status(i) == "built"]
                 print(f"  built, for a run to gate: {' '.join(built) or 'none'}", flush=True)
-            elif self.o.get("no_join"):
-                # T-786: the regions of several runs at once, then one `join` for them all
-                for i in gated:
-                    self.set_row(i, "gated", gated=datetime.datetime.now().isoformat(timespec="seconds"))
-                    self.rec(i, result="gated")
-                if gated:
-                    print(f"  gated, for `world_run.py join`: {' '.join(gated)}", flush=True)
             # one joint solve a group for the whole batch, after every region (T-723: a covered country's
-            # group re-solved after each of its regions was most of the join's time)
-            elif not self.stop_asked() and (gated or any(self.report["rows"].get(i, {}).get("result") == "parked"
-                                                         for i in self.report["rows"])):
+            # group re-solved after each of its regions was most of the join's time); with --no-join (T-786) one
+            # `join` after several runs' regions instead
+            elif not self.o.get("no_join") and not self.stop_asked() and (
+                    gated or any(self.report["rows"].get(i, {}).get("result") == "parked" for i in self.report["rows"])):
                 t = time.time()
-                with self.held("packs", "joint solve"):
-                    self.wait_gates()
-                    self.join(gated, self.logs / "join")
-                    self.freeze()
+                with self.packs_window("joint solve"):
+                    gated = self.register_gated(gated, self.logs / "join")
+                    if gated or any(v.get("result") == "parked" for v in self.report["rows"].values()):
+                        self.join(gated, self.logs / "join")
+                        self.freeze()
                 self.report["join_seconds"] = round(time.time() - t)
             elif gated:
-                print(f"  stopped before the joint solve: {' '.join(gated)} stay registered and built; the next run gates them again",
-                      flush=True)
+                print(f"  gated, for `world_run.py join` (or a run with these rows): {' '.join(gated)}", flush=True)
         except RunFault as x:
             self.stop_vite()
             self.report["fault"] = str(x)
             self.stopping = True
             print(f"\nRUN FAULT, the run stops (no row parked for it): {x}", flush=True)
         finally:
-            if self.everyday:
-                self.everyday.unlink(missing_ok=True)
-        self.report["seconds"] = round(time.time() - t0)
-        self.report["stopped"] = self.stop_asked()
-        self.write_report()
+            self.drop_frozen_sim()
+            self.stop_vite()  # one still serving the app copy would keep it from going
+            self.drop_frozen()
+        self.write_report(t0, stopped=self.stop_asked())
 
     def join_only(self):
         """T-786: the joint solve for every gated row (of --countries), once, after the parallel
@@ -730,6 +848,8 @@ class Run:
         (T-2777) only the market and trips step of a failed join, see market_only."""
         if self.o.get("market_only"):
             return self.market_only()
+        if self.o.get("reseam"):
+            return self.reseam_only()
         rows = [r for r in self.rows() if r["status"] == "gated"]
         if self.o.get("countries"):
             cs = set(self.o["countries"].split(","))
@@ -737,29 +857,26 @@ class Run:
         if not rows:
             print("nothing gated to join")
             return
-        if self.stop_file.exists():
-            raise SystemExit(f"{self.stop_file} exists: delete it to run")
-        try:
-            self.check_sim()
-        except RunFault as x:
-            raise SystemExit(f"RUN FAULT, nothing run: {x}")
+        self.may_start()
+        asked = [r["id"] for r in rows]  # a row another live run claims is asked too: this join does not ship it
         with self.start():
-            rows = self.claim(rows)
-            ids = [r["id"] for r in rows]
+            ids = [r["id"] for r in self.claim(rows)]
+            moved = self.regate_changed(ids)
+            ids = [i for i in ids if i not in moved]
+            if not ids:
+                self.unclaim()
+                print("nothing to join: every gated row is claimed by another live run, or its pack changed since its gate")
+                return self.end(asked)
             t0 = time.time()
             print(f"batch {self.batch}: the joint solve for {len(ids)} gated rows ({' '.join(ids)}); jobs {self.jobs}; logs {self.logs}",
                   flush=True)
             self.sim_vs_head()
             self.report["regions"].append({"n": 0, "extracts": [], "rows": ids, "seconds": {}})
             try:
-                with self.held("packs", "joint solve"):
-                    self.wait_gates()
-                    have = {c["id"] for c in self.registry()["cities"]}
-                    gone = [i for i in ids if i not in have]
-                    for i in gone:  # gated but no longer registered: gate it again
-                        self.set_row(i, "built")
-                        print(f"  {i}: gated but not registered; back to built for the next run", flush=True)
-                    ids = [i for i in ids if i in have]
+                self.freeze_sim()
+                self.everyday = self.build_everyday()  # the re-gate's rates program (T-3682); built before the packs lock is held
+                with self.packs_window("joint solve"):
+                    ids = self.register_gated(ids, self.logs / "join")
                     if ids:
                         self.join(ids, self.logs / "join")
                         self.freeze()
@@ -767,14 +884,13 @@ class Run:
                 self.report["fault"] = str(x)
                 print(f"\nRUN FAULT, the join stops (no row parked for it): {x}", flush=True)
             finally:
+                self.drop_frozen_sim()
                 self.unclaim()
-            self.report["join_seconds"] = self.report["seconds"] = round(time.time() - t0)
-            self.report["stopped"] = False
-            self.write_report()
+            self.write_report(t0, join=True)
             print()
             status(self.root)
-        if "fault" in self.report:
-            sys.exit(2)
+        self.clean_up(asked)
+        self.end(asked)
 
     def sim_vs_head(self):
         """T-775: the TW_SIM_DIR copy against HEAD's sim/ (pipeline scripts run from this tree, the
@@ -784,53 +900,53 @@ class Run:
         sim = os.environ.get("TW_SIM_DIR")
         if not sim:
             return
-        import hashlib
-        sim = Path(sim)
-        out = subprocess.run(["git", "-C", str(REAL), "ls-tree", "-r", "HEAD", "sim"], capture_output=True, text=True)
-        if out.returncode != 0:
-            self.report.setdefault("problems", []).append(f"sim copy not checked: git ls-tree failed: {out.stderr.strip()[:200]}")
+        try:
+            notes = simbin_mod().vs_head(sim, REAL)
+        except OSError as x:
+            self.problem(f"sim copy not checked: {x}", note=True)
             return
-
-        def blob(data):
-            return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-        head, diff = {}, []
-        for ln in out.stdout.splitlines():
-            meta, rel = ln.split("\t", 1)
-            head[rel] = meta.split()[2]
-        for rel, sha in head.items():
-            p = sim / rel[len("sim/"):]
-            if not p.exists():
-                diff.append((rel, "missing in the copy"))
-                continue
-            data = p.read_bytes()
-            if blob(data) != sha and blob(data.replace(b"\r\n", b"\n")) != sha:
-                diff.append((rel, "differs"))
-        for top, dirs, files in os.walk(sim):
-            if Path(top) == sim:
-                dirs[:] = [d for d in dirs if d not in ("target", "pkg")]  # build output
-            for f in files:
-                rel = "sim/" + (Path(top) / f).relative_to(sim).as_posix()
-                if rel not in head:
-                    diff.append((rel, "not in HEAD"))
-        if not diff:
+        if not notes:
             print(f"sim copy {sim}: same as HEAD's sim/", flush=True)
             return
-        notes = []
-        for rel, what in diff:
-            tree = REAL / rel
-            same = tree.exists() and (sim / rel[len("sim/"):]).exists() and tree.read_bytes() == (sim / rel[len("sim/"):]).read_bytes()
-            notes.append(f"{rel} {what}{' (as in the tree: not committed yet)' if same else ''}")
-        msg = f"sim copy {sim} is not HEAD's sim/ in {len(diff)} files: " + "; ".join(notes[:10])
+        msg = f"sim copy {sim} is not HEAD's sim/ in {len(notes)} files: " + "; ".join(notes[:10])
         print("  " + msg, flush=True)
-        self.report.setdefault("problems", []).append(msg)
+        self.problem(msg, note=True)
+
+    def sim_dir(self):
+        """The sim/ copy this run builds from (caller's TW_SIM_DIR, else our frozen_sim), or None."""
+        if os.environ.get("TW_SIM_DIR"):
+            return Path(os.environ["TW_SIM_DIR"])
+        return (self.frozen_sim / "sim") if self.frozen_sim else None
+
+    def sim_target(self):
+        """Cargo target dir for this run's sim/ copy (caller's TW_CARGO_TARGET_DIR, else the frozen copy's own)."""
+        return os.environ.get("TW_CARGO_TARGET_DIR") or str(self.frozen_sim / "target" if self.frozen_sim else self.work / "target")
+
+    def freeze_sim(self):
+        """T-5050, T-6175: freeze sim/ into a content-keyed cache entry when the caller set no TW_SIM_DIR
+        (and not a --root scratch tree), so landings mid-run neither recompile nor break steps in flight."""
+        if os.environ.get("TW_SIM_DIR") or self.scratch or self.frozen_sim is not None:
+            return
+        try:
+            top, sim = simbin_mod().freeze_sim(self.root)
+        except OSError as x:
+            raise RunFault(f"could not freeze sim/ for the run: {x}")
+        if top is not None:
+            self.frozen_sim = top
+            print(f"  sim/ is frozen at {sim}", flush=True)
+
+    def drop_frozen_sim(self):
+        """At a batch's end: release this run's lease on the cached frozen sim/."""
+        top, self.frozen_sim, self.everyday = self.frozen_sim, None, None
+        simbin_mod().drop_frozen_sim(top)
 
     def check_sim(self):
-        """The TW_SIM_DIR copy's `data` and `app` junctions beside it, which the gate's rates test and
-        the joint solve read (T-616): missing, they fail every row, so the run stops instead (T-764)."""
-        sim = os.environ.get("TW_SIM_DIR")
+        """The TW_SIM_DIR (or frozen) copy's `data` and `app` junctions beside it, which the joint solve reads
+        (T-616): missing, they fail every row, so the run stops instead (T-764)."""
+        sim = self.sim_dir()
         if not sim:
             return
-        sim, bad = Path(sim), []
+        bad = []
         if not (sim / "Cargo.toml").exists():
             bad.append(f"{sim / 'Cargo.toml'} missing")
         for rel, want in (("data/packs", self.packs), ("app/src/game/registry.json", self.reg_path)):
@@ -841,7 +957,7 @@ class Run:
                 # put the same junction back and say so rather than stop a long run
                 subprocess.run(["cmd", "/c", "mklink", "/J", str(top), str(target)], capture_output=True)
                 print(f"  sim copy: junction {top} was missing, made again to {target}", flush=True)
-                self.report.setdefault("problems", []).append(f"junction {top} made again at {datetime.datetime.now().isoformat(timespec='seconds')}")
+                self.problem(f"junction {top} made again at {datetime.datetime.now().isoformat(timespec='seconds')}", note=True)
             if not p.exists():
                 bad.append(f"{p} missing")
             elif not os.path.samefile(p, want):
@@ -851,50 +967,32 @@ class Run:
                            " (junctions: docs/world-run.md, Running the pipeline)")
 
     def build_everyday(self):
-        """T-931: the gate's `every_pack_everyday` test binary, built once at the run's start from
-        the sim the gate reads (TW_SIM_DIR, else the tree's sim/) and copied beside the run's locks,
-        so every region's gate runs the same binary however sim/ changes meanwhile (a recompile
-        took 10-65 minutes). None if it does not build: each gate then builds the test itself."""
-        sim = Path(os.environ.get("TW_SIM_DIR") or self.root / "sim")
-        log = self.logs / "everyday-test.log"
-        e = dict(os.environ, CARGO_BUILD_JOBS=str(self.jobs))
-        e["PATH"] = os.path.join(os.path.expanduser("~"), ".cargo", "bin") + os.pathsep + e.get("PATH", "")
-        t0 = time.time()
-        cargo = shutil.which("cargo", path=e["PATH"])
-        if not cargo:
-            print("  cargo not found: each gate builds the rates test itself", flush=True)
+        """Build the gate's rates program from this run's frozen sources."""
+        sim = self.sim_dir() or (self.root / "sim")
+        log = self.logs / "trip_bands.log"
+        try:
+            exe, _ = simbin_mod().build(self.root, "trip_bands", sim=sim, target=self.sim_target(), jobs=self.jobs, log=log)
+        except (OSError, subprocess.CalledProcessError):
+            err = step_compile_error(log)
+            if err:
+                raise RunFault(f"sim/ did not compile ({err}; see {log})")
+            print(f"  the gate's rates program did not build ({log}); each gate builds it", flush=True)
             return None
-        with open(log, "w", encoding="utf-8") as f:
-            p = subprocess.run([cargo, "test", "--release", "--features", "demand", "--lib", "--no-run",
-                                "--message-format", "json-render-diagnostics", "--manifest-path", str(sim / "Cargo.toml")],
-                               env=e, stdout=subprocess.PIPE, stderr=f, text=True, encoding="utf-8", errors="replace")
-        exe = None
-        for ln in p.stdout.splitlines():
-            if ln.startswith("{"):
-                m = json.loads(ln)
-                if m.get("reason") == "compiler-artifact" and m.get("executable") and m.get("profile", {}).get("test"):
-                    exe = m["executable"]
-        if p.returncode != 0 or not exe:
-            print(f"  the gate's rates test did not build ({log}); each gate builds it", flush=True)
-            return None
-        out = self.work / "world_run" / f"everyday-{self.batch}{Path(exe).suffix}"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(exe, out)
-        print(f"  the gate's rates test built from {sim} in {time.time() - t0:.0f} s", flush=True)
-        return out
+        print(f"  the gate's rates program ready ({log})", flush=True)
+        return exe
 
     def country_inputs(self, rows):
         """T-1979: the national figures every planned row's build reads (pipeline/netget.py), fetched
         once for the run's countries before any build: 9 builds asking the World Bank at once had it
         reset them (Australia, 8 rows rebuilt). A failure only says so; each build asks again, with
         retries."""
-        isos = sorted({r["iso2"] for r in rows if r.get("iso2")})
+        isos = sorted({r["iso2"] for r in rows if r.get("iso2") and self.needs_build(r)})
         if not isos:
             return
         ok, secs, tail = self.step("netget", isos, self.logs / "country-inputs.log", threads=1, quiet=True)
         print(f"  country inputs for {' '.join(isos)}: {'ok' if ok else 'not all fetched, the builds ask again'} {secs:.0f} s", flush=True)
         if not ok:
-            self.report.setdefault("problems", []).append(f"country inputs not all fetched: {str(tail)[-300:]}")
+            self.problem(f"country inputs not all fetched: {str(tail)[-300:]}", note=True)
 
     def on_ctrl_c(self, *_):
         if not self.stopping:
@@ -948,10 +1046,10 @@ class Run:
         return ev.wait(secs) or self.stop_asked()
 
     def region(self, k, reg, turns):
-        """One region, holding its extracts (T-786: another run sharing one waits, since a region
-        deletes its downloads and caches at the end; data/raw is this tree's in a scratch run too)."""
+        """One region, holding its extracts (T-786: another run sharing one waits, and a run's end deletes none
+        another holds; data/raw is this tree's in a scratch run too)."""
         with contextlib.ExitStack() as st:
-            for e in sorted({e for r in reg for e in r["extracts"]}):
+            for e in sorted({e for r in reg if self.needs_build(r) for e in r["extracts"]}):
                 st.enter_context(self.held("extract-" + e.replace("/", "_"), f"region {k}", root=REAL))
             return self.region_held(k, reg, *turns)
 
@@ -962,13 +1060,16 @@ class Run:
         self.report["regions"].append(rr)
         print(f"region {k}: {' '.join(ids)} ({', '.join(exs)})", flush=True)
         L = self.logs / f"region{k}"
-        # a row left registered by a run that died mid-gate is taken out first
+        # a row registered with no ship verdict (a run that died mid-gate, or a gated row whose pack changed since) is
+        # taken out first; a gated row never reaches a region (run_rows)
         stale = [i for i in ids if i in {c["id"] for c in self.registry()["cities"]}]
         if stale:
             print(f"  unregistering {stale}: not shipped", flush=True)
-            self.unregister(stale)
+            with self.held("packs", "unregister stale packs"):
+                self.unregister(stale)
         # downloads and reads, once a region, while the region before builds (T-1980)
-        todo = [r for r in reg if not (r["status"] == "built" and self.built_ok(r["id"]))]
+        already = [r["id"] for r in reg if not self.needs_build(r)]
+        todo = [r for r in reg if r["id"] not in already]
         if todo:
             while not self.wait_or_stop(may_read):
                 pass
@@ -976,30 +1077,31 @@ class Run:
                 return []
             t = time.time()
             # osm_units' outline reads the admin relations, unless the country module draws its own
+            bexs = sorted({e for r in todo for e in r["extracts"]})
             admin = {e for r in todo if r.get("module") not in MODULE_OUTLINES for e in r["extracts"]}
-            before = {e: self.caches(e) for e in exs}
-            failed = self.downloads(exs, admin)
+            before = {e: self.caches(e) for e in bexs}
+            failed = self.downloads(bexs, admin)
             rr["seconds"]["download"] = round(time.time() - t)
             t = time.time()
-            for e in exs:
+            for e in bexs:
                 if e in failed:
                     continue
                 with self.slots_held(1, first=True):  # a read is one core, taken from the builds under way
                     ok, _, tail = self.step("@read_extract", [e] + (["--admin"] if e in admin else []), f"{L}.read.log", threads=2)
                 if not ok:
                     failed[e] = tail
-            self.made({e: sorted(set(self.caches(e)) - set(before[e])) for e in exs})
+            self.made({e: sorted(set(self.caches(e)) - set(before[e])) for e in bexs})
             rr["seconds"]["read"] = round(time.time() - t)
             for r in todo:
                 bad = [e for e in r["extracts"] if e in failed]
                 if bad:
-                    self.park(r["id"], f"extract {bad[0]}: {str(failed[bad[0]])[-300:]}")
+                    self.fail_row(r["id"], "extract", f"extract {bad[0]}: {str(failed[bad[0]])[-300:]}")
             todo = [r for r in todo if not any(e in failed for e in r["extracts"])]
         # builds once the region before has built, its gate's last chunk meanwhile (T-1978)
         while not self.wait_or_stop(may_build):
             pass
         next_read.set()
-        built, done, kick = [r["id"] for r in reg if r not in todo and r["status"] == "built"], threading.Event(), threading.Event()
+        built, done, kick = list(already), threading.Event(), threading.Event()
         gater = None
         if not self.o.get("build_only") and not self.stop_asked():
             gater = ThreadPoolExecutor(1, thread_name_prefix=f"gate{k}")
@@ -1029,15 +1131,11 @@ class Run:
                 rr["seconds"]["gate_after_builds"] = round(time.time() - t)
         if self.stop_asked():
             print("  stopped: the region's built rows not gated yet are gated by the next run", flush=True)
-            return shipped
-        if not self.o.get("keep_downloads"):
-            rr["deleted"] = self.clean(exs)
         return shipped
 
     def gate_chunks(self, k, ids, built, done, kick, rr):
-        """T-1978: the region's built rows gated in chunks (plan order within each) while its later
-        rows build: a chunk once GATE_CHUNK rows wait, the rest when the builds are done (`kick` is
-        set at each build's end). Returns the rows that ship."""
+        """T-1978, T-5932: gate the region's built rows in chunks of at most GATE_CHUNK (plan order),
+        both while later rows build and after builds end. Returns the rows that ship."""
         try:
             return self._gate_chunks(k, ids, built, done, kick, rr)
         except BaseException:
@@ -1053,14 +1151,15 @@ class Run:
                 ready = [i for i in ids if i in built and i not in gated]
             if self.stop_asked() or (finished and not ready):
                 return shipped
-            if ready and (finished or (GATE_CHUNK and len(ready) >= GATE_CHUNK)):
+            if ready and (finished or len(ready) >= GATE_CHUNK):
+                chunk = ready[:GATE_CHUNK]
                 n += 1
                 L = self.logs / (f"region{k}" if n == 1 else f"region{k}.{n}")
                 t = time.time()
                 with self.gate_turn, self.slots_held(GATE_SLOTS, first=True):
-                    print(f"  region {k} gate{'' if n == 1 else ' ' + str(n)}: {len(ready)} rows{'' if finished else ' (builds go on)'}", flush=True)
-                    shipped += self.gate(ready, L)
-                gated |= set(ready)
+                    print(f"  region {k} gate{'' if n == 1 else ' ' + str(n)}: {len(chunk)} rows{'' if finished else ' (builds go on)'}", flush=True)
+                    shipped += self.gate(chunk, L)
+                gated |= set(chunk)
                 rr["seconds"]["gate"] += round(time.time() - t)
                 rr["gate_chunks"] = n
                 continue
@@ -1101,7 +1200,10 @@ class Run:
         return next(r["status"] for r in self.rows() if r["id"] == cid)
 
     def built_ok(self, cid):
-        return all((self.packs / f"{cid}{x}").exists() for x in (".json", ".bin", ".boundary.geojson", ".places.json"))
+        return gate_record.built_ok(self.packs, cid)
+
+    def needs_build(self, r):
+        return gate_record.needs_build(r, self.packs)
 
     def downloads(self, exs, admin):
         """Each extract whose caches are not all on disk, unless its .osm.pbf is: four tries."""
@@ -1139,11 +1241,10 @@ class Run:
         if self.stop_asked():
             return
         print(f"  {cid} {r['name']}: building", flush=True)
-        # a parked row is built afresh too: one parked before its build (an extract that failed to read) kept an
-        # earlier row's caches of its id, and Brazil's sudeste rows shipped with European jobs and terrain (T-2437)
-        if r["status"] in ("planned", "parked"):
-            self.clear_row_caches(cid)
-        self.set_row(cid, run_batch=self.batch, reason=None, steps=None, gate=None, parked=None)
+        # every row that actually builds clears its old caches first (T-2437)
+        self.clear_row_caches(cid)
+        self.set_row(cid, "planned", run_batch=self.batch, reason=None, failed=None, steps=None, gate=None, gated=None,
+                     gate_sha=None, built_sha=None, built_on=None, parked=None, ran_on=None, again=self.o.get("retry_unchanged"))
         L = self.logs / cid
         steps, t0 = {}, time.time()
         ex = ",".join(r["extracts"])
@@ -1157,66 +1258,52 @@ class Run:
         for s in order:
             mod, args = cmds[s]
             big = r["people"] > BIG_PEOPLE
-            ok, secs, tail = self.step(mod, args, f"{L}.{s}.log", threads=self.threads, big=big)
-            if not ok and not str(tail).startswith("stopped after"):
-                time.sleep(60)  # once more: most failures here are a download or a server's timeout
-                ok, secs2, tail = self.step(mod, args, f"{L}.{s}.log", threads=self.threads, big=big)
-                secs += secs2
+            log_path = f"{L}.{s}.log"
+            secs = 0
+            for wait in (0, 60):  # once more: most failures here are a download or a server's timeout
+                time.sleep(wait)
+                ok, took, tail = self.step(mod, args, log_path, threads=self.threads, big=big)
+                secs += took
+                err = None if ok else step_compile_error(log_path, tail)
+                if err:
+                    self.stopping = True
+                    raise RunFault(f"{cid} {s}: sim/ did not compile ({err}; see {log_path})")
+                if ok or str(tail).startswith("stopped after"):
+                    break
             steps[s] = secs
             if not ok:
                 self.set_row(cid, steps=steps)
-                self.park(cid, f"{s} failed: {str(tail)[-400:]}")
+                self.fail_row(cid, f"build:{s}", f"{s} failed: {str(tail)[-400:]}")
                 return
         old = self.reused_caches(cid, t0)
         if old:
             self.set_row(cid, steps=steps)
-            self.park(cid, f"built on caches older than its build, an earlier row's of its id: {', '.join(old)[:300]}")
+            self.fail_row(cid, "build:caches", f"built on caches older than its build, an earlier row's of its id: {', '.join(old)[:300]}")
             return
-        self.set_row(cid, "built", steps=steps, built=datetime.datetime.now().isoformat(timespec="seconds"))
+        self.set_row(cid, "built", failed=None, steps=steps, built=datetime.datetime.now().isoformat(timespec="seconds"), **gate_record.built_record(self.packs, r))
         with self.lock:
             self.streak = (None, 0)
         self.rec(cid, name=r["name"], build_s=round(time.time() - t0), steps=steps)
         print(f"  {cid}: built in {time.time() - t0:.0f} s", flush=True)
         return True
 
-    # T-1743, T-891: per-city caches a build reuses when they exist, by folder and name pattern
-    ROW_CACHES = (("data/raw/tier0", ("osm_jobs_{}.csv.gz", "osm_education_{}.csv.gz", "lsoa2021_bgc_{}.json")),
-                  ("data/raw/ca", ("osm_jobs_{}.csv.gz",)),
-                  ("data/raw", ("osm_places_{}.json", "{0}/{0}_plan_setores.gpkg")),  # brazil's tracts (T-2437)
-                  ("data/raw/t142b", ("osm_*_{}.json", "osm_*_{}.json.gz")),
-                  ("data/raw/t196", ("osm_*_{}.json", "osm_*_{}.json.gz")),
-                  ("data/work", ("{}.outline.geojson", "{}.units.geojson", "{}.tier0_signals.npz")))
+    def row_caches(self, cid):
+        return row_caches.existing(cid, REAL, self.root)  # data/raw is the real tree's in a scratch run too
 
     def clear_row_caches(self, cid):
         """A planned row (new, or its units changed since it was last built) is built from scratch: an
-        earlier row with its id, or its own old outline, left caches the build would read back."""
+        earlier row with its id, or its own old outline, left caches the build would read back (T-1743, T-891)."""
         gone = []
-        for d, pats in self.ROW_CACHES:
-            # data/raw is the real tree's in a scratch run too
-            base = (self.root if d == "data/work" else REAL) / d
-            for pat in pats:
-                for p in base.glob(pat.format(cid)):
-                    p.unlink()
-                    gone.append(p.name)
+        for p in self.row_caches(cid):
+            p.unlink()
+            gone.append(p.name)
         if gone:
             print(f"  {cid}: cleared {len(gone)} old caches ({', '.join(gone)[:200]})", flush=True)
-
-    # T-2437: besides ROW_CACHES, any file named for the id in the per-city cache folders, so a cache kind added later
-    # and not listed there is caught too
-    ID_FILES = (("data/raw/tier0", "*_{}.*"), ("data/raw/ca", "*_{}.*"), ("data/raw/t142b", "*_{}.*"),
-                ("data/raw/t196", "*_{}.*"), ("data/raw", "{}/*"))
 
     def reused_caches(self, cid, t0):
         """The id's cache files older than this build's start: an earlier row's, which the build read back
         (T-2437: rows parked before their build skipped clear_row_caches and shipped with European OSM jobs)."""
-        old = set()
-        pats = [(d, p) for d, ps in self.ROW_CACHES for p in ps] + list(self.ID_FILES)
-        for d, pat in pats:
-            base = (self.root if d == "data/work" else REAL) / d
-            for p in base.glob(pat.format(cid)):
-                if p.is_file() and p.stat().st_mtime < t0 - 60:
-                    old.add(p.name)
-        return sorted(old)
+        return sorted({p.name for p in self.row_caches(cid) if p.stat().st_mtime < t0 - 60})
 
     # T-2554: a build's hand-offs to its own later steps (build_city to the gravity, routes to the pack);
     # nothing reads them once the row ships, and every build writes them again
@@ -1228,16 +1315,9 @@ class Run:
 
     STREAK = 3
 
-    def park(self, cid, reason, gate=None, streak=True):
-        self.set_row(cid, "parked", reason=reason, gate=gate, parked=datetime.datetime.now().isoformat(timespec="seconds"))
-        self.rec(cid, result="parked", reason=reason)
-        print(f"  {cid}: PARKED: {reason[:300]}", flush=True)
-        if not streak:
-            return
-        # T-775: three rows in a row parking on one reason is a fault of the run (T-613: 15 rows on one
-        # merge error), so the run stops. The row's id is taken out; a failed step's log tail also
-        # loses its numbers (times), while a gate's figures stay, so rows failing one check on their
-        # own values (Liguria's drive factors) do not stop it
+    def _streak(self, cid, reason):
+        # T-775: three rows in a row failing on one reason is a fault of the run, so the run stops. The row's id is
+        # taken out; a failed step's log tail loses its numbers, while a gate's figures stay.
         key = reason.replace(cid, "<id>")
         if not key.startswith("gate:"):
             key = re.sub(r"\d+(\.\d+)?", "#", key)
@@ -1246,9 +1326,41 @@ class Run:
             self.streak = (key, n)
         if n >= self.STREAK and not self.stopping:
             self.stopping = True
-            msg = f"{n} rows in a row parked on one reason, so the run stops (T-775): {reason[:300]}"
-            self.report.setdefault("problems", []).append(msg)
+            msg = f"{n} rows in a row failed on one reason, so the run stops (T-775): {reason[:300]}"
+            self.problem(msg)
             print(f"  {msg}", flush=True)
+
+    def short_row(self, cid, word, reason):
+        """Print a row's PARKED or FAILED line (word for word for rebuildq.log_reason) and, once per run,
+        message the active orchestrator (T-6037)."""
+        print(f"  {cid}: {word}: {reason[:300]}", flush=True)
+        with self.lock:
+            first = not self._short_told
+            self._short_told = True
+        if first:
+            self.tell(f"first row short: {cid} {word}: {run_report.clip(reason)}")
+
+    def fail_row(self, cid, stage, reason, streak=True):
+        """Record a run-step failure on a row without changing its status (T-5930)."""
+        rec = {"stage": stage, "reason": reason, "at": datetime.datetime.now().isoformat(timespec="seconds"),
+               "ran_on": simbin_mod().ran_on(self.root, next(r for r in self.rows() if r["id"] == cid), code=self.code)}
+        self.set_row(cid, failed=rec)
+        self.rec(cid, failed=rec)
+        self.short_row(cid, f"FAILED ({stage})", reason)
+        if streak:
+            self._streak(cid, reason)
+
+    def park(self, cid, reason, gate=None, streak=True):
+        """Park a row on its own gate or re-gate check FAIL only (T-5930); keeps its pack and built_sha (T-5931)."""
+        row = next(r for r in self.rows() if r["id"] == cid)
+        self.set_row(cid, "parked", reason=reason, failed=None, gate=gate, gate_sha=None,
+                     parked=datetime.datetime.now().isoformat(timespec="seconds"),
+                     ran_on=simbin_mod().ran_on(self.root, row, code=self.code),
+                     **gate_record.built_record(self.packs, row, keep=True))
+        self.rec(cid, result="parked", reason=reason)
+        self.short_row(cid, "PARKED", reason)
+        if streak:
+            self._streak(cid, reason)
 
     # ---------------------------------------------------------------- gate
 
@@ -1265,18 +1377,14 @@ class Run:
             with self.held("packs", "a gate waiting for a joint solve to end"):
                 pass
 
-    def wait_gates(self):
-        """A joint solve, holding packs (so no gate starts), waits for gates under way (T-786)."""
-        sl, said = shared(), False
-        while True:
-            busy = [p.stem for p in (self.work / "world_run/locks").glob("gate-*.lock")
-                    if p.stem != f"gate-{self.batch}" and sl.is_held(p.stem, self.root)]
-            if not busy:
-                return
-            if not said:
-                print(f"    the joint solve waits for gates under way: {' '.join(busy)}", flush=True)
-                said = True
-            time.sleep(5)
+    @contextlib.contextmanager
+    def packs_window(self, what):
+        import fit_board
+        import freeze
+        with self.held("packs", what):
+            freeze.wait_gates(self.root)
+            fit_board.write_stamps(self.root, self.logs / "fit-before.json")
+            yield
 
     def gate_held(self, ids, L):
         gd = L.parent / "gate"
@@ -1286,21 +1394,18 @@ class Run:
         snap = L.parent / f"{L.name}.snapshot.json"
         ok, _, tail = self.step("pack_gate", ["snapshot", str(snap)], f"{L}.snapshot.log", threads=1)
         if not ok:
-            for i in ids:
-                self.park(i, f"gate snapshot failed: {str(tail)[-300:]}")
-            return []
-        ok, _, tail = self.step("register", ids + ["--market"], f"{L}.register.log")
+            raise RunFault(f"gate snapshot failed ({str(tail)[-300:]}); the rows stay built for the next run (see {L}.snapshot.log)")
+        reg_log = f"{L}.register.log"
+        ok, _, tail = self.step("register", ids + ["--market"], reg_log)
         if not ok:
             self.unregister(ids)
-            for i in ids:
-                self.park(i, f"register failed: {str(tail)[-300:]}")
-            return []
-        env = {"TW_EVERYDAY_EXE": str(self.everyday)} if self.everyday else {}
+            err = step_compile_error(reg_log, tail)
+            why = f"sim/ did not compile ({err})" if err else str(tail)[-300:]
+            raise RunFault(f"register failed ({why}); the rows stay built for the next run (see {reg_log})")
+        env = {"TW_TRIP_BANDS_EXE": str(self.everyday)} if self.everyday else {}
         # a region gate of 100+ rows can sit quiet longer than the default while others share the machine (T-1308)
         env["TW_QUIET_S"] = str(max(int(os.environ.get("TW_QUIET_S", QUIET_S)), 30 * len(ids)))
-        if self.browser:
-            env.update(BASE=self.start_vite(L), WORKERS="1")
-        args = ids + ["--since", str(snap), "--out", str(gd)] + (["--browser"] if self.browser else [])
+        args = ids + ["--since", str(snap), "--out", str(gd)] + (["--browser", "--sample", self.batch] if self.browser else [])
         rows = {r["id"]: r for r in self.rows()}
         for i in ids:
             log = self.logs / f"{i}.build.log"
@@ -1309,45 +1414,50 @@ class Run:
                 log = self.logs.parent / made / f"{i}.build.log"
             args += ["--log", f"{i}={log}"]
             (gd / f"{i}.json").unlink(missing_ok=True)
-        try:
-            ok, _, tail = self.step("pack_gate", args, f"{L}.gate.log", env=env)
-        finally:
-            self.stop_vite()
-        try:
-            self.check_sim()  # the junctions went during the gate (T-613): its rates test read nothing
+        try:  # any fault before verdicts unregisters the whole chunk and stops Vite
+            try:
+                env.update({"BASE": self.start_vite(L), "WORKERS": "1"} if self.browser else {})
+                ok, _, tail = self.step("pack_gate", args, f"{L}.gate.log", env=env, abort=self.vite_error if self.browser else None)
+                broken = self.vite_error() if self.browser else None
+            finally:
+                self.stop_vite()
+            self.check_sim()
+            if broken:
+                raise RunFault(f"the gate's Vite: {broken}; the rows stay built for the next run (see {L}.vite.log)")
+            results = {}
+            for i in ids:
+                with contextlib.suppress(OSError, ValueError):
+                    res = json.loads((gd / f"{i}.json").read_text(encoding="utf-8"))
+                    if isinstance(res, dict) and "verdict" in res and "checks" in res:
+                        results[i] = res
+            # T-2399: a browser check failing the same way on every row (3 or more) is the check or the app, not the rows
+            if self.browser and (fault := browser_fault(results)):
+                raise RunFault(f"{fault}; the rows stay built for the next run (see {L}.gate.log, and run checks/smoke.mjs)")
         except RunFault:
             self.unregister(ids)
             raise
-        # a pack's own error is a FAIL in its result: no result means the gate itself died (T-773)
-        none = [i for i in ids if not (gd / f"{i}.json").exists()]
-        if none:
-            self.unregister(ids)
-            raise RunFault(f"the gate {'crashed' if not ok else 'ended'} with no result for {' '.join(none)} "
-                           f"({str(tail)[-300:]}); the region's rows stay built for the next run (see {L}.gate.log)")
-        # T-2399: a browser check failing the same way on every row (3 or more) is the check or the app, not the rows
-        fault = browser_fault({i: json.loads((gd / f"{i}.json").read_text(encoding="utf-8")) for i in ids}) if self.browser else None
-        if fault:
-            self.unregister(ids)
-            raise RunFault(f"{fault}; the rows stay built for the next run (see {L}.gate.log, and run checks/smoke.mjs)")
         shipped = []
-        for i in ids:
-            p = gd / f"{i}.json"
-            res = json.loads(p.read_text(encoding="utf-8"))
+        for i, res in results.items():
             fails = [f"{c['name']} {c.get('value')} {c.get('detail') or ''}".strip() for c in res["checks"] if c["status"] == "FAIL"]
             warns = [f"{c['name']} {c.get('value')}" for c in res["checks"] if c["status"] == "WARN"]
             self.rec(i, warns=warns)
             if res["verdict"] == "ship":
                 shipped.append(i)
-                self.set_row(i, gate={"warn": warns})
+                # T-5883: gated from here, whatever stops the run later; gated again only once its pack changes
+                self.set_row(i, "gated", failed=None, reason=None, parked=None, ran_on=None, **gate_record.record(self.packs, i, res["gated"], warns))
+                self.rec(i, result="gated")
                 self.streak = (None, 0)
             else:
                 self.park(i, "gate: " + "; ".join(fails)[:600], gate={"fail": fails, "warn": warns})
-        parked = [i for i in ids if i not in shipped]
-        if parked:
-            self.unregister(parked)
+        if drop := [i for i in ids if i not in shipped]:
+            self.unregister(drop)
+        # a pack's own error is a FAIL in its result: no result means the gate itself died (T-773); verdicts written before it stand
+        if none := [i for i in ids if i not in results]:
+            raise RunFault(f"the gate {'crashed' if not ok else 'ended'} with no result for {' '.join(none)} "
+                           f"({str(tail)[-300:]}); the rest stay built for the next run (see {L}.gate.log)")
         return shipped
 
-    def check_port(self):
+    def check_port(self, fault=False):
         """T-1079, T-1986: a server already on the gate's port would answer the gate's poll and be taken
         for the runner's own Vite (37 US rows parked on another session's), so a run stops here, at its
         start as well as before each gate."""
@@ -1357,14 +1467,21 @@ class Run:
                 socket.create_connection((host, self.port), timeout=2).close()
             except OSError:
                 continue
-            raise SystemExit(f"port {self.port} is already taken (another session's Vite?); pick a free one with --port")
+            raise (RunFault if fault else SystemExit)(f"port {self.port} is already taken (another session's Vite?); pick a free one with --port")
 
     def start_vite(self, L):
         import urllib.request
-        self.check_port()
+        self.check_port(fault=True)
         log = open(f"{L}.vite.log", "a", encoding="utf-8")
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-        env = dict(os.environ, TW_APP_DIR=str(self.freeze_app(L)))
+        self.vite_log = (log.name, os.path.getsize(log.name))  # appended to: an earlier gate's errors don't count
+        # T-5885: the run's app copy with the zones' json as the registry lock's writers left it (freeze.GAME: the app
+        # imports registry.json, which a Vite reads once); other json stays frozen with the code reading it
+        app, game = self.freeze_app(), run_commit()
+        with self.held("registry", f"the game json for {Path(L).name}"):
+            for src in (p for p in (self.root / game.GAME_DIR / g for g in game.freeze.GAME) if p.exists()):
+                shutil.copyfile(src, app.parent / game.GAME_DIR / src.name)
+        env = dict(os.environ, TW_APP_DIR=str(app))
         self.vite = subprocess.Popen(["node", str(REAL / "checks/dev-nowatch.mjs"), str(self.port)], cwd=str(MAPS),
                                      stdout=log, stderr=subprocess.STDOUT, creationflags=flags, env=env)
         base = f"http://localhost:{self.port}"
@@ -1373,47 +1490,36 @@ class Run:
                 urllib.request.urlopen(base + "/", timeout=5)
                 time.sleep(1)
                 if self.vite.poll() is not None:  # something else answers: ours is gone
-                    raise SystemExit(f"Vite on {self.port} exited while the URL answers, so another server holds the port (see {L}.vite.log)")
+                    raise RunFault(f"Vite on {self.port} exited while the URL answers, so another server holds the port (see {L}.vite.log)")
                 return base
-            except SystemExit:
+            except RunFault:
                 raise
             except Exception:
                 if self.vite.poll() is not None:
-                    raise SystemExit(f"Vite on {self.port} did not start (see {L}.vite.log)")
+                    raise RunFault(f"Vite on {self.port} did not start (see {L}.vite.log)")
                 time.sleep(1)
-        raise SystemExit(f"Vite on {self.port} did not answer in 2 minutes")
+        raise RunFault(f"Vite on {self.port} did not answer in 2 minutes")
 
-    def freeze_app(self, L):
-        """T-2298: the gate's Vite serves a copy of app/ made now (after the rows are registered, so it holds
-        their registry entries), so a WASM or UI landing in the tree mid-gate cannot change the page under the
-        browser check (72 of Russia's rows parked on a half-rebuilt sim). The copy's node_modules and its
-        sibling data are junctions: vite.config.ts reads ../data/packs, terrain and the rest from there."""
-        import tempfile
-        self.drop_frozen()
-        src = self.root / "app"
-        top = Path(tempfile.mkdtemp(prefix="tw-frozen-"))
-        shutil.copytree(src, top / "app", ignore=shutil.ignore_patterns("node_modules", "dist"))
-        for name, target in (("app/node_modules", src / "node_modules"), ("data", self.root / "data")):
-            target = target.resolve()
-            if os.name == "nt":
-                r = subprocess.run(["cmd", "/c", "mklink", "/J", str(top / name), str(target)], capture_output=True, text=True)
-                if r.returncode:
-                    raise RunFault(f"could not link {name} into the gate's app copy: {r.stdout}{r.stderr}")
-            else:
-                os.symlink(target, top / name, target_is_directory=True)
-        self.frozen = top
-        print(f"    the gate's app/ is frozen at {top / 'app'}", flush=True)
-        return top / "app"
+    def freeze_app(self):
+        """T-2298, T-5885: the app/ copy every gate serves (simbin.freeze_app), made once at the run's start: no landing changes it."""
+        if self.frozen is None:
+            shared().wait_app(REAL)
+            try:
+                self.frozen = simbin_mod().freeze_app(self.root)
+            except OSError as x:
+                raise RunFault(f"the gate's app copy: {x}")
+            print(f"    the gate's app/ is frozen at {self.frozen / 'app'}", flush=True)
+        return self.frozen / "app"
 
     def drop_frozen(self):
-        """Remove the frozen copy: the links first (rmdir, never rmtree through them), then the rest."""
         top, self.frozen = self.frozen, None
-        if top is None:
-            return
-        for name in ("app/node_modules", "data"):
-            with contextlib.suppress(OSError):
-                os.rmdir(top / name) if os.name == "nt" else os.unlink(top / name)
-        shutil.rmtree(top, ignore_errors=True)
+        simbin_mod().drop_linked(top)
+
+    def vite_error(self):
+        """The first import the gate's Vite could not resolve, or None: the page would only time out (T-5625)."""
+        path, start = self.vite_log
+        m = re.search(r"Failed to resolve import [^\r\n\x1b]*", Path(path).read_bytes()[start:].decode("utf-8", "replace"))
+        return m[0] if m else None
 
     def stop_vite(self):
         """The runner's own Vite only: its PID and its children."""
@@ -1424,20 +1530,53 @@ class Run:
                 self.vite.terminate()
             self.vite.wait(timeout=30)
         self.vite = None
-        self.drop_frozen()
 
     # ---------------------------------------------------------------- joint gravity and the market
 
+    def seams(self, L, dry=False):
+        """T-2112: seams.py ahead of a solve, so the solve reads the seamless list the registered packs make
+        now (a new pack or a replan moves it). Returns the pairs whose factor moved, or None when the step
+        failed, which only warns: the solve then uses the list as it stands."""
+        ok, _, res = self.step("seams", ["--dry"] if dry else [], f"{L}.seams.log", threads=1)
+        if ok and isinstance(res, dict):
+            return [tuple(p) for p in res["changed"]]
+        msg = f"seamless pairs not rebuilt, the solve used the list as it was (again: world_run.py step seams): {str(res)[-300:]}"
+        self.problem(msg, note=True)
+        print(f"  warning: {msg}", flush=True)
+        return None
+
+    def pair_ids(self, pairs):
+        """The registered packs of these pack pairs, in registry order."""
+        order = [c["id"] for c in self.registry()["cities"]]
+        return sorted({i for p in pairs for i in p} & set(order), key=order.index)
+
+    def reseam_ids(self, want, moved):
+        """T-4692: the packs `join --reseam` solves: --ids, else the packs of a moved pair plus the packs whose
+        last solve read another seamless factor than borders.json's now (seam_record.py). An --ids id not registered is a
+        problem (T-5736), as in pack_gate."""
+        order = [c["id"] for c in self.registry()["cities"]]
+        if want:
+            if set(want) - set(order):
+                self.problem(f"--ids not registered, not solved: {' '.join(i for i in want if i not in order)}")
+            return [i for i in want if i in order]
+        shared()
+        import seam_record
+        old = seam_record.stale_ids(seam_record.check(self.packs, self.root / "pipeline/borders.json"))
+        return sorted(set(self.pair_ids(moved or [])) | (set(old) & set(order)), key=order.index)
+
+    def groups(self, ids, log):
+        """The solve units holding `ids` (@groups); a failure is a run fault."""
+        ok, _, out = self.step("@groups", ids, log, threads=1)
+        if not ok or not isinstance(out, list):
+            raise RunFault(f"joint gravity groups failed for {' '.join(ids)}: {str(out)[-300:]}")
+        return out
+
     def join(self, shipped, L):
         changed = set(shipped)
+        solved, joined = set(), set()
+        moved = self.seams(L) if shipped else None
         if shipped:
-            ok, _, groups = self.step("@groups", shipped, f"{L}.groups.log", threads=1)
-            if not ok or not isinstance(groups, list):
-                for i in shipped:
-                    self.park(i, f"joint gravity groups failed: {str(groups)[-300:]}", streak=False)
-                groups = []
-                self.unregister(shipped)
-                shipped, changed = [], set()
+            groups = self.groups(shipped, f"{L}.groups.log")
             # T-786: a solve unit is one country's packs of a group, its neighbours within the cut fixed
             # (intercity.solve_units); units solve in turn, so a later one sees an earlier one's factors
             for u in groups:
@@ -1446,21 +1585,31 @@ class Run:
                 if not new:
                     continue
                 u = self.live_unit(u)
-                parked, rest = self.solve(u, new, L)
-                if rest:  # only some new members failed: the group again without them, once (T-773)
-                    ok, _, again = self.step("@groups", rest, f"{L}.groups-again.log", threads=1)
-                    if not ok or not isinstance(again, list):
-                        raise RunFault(f"joint gravity groups failed for {' '.join(rest)}: {str(again)[-300:]}")
-                    for u2 in again:
-                        p2, _ = self.solve(self.live_unit(u2), [i for i in u2["members"] if i in rest], L, again=True)
+                joined |= set(g)
+                parked, retry, held = self.solve(u, new, L)
+                if retry:  # only some new members failed: the group again without them, once (T-773)
+                    for u2 in self.groups(retry, f"{L}.groups-again.log"):
+                        joined |= set(u2["members"])
+                        p2, _, h2 = self.solve(self.live_unit(u2), [i for i in u2["members"] if i in retry], L, again=True)
                         parked += p2
-                        if not p2:
+                        held += h2
+                        if not p2 and not h2:
                             changed |= set(u2["members"])
-                elif not parked:
+                            solved |= set(u2["members"])
+                elif not parked and not held:
                     # the fixed neighbours too: their commutes into the members come from this solve now
                     changed |= set(g) | set(u.get("fixed", []))
-                shipped = [i for i in shipped if i not in parked]
-                changed -= set(parked)
+                    solved |= set(g)
+                drop = set(parked) | set(held)
+                shipped = [i for i in shipped if i not in drop]
+                changed -= drop
+        # a pair whose factor moved with neither pack in a unit this join solved keeps its old solve
+        stale = [p for p in (moved or []) if not set(p) & solved]
+        ids_stale = self.pair_ids(stale)
+        if ids_stale:
+            self.problem(f"seamless factors moved for {', '.join('-'.join(p) for p in stale)}, outside this join's solves; "
+                         f"their solves are stale (world_run.py join --reseam --ids {','.join(ids_stale)})", note=True)
+        self.seam_stale()
         order = [c["id"] for c in self.registry()["cities"]]
         ids = sorted((i for i in changed if i in order), key=order.index)  # a unit that parked later took its packs out
         self.market_step(ids, L)
@@ -1468,36 +1617,57 @@ class Run:
             missing = [x for x in VITE_FILES if not (self.packs / f"{i}{x}").exists()]
             if missing:
                 self.unregister([i])
-                self.park(i, f"files a production build copies are missing: {', '.join(missing)}", streak=False)
+                self.set_row(i, "built", gated=None, gate_sha=None)
+                self.fail_row(i, "join", f"files a production build copies are missing: {', '.join(missing)}", streak=False)
                 continue
-            self.set_row(i, "shipped", shipped=datetime.datetime.now().isoformat(timespec="seconds"))
+            self.set_row(i, "shipped", failed=None, shipped=datetime.datetime.now().isoformat(timespec="seconds"))
             self.rec(i, result="shipped")
             self.drop_handoffs(i)
             print(f"  {i}: SHIPPED", flush=True)
-        try:  # T-800: the coarse outline of every registered zone; a failure only leaves the file as it was
-            ok, _, tail = self.step("zone_outlines", ["--jobs", str(self.jobs)], f"{L}.outlines.log")
+        solve_stage.drop(self.root, joined)
+        # Rebuilt rows need their realm before outlines are split into per-realm files.
+        for name, args, tag, what in (("realms", [], "realms", "realms"),
+                                      ("zone_outlines", ["--jobs", str(self.jobs)], "outlines", "coarse zone outlines"),
+                                      ("zone_aliases", [], "aliases", "zone search aliases"),
+                                      ("place_index", [], "placeindex", "place name index")):
+            try:
+                ok, _, tail = self.step(name, args, f"{L}.{tag}.log")
+            except Exception as e:
+                ok, tail = False, e
             if not ok:
-                print(f"  warning: coarse zone outlines not rebuilt: {str(tail)[-200:]}", flush=True)
+                print(f"  warning: {what} not rebuilt: {str(tail)[-200:]}", flush=True)
+
+    def resolve(self, ids, L):
+        """T-2112: every solve unit holding `ids` solved again with no new member (shipped packs whose seamless
+        pair moved), then the market step for the units that held. A unit that fails is not kept and is named in
+        the report's problems; nothing parks or unregisters."""
+        groups = self.groups(ids, f"{L}.groups.log")
+        changed = set()
+        for u in groups:
+            before = len(self.report.get("problems", []))
+            self.solve(self.live_unit(u), [], L)
+            if len(self.report.get("problems", [])) == before:
+                changed |= set(u["members"]) | set(u.get("fixed", []))
+        solve_stage.drop(self.root, [i for u in groups for i in u["members"]])  # a reseam never skips a unit
+        order = [c["id"] for c in self.registry()["cities"]]
+        self.market_step(sorted((i for i in changed if i in order), key=order.index), L)
+
+    def seam_stale(self):
+        """T-4692: every registered pack whose last solve read a seamless factor other than borders.json's now
+        (seam_record.py), named in the output and the report; it is a note, not a problem, since the packs it names
+        are mostly not this join's (`join --reseam --ids a,b` solves them). A failed check only warns."""
+        try:
+            shared()  # puts the pipeline on the path (the runner runs with -I, T-779)
+            import seam_record
+            res = seam_record.check(self.packs, self.root / "pipeline/borders.json")
         except Exception as e:
-            print(f"  warning: coarse zone outlines not rebuilt: {e}", flush=True)
-        try:  # T-975: each zone's realm and the realms' land; a failure only leaves both as they were
-            ok, _, tail = self.step("realms", [], f"{L}.realms.log")
-            if not ok:
-                print(f"  warning: realms not rebuilt: {str(tail)[-200:]}", flush=True)
-        except Exception as e:
-            print(f"  warning: realms not rebuilt: {e}", flush=True)
-        try:  # T-836: search aliases for the new zones; a failure only leaves zone-aliases.json as it was
-            ok, _, tail = self.step("zone_aliases", [], f"{L}.aliases.log")
-            if not ok:
-                print(f"  warning: zone search aliases not rebuilt: {str(tail)[-200:]}", flush=True)
-        except Exception as e:
-            print(f"  warning: zone search aliases not rebuilt: {e}", flush=True)
-        try:  # T-4004: the world name index search finds far towns with; a failure only leaves it as it was
-            ok, _, tail = self.step("place_index", [], f"{L}.placeindex.log")
-            if not ok:
-                print(f"  warning: place name index not rebuilt: {str(tail)[-200:]}", flush=True)
-        except Exception as e:
-            print(f"  warning: place name index not rebuilt: {e}", flush=True)
+            print(f"  warning: seamless factors of the packs not checked: {e}", flush=True)
+            return
+        self.report["seamless_stale"] = {"packs": seam_record.stale_ids(res), "unrecorded": len(res["unrecorded"])}
+        for ln in seam_record.lines(res)[:len(res["stale"])]:
+            print("  " + ln, flush=True)
+        if res["stale"]:
+            print(f"  {len(res['stale'])} packs solved at an old seamless factor (world_run.py join --reseam --ids {','.join(seam_record.stale_ids(res))})", flush=True)
 
     def market_step(self, ids, L):
         """The join's market and trips step for `ids` (registry order). Its limit grows with the registry,
@@ -1505,13 +1675,17 @@ class Run:
         minutes on a busy machine); a hung step is still told by QUIET_S's stack dump."""
         zones = len(self.registry()["cities"])
         limit = MARKET_BASE_S + MARKET_S_PER_ZONE * zones
+        mlog = f"{L}.market.log"
         if ids:
-            ok, _, tail = self.step("register", ids + ["--market", "--trips"], f"{L}.market.log", limit=limit)
+            ok, _, tail = self.step("register", ids + ["--market", "--trips"], mlog, limit=limit)
         else:
-            ok, _, tail = self.step("market_zones", ["--rows"], f"{L}.market.log", limit=limit)
+            ok, _, tail = self.step("market_zones", ["--rows"], mlog, limit=limit)
         if not ok:
+            err = step_compile_error(mlog, tail)
+            if err:
+                raise RunFault(f"market step: sim/ did not compile ({err}; see {mlog})")
             # the packs are registered and gated; a market failure leaves them so and says it
-            self.report.setdefault("problems", []).append(f"market step failed: {str(tail)[-300:]}")
+            self.problem(f"market step failed: {str(tail)[-300:]}")
             return ok
         self.drives(L)
         return ok
@@ -1523,12 +1697,15 @@ class Run:
         nothing and does not stop the freeze."""
         ok, _, tail = self.step("market_drives", ["build", "--jobs", str(self.jobs)], f"{L}.drives.log", threads=1, limit=DRIVES_S)
         if not ok:
-            self.report.setdefault("problems", []).append(
+            self.problem(
                 f"routed drives not rebuilt, so the new zones take the drive rule (again: world_run.py step market_drives build): {str(tail)[-300:]}")
-        # T-4199: the market's corridor file for the rows and drives now (a stale one only makes loads slower)
+        # T-4199: the market's corridor file for the rows and drives now (a stale one only makes loads slower). It loads the
+        # tree's demand WASM: a rebuild under way is waited for here, outside the step's time limit.
+        if not self.scratch:
+            shared().wait_app(REAL)
         ok, _, tail = self.step("@corridors", [], f"{L}.corridors.log", threads=1, limit=600)
         if not ok:
-            self.report.setdefault("problems", []).append(
+            self.problem(
                 f"MARKET CORRIDOR FILE NOT MADE (a stale fareBits.json, no drives or a script failure): browsers would refuse it, so loads work the corridors out at the old speed; "
                 f"fix it before a publish (again: world_run.py step @corridors): {str(tail)[-300:]}")
             print("PROBLEM: market corridor file not made; see the report's problems", flush=True)
@@ -1542,14 +1719,13 @@ class Run:
             want = self.o["ids"].split(",")
         else:
             want = self.join_ids(self.o.get("from_log"))
-        if self.stop_file.exists():
-            raise SystemExit(f"{self.stop_file} exists: delete it to run")
+        self.may_start(sim=False)
         with self.start():
             print(f"batch {self.batch}: the market step again for {len(want)} ids; jobs {self.jobs}; logs {self.logs}", flush=True)
             t0 = time.time()
             try:
-                with self.held("packs", "market step"):
-                    self.wait_gates()
+                self.freeze_sim()
+                with self.packs_window("market step"):
                     order = [c["id"] for c in self.registry()["cities"]]
                     gone = [i for i in want if i not in order]
                     if gone:
@@ -1561,19 +1737,63 @@ class Run:
                     for i in ids:
                         missing = [x for x in VITE_FILES if not (self.packs / f"{i}{x}").exists()]
                         if missing:
-                            self.report.setdefault("problems", []).append(f"{i}: files a production build copies are missing: {', '.join(missing)}")
+                            self.problem(f"{i}: files a production build copies are missing: {', '.join(missing)}")
                     if ok:
                         self.freeze()
             except RunFault as x:
                 self.report["fault"] = str(x)
                 print(f"\nRUN FAULT, the market step stops: {x}", flush=True)
-            self.report["seconds"] = round(time.time() - t0)
-            self.report["stopped"] = False
-            self.write_report()
+            finally:
+                self.drop_frozen_sim()
+            self.write_report(t0)
             print(f"market step {'ok' if not self.report.get('problems') else 'with problems: ' + '; '.join(self.report['problems'])}"
                   f"; {self.report['seconds']} s", flush=True)
-        if "fault" in self.report or self.report.get("problems"):
-            sys.exit(2)
+        self.end()
+
+    def reseam_only(self):
+        """T-2112: `join --reseam`. seams.py, then the solve units holding a registered pack whose seamless
+        factor moved, solved again (--ids a,b names the packs instead of the moved pairs, for a solve that
+        failed or a join that listed stale ones), the market step and the freeze. With --dry the pairs and
+        units are printed and nothing is written, borders.json included."""
+        want = self.o["ids"].split(",") if self.o.get("ids") else None
+        if self.o.get("dry"):
+            self.logs.mkdir(parents=True, exist_ok=True)
+            moved = self.seams(self.logs / "join", dry=True)
+            ids = self.reseam_ids(want, moved)
+            ok, _, groups = self.step("@groups", ids, self.logs / "join.groups.log", threads=1) if ids else (True, 0, [])
+            print(f"{len(ids)} packs: {' '.join(ids)}")
+            for u in groups if isinstance(groups, list) else []:
+                print(f"  solve unit {u['name']}: {len(u['members'])} members, {len(u.get('fixed', []))} fixed: {' '.join(u['members'][:12])}"
+                      f"{' ...' if len(u['members']) > 12 else ''}")
+            return
+        self.may_start()
+        with self.start():
+            t0 = time.time()
+            L = self.logs / "join"
+            print(f"batch {self.batch}: the solves for seamless pairs that moved; jobs {self.jobs}; logs {self.logs}", flush=True)
+            self.sim_vs_head()
+            try:
+                self.freeze_sim()
+                self.everyday = self.build_everyday()  # the re-gate's rates program (T-3682); built before the packs lock is held
+                with self.packs_window("seamless solves"):
+                    moved = self.seams(L)
+                    if moved is None:
+                        raise RunFault("seams.py failed, so there is no list to solve against; see the log")
+                    ids = self.reseam_ids(want, moved)
+                    for p in moved:
+                        print(f"  moved: {'-'.join(p)}", flush=True)
+                    if ids:
+                        self.resolve(ids, L)
+                        self.freeze()
+                    else:
+                        print("  no seamless factor moved, nothing to solve", flush=True)
+            except RunFault as x:
+                self.report["fault"] = str(x)
+                print(f"\nRUN FAULT, the solves stop: {x}", flush=True)
+            finally:
+                self.drop_frozen_sim()
+            self.write_report(t0, join=True)
+        self.end()
 
     def join_ids(self, log=None):
         """The id list of a join's market step: the last register header in its log. The newest
@@ -1595,19 +1815,41 @@ class Run:
         print(f"  ids from {p}: {len(ids)}", flush=True)
         return ids
 
-    def freeze(self):
-        """T-928: the state this join left, frozen for publishing (pipeline/freeze.py), unless its
-        market step failed or another run is live (its rows may be registered and not yet joined)."""
-        others = [p.stem for p in (self.work / "world_run/locks").glob("batch-*.lock")
-                  if p.stem != f"batch-{self.batch}" and shared().is_held(p.stem, self.root)]
-        why = ("the market step failed" if any(p.startswith("market step failed") for p in self.report.get("problems", [])) else
-               f"{' '.join(others)} live" if others else None)
-        if why:
-            print(f"  not frozen for publishing: {why}", flush=True)
+    def commit_outputs(self, sync_only=False):
+        """T-4760, T-5896: commit pipeline files and sync master's game json from the newest freeze (run_commit.py)."""
+        if self.scratch:
             return
-        ok, _, tail = self.step("freeze", ["--label", self.batch, "--locked"], self.logs / "freeze.log", threads=1)
+        fn = run_commit().sync if sync_only else run_commit().commit
+        what, problem = fn(self.root, self.batch)
+        if problem and problem not in self.report.get("problems", []):
+            self.problem(problem)
+            print(f"PROBLEM: {problem}", flush=True)
+        elif "merge window" in what or "skipped " in what:
+            self.problem(f"run commit note: {what}", note=True)
+
+    def freeze(self):
+        """T-928, T-5896: freeze the state this join left (pipeline/freeze.py), unless its market step failed or another
+        run is live, then sync master's game json from the freeze's copies."""
+        import freeze
+        if any(p.startswith("market step failed") for p in self.report.get("problems", [])):
+            print("  not frozen for publishing: the market step failed", flush=True)
+            return
+        args = ["settle", "--before", str(self.logs / "fit-before.json")]
+        ok, _, res = self.step("fit_board", args, self.logs / "fit.log", threads=1)
+        if not ok or not isinstance(res, dict) or "fit_held_job" not in res:
+            return self.problem(f"fit settle failed: {str(res)[-300:]}")
+        if held := res["fit_held_job"]:
+            self.report["fit_held"] = sorted(set(self.report.get("fit_held", [])) | set(held))
+            print(run_report.fit_line(held), flush=True)
+        if others := [b for b in freeze.live_runs(self.root) if b != f"batch-{self.batch}"]:
+            print(f"  not frozen for publishing: {' '.join(others)} live", flush=True)
+            return
+        ok, _, res = self.step("freeze", ["--label", self.batch, "--locked"], self.logs / "freeze.log", threads=1)
         if not ok:
-            self.report.setdefault("problems", []).append(f"freeze failed: {str(tail)[-300:]}")
+            return self.problem(f"freeze failed: {str(res)[-300:]}")
+        for note in freeze.run_notes(res):
+            self.problem(note, note=True)
+        self.commit_outputs(sync_only=True)
 
     def live_unit(self, u):
         """T-997: the unit with its fixed list cut to the packs registered now. The lists are made
@@ -1621,162 +1863,154 @@ class Run:
         return {**u, "fixed": fixed}
 
     def solve(self, u, new, L, again=False):
-        """One solve unit's joint solve (`u`: name, members, fixed): members back to res-9, solved
-        with the fixed packs held at their factors, merged again, re-gated (gravity may change in
-        the members only). Returns (parked, rest). A FAIL restores every member; when only new
-        members FAIL, those park and `rest` (the other new ones) go to a second solve without them;
-        when an older member FAILs, or on the second solve, every new member parks. A re-gate that
-        leaves a member without a result is a run fault (T-773)."""
+        """One solve unit's joint solve (`u`: name, members, fixed) in its stage (solve_stage.py), swapped in only when its
+        re-gate passes; a kept stage is taken up, not solved again, and a join's unit swapped since is skipped (a reseam's
+        never). Returns (parked, retry, held) as solve_failed; a member left without a re-gate result is a run fault (T-773)."""
         g, fixed, name = u["members"], u.get("fixed", []), u["name"]
+        if new and solve_stage.done(self.root, u):
+            print(f"  joint group {name}: solved before with these packs ({solve_stage.path(self.root, name)}), not again", flush=True)
+            return [], [], []
         tag = f"{L}.group-{name}" + ("-again" if again else "")
         print(f"  joint group {name}{' again' if again else ''}: {' '.join(g)} (new: {' '.join(new)})"
               f"{'; fixed: ' + ' '.join(fixed) if fixed else ''}", flush=True)
         self.check_sim()
-        stale = [i for i in g if self.stale_stamp(i)]
-        if stale:
-            raise RunFault(f"joint group {name}: {' '.join(stale)} changed after merging, so the solve's --undo would "
-                           f"drop that change; rerun the step on the res-9 pack (merge_cells.py <ids> --through "
-                           f"\"<module> {{id}} <args>\" --force, T-1261), then this run again")
-        bak = Path(f"{tag}-backup")
-        self.backup(g, bak)
-        # the re-gate compares against the packs just before this solve (an earlier group's solve changed its own)
-        snap = Path(f"{tag}.snapshot.json")
-        self.step("pack_gate", ["snapshot", str(snap)], f"{tag}.log", threads=1)
-        steps = [("merge_cells", g + ["--undo"]),
-                 ("intercity", ["--solve", ",".join(g), "--name", name] + (["--fixed", ",".join(fixed)] if fixed else [])),
-                 ("merge_cells", g)]
-        fail, bad = None, {}
-        for mod, args in steps:
-            # nothing else runs during the join: each step takes every core, and a big unit's solve the long limit
-            solo = mod == "intercity"
-            ok, _, tail = self.step(mod, args, f"{tag}.log", big=solo and len(g) > 100)
+        # every step runs in the stage, which has no sim/ or cargo target of its own
+        env = {"TW_RUN_ROOT": str(solve_stage.tree(self.root, name)), "TW_SIM_DIR": str(self.sim_dir() or self.root / "sim"),
+               "TW_CARGO_TARGET_DIR": self.sim_target(),
+               "TW_QUIET_S": str(max(int(os.environ.get("TW_QUIET_S", QUIET_S)), 30 * len(g))), **({"TW_TRIP_BANDS_EXE": str(self.everyday)} if self.everyday else {})}
+        state = solve_stage.kept(self.root, u)
+        if state:
+            print(f"  joint group {name}: {state} in its stage before ({solve_stage.path(self.root, name)}), not solved again", flush=True)
+        else:
+            self.solve_staged(u, new, tag, env)
+        if state != "passed" and (bad := self.regate(u, new, tag, env)):
+            return self.solve_failed(u, new, tag, bad, again)
+        try:
+            n = solve_stage.swap(self.root, u)
+        except OSError as x:
+            if state and isinstance(x, solve_stage.Conflict):  # a kept stage older than a live change: it is dropped, so solve afresh
+                print(f"  joint group {name}: its kept stage is out of date ({x}); solved again", flush=True)
+                return self.solve(u, new, L, again)
+            raise RunFault(f"joint group {name}: its passed solve did not all go live ({x}); the next run finishes or redoes it")
+        print(f"  joint group {name}: passed, {n} files live", flush=True)
+        for i in set(g) & {r["id"] for r in self.rows() if r["status"] == "gated"}:  # the re-gate is their verdict now: a fault later leaves them gated as solved
+            self.set_row(i, gate_sha=pack_sha(self.packs, i))
+        return [], [], []
+
+    def solve_staged(self, u, new, tag, env):
+        """`u`'s stage made, its snapshot and pre-solve rates taken and the solve run in it, recorded "solved"; a fault drops it."""
+        g, fixed, name = u["members"], u.get("fixed", []), u["name"]
+        try:
+            solve_stage.make(self.root, u)
+        except OSError as x:
+            raise RunFault(f"joint group {name}: its stage was not made ({x}); the live packs are untouched")
+        import intercity
+        # the re-gate's baseline: the packs just before this solve, and the rates (a member already outside them is not its doing, T-3682)
+        rates = [("pre-solve rates", "pack_gate", ["rates", ",".join(g), "--to", str(solve_stage.rates_before(self.root, name))])] if self.everyday else []
+        # members solved at res-9 (undone, then merged again); --merged-solve (T-6177) solves one with no res-9 copy on its merged pack
+        back = [i for i in g if not self.o.get("merged_solve") or (solve_stage.tree(self.root, name) / built_dirs.RES9 / f"{i}.json").exists()]
+        steps = [("snapshot", "pack_gate", ["snapshot", str(solve_stage.snapshot(self.root, name))]), *rates, ("merge_cells", "merge_cells", back + ["--undo"]),
+                 ("intercity", "intercity", ["--solve", ",".join(g), "--name", name] + (["--fixed", ",".join(fixed)] if fixed else [])),
+                 ("merge_cells", "merge_cells", back)]
+        def run(what, mod, args, **kw):
+            solo = mod == "intercity"  # nothing else runs during the join: each step takes every core, and a big unit's solve the long limit
+            ok, _, tail = self.step(mod, args, f"{tag}.log", threads=1 if what == "snapshot" else None, env=env, big=solo and len(g) > 100, **kw)
             if not ok:
-                try:
-                    self.check_sim()  # intercity builds from the sim copy
-                except RunFault:
-                    self.restore(g, bak)
-                    raise
-                fail = f"{mod} failed: {str(tail)[-300:]}"
-                break
-        if fail is None:
-            gd = Path(f"{tag}-gate")
-            # T-930: only what the solve writes; the rest was gated with each member's own build
-            ok, _, tail = self.step("pack_gate", g + ["--joint", "--since", str(snap), "--out", str(gd)], f"{tag}.gate.log")
-            none = [i for i in g if not (gd / f"{i}.json").exists()]
-            if none:
-                self.restore(g, bak)
-                raise RunFault(f"joint group {g[0]}: the re-gate {'crashed' if not ok else 'ended'} with no result for "
-                               f"{' '.join(none)} ({str(tail)[-300:]}); the group is restored and its new packs "
-                               f"({' '.join(new)}) stay built and registered for the next run (see {tag}.gate.log)")
-            for i in g:
-                res = json.loads((gd / f"{i}.json").read_text(encoding="utf-8"))
-                if res["verdict"] != "ship":
-                    bad[i] = ", ".join(f"{c['name']} {c.get('value')}" for c in res["checks"] if c["status"] == "FAIL")
-            if bad:
-                fail = "after the joint solve " + "; ".join(f"{i}: {v}" for i, v in bad.items())
-        if fail is None:
-            return [], []
-        self.restore(g, bak)
-        only_new = bool(bad) and set(bad) <= set(new) and not again
-        parked = [i for i in new if i in bad] if only_new else list(new)
+                solve_stage.drop(self.root, [], name=name)
+                self.check_sim()  # intercity builds from the sim copy
+                why = (f"{what} failed because sim/ did not compile ({err})" if (err := step_compile_error(f"{tag}.log", tail)) else
+                       f"{what} {tail}" if solo and str(tail).startswith("stopped after") else
+                       next((ln for ln in str(tail).splitlines() if intercity.UNSETTLED in ln), None) or
+                       f"{what} failed: {str(tail)[-300:]}")
+                raise RunFault(f"joint group {name}: {why}; the live packs are untouched and its new packs ({' '.join(new)}) stay registered for the next run (see {tag}.log)")
+            return tail
+        work_from_home.put_at_share(run, g, back)  # T-6307, before the snapshot
+        [run(*s) for s in steps if s[1] != "merge_cells" or back]
+        solve_stage.mark(self.root, name, "solved")
+
+    def regate(self, u, new, tag, env):
+        """The re-gate of `u`'s solved stage (`env` runs in it): {member: its FAILs} for the members that did not
+        pass. No result for a member is a run fault, which keeps the stage solved for the next run."""
+        g, name, gd = u["members"], u["name"], Path(f"{tag}-gate")
+        for i in g:
+            (gd / f"{i}.json").unlink(missing_ok=True)
+        # T-930: only what the solve writes; the rest was gated with each member's own build
+        # the rates read the everyday_kept_* arrays the solve just wrote (T-3682); with no built test they SKIP
+        ok, _, tail = self.step("pack_gate", g + ["--joint", "--since", str(solve_stage.snapshot(self.root, name)), "--out", str(gd),
+                                                  "--rates-before", str(solve_stage.rates_before(self.root, name))],
+                                f"{tag}.gate.log", env=env)
+        self.check_sim()
+        none = [i for i in g if not (gd / f"{i}.json").exists()]
+        if none:
+            raise RunFault(f"joint group {name}: the re-gate {'crashed' if not ok else 'ended'} with no result for "
+                           f"{' '.join(none)} ({str(tail)[-300:]}); the live packs are untouched, the solve is kept for "
+                           f"the next run and its new packs ({' '.join(new)}) stay registered (see {tag}.gate.log)")
+        res = {i: json.loads((gd / f"{i}.json").read_text(encoding="utf-8")) for i in g}
+        bad = {i: ", ".join(f"{c['name']} {c.get('value')}" for c in r["checks"] if c["status"] == "FAIL")
+               for i, r in res.items() if r["verdict"] != "ship"}
+        if not bad:
+            solve_stage.mark(self.root, name, "passed")
+        return bad
+
+    def solve_failed(self, u, new, tag, bad, again):
+        """A re-gate FAIL of `u`: its stage dropped, the live packs as they were. (parked, retry, held): when only new
+        members FAIL, those park and `retry` (the other new ones) go to a second solve without them; when an older
+        member FAILs, every new member is held gated; on the second solve the FAILed new members park, the rest held."""
+        g, name = u["members"], u["name"]
+        solve_stage.drop(self.root, [], name=name)
+        fail = "after the joint solve " + "; ".join(f"{i}: {v}" for i, v in bad.items())
+        if not new:  # a solve of shipped packs again (resolve): nothing to park, so say it
+            self.problem(
+                f"joint group {name} ({' '.join(g)}) solved again and not kept: {fail[:300]} "
+                f"(again: world_run.py join --reseam --ids {','.join(g)})")
+            return [], [], []
+        if not (set(bad) <= set(new)):  # an older member failed: never park new rows or halt the queue for it (T-5930)
+            self.problem(f"joint group {name} ({' '.join(g)}): older member(s) failed re-gate ({fail[:300]}); not kept, "
+                         f"{' '.join(new)} left gated (see {tag}.gate.log)")
+            return [], [], list(new)
+        parked = [i for i in new if i in bad]
+        rest = [i for i in new if i not in parked]
         self.unregister(parked)
         for i in parked:
-            why = f"after the joint solve: {bad[i]}" if only_new else fail
-            self.park(i, f"joint group {g[0]} ({' '.join(g)}): {why}"[:600])
-        return parked, ([i for i in new if i not in parked] if only_new else [])
-
-    def stale_stamp(self, cid):
-        """merge_cells.stale without numpy: a merged pack whose bytes are not the ones merge_cells
-        stamped (T-1261)."""
-        if "merged" not in json.loads((self.packs / f"{cid}.json").read_text(encoding="utf-8")):
-            return False
-        p = self.work / f"res9/{cid}.merged.json"
-        if not p.exists():
-            return True
-        got = {f"{ext}_sha256": hashlib.sha256((self.packs / f"{cid}.{ext}").read_bytes()).hexdigest()
-               for ext in ("json", "bin")}
-        return json.loads(p.read_text()) != got
-
-    def group_files(self, g):
-        out = []
-        for i in g:
-            out += [self.packs / f"{i}.json", self.packs / f"{i}.bin", self.work / f"res9/{i}.json",
-                    self.work / f"res9/{i}.bin", self.work / f"res9/{i}.merged.json"]
-        shared()  # the pipeline on the path
-        import pair_files
-        out += [p for p, e in pair_files.files(self.work, "joint").items() if set(e["packs"]) & set(g)]
-        return out
-
-    def backup(self, g, bak):
-        bak.mkdir(parents=True, exist_ok=True)
-        manifest = []
-        for p in self.group_files(g):
-            if p.exists():
-                rel = p.relative_to(self.root)
-                (bak / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, bak / rel)
-                manifest.append(str(rel))
-        (bak / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
-
-    def restore(self, g, bak):
-        manifest = json.loads((bak / "manifest.json").read_text(encoding="utf-8"))
-        for p in self.group_files(g):  # a joint file the solve wrote
-            if str(p.relative_to(self.root)) not in manifest and p.name.endswith(".joint_commutes.json"):
-                p.unlink()
-        for rel in manifest:
-            part = self.root / (rel + ".part")
-            shutil.copy2(bak / rel, part)
-            os.replace(part, self.root / rel)
-        print(f"  joint group {g[0]}: restored from {bak}", flush=True)
+            self.park(i, f"joint group {g[0]} ({' '.join(g)}): after the joint solve: {bad[i]}"[:600])
+        if again:
+            if rest:  # second solve failed on some new members: never park or ship the passing ones (T-5930)
+                self.problem(f"joint group {name} ({' '.join(g)}): second solve failed on {' '.join(parked)} (parked); "
+                             f"not kept, {' '.join(rest)} left gated (see {tag}.gate.log)")
+            return parked, [], rest
+        return parked, rest, []
 
     # ---------------------------------------------------------------- clean up and report
 
-    def clean(self, exs):
-        """The region's .osm.pbf files, and the OSM caches runs made (those there before stay; the
-        small .admin.fgb stays too)."""
-        made, gone = self.made(), []
-        for e in exs:
-            stem = str(OSM / e.replace("/", "_"))
-            for c in [".osm.pbf"] + made.get(e, []):
-                p = Path(stem + c)
-                if p.exists():
-                    mb = p.stat().st_size / 1e6
-                    p.unlink()
-                    gone.append(f"{p.name} {mb:.0f} MB")
-        self.made(drop=exs)
-        if gone:
-            print(f"  deleted {', '.join(gone)}", flush=True)
-        return gone
-
-    def write_report(self):
-        rows = {r["id"]: r for r in self.rows()}
-        lines = [f"world_run batch {self.batch}: {self.report['seconds'] / 60:.0f} minutes, jobs {self.jobs}"
-                 f"{', STOPPED early' if self.report['stopped'] else ''}"]
-        for res in ("shipped", "gated", "parked", "built", "planned"):
-            ids = [i for i in self.report["rows"] if rows.get(i, {}).get("status") == res]
-            ids += [i for rr in self.report["regions"] for i in rr["rows"] if rows.get(i, {}).get("status") == res and i not in ids]
-            if not ids:
+    def clean_finished(self, asked):
+        """T-5888: at the end, the .osm.pbf files and the OSM caches runs made (those there before stay, and the small
+        .admin.fgb) of each extract whose rows asked of this run all ended shipped or parked (osm_sweep.finished): a run
+        stopped or faulted keeps them for the next, as does an extract a run holds, a live run's row or a queued job
+        uses, and in a scratch tree one any row of the real plan uses (data/raw is the real tree's). Each is judged
+        again holding its extract lock, so no run starts reading it while it goes."""
+        def finished():
+            now = {r["id"]: r for r in self.rows()}
+            return osm_sweep.finished([now[i] for i in asked if i in now], list(now.values()), osm_sweep.main_tree(REAL), self.claimed, self.packs)
+        real = {e for r in shared().read_json(REAL / "pipeline/world_plan.json")["metros"] for e in r.get("extracts", [])} if self.scratch else set()
+        gone = []
+        for e in [e for e in finished() if e not in real]:
+            lock = "extract-" + e.replace("/", "_")
+            if shared().is_held(lock, REAL):
                 continue
-            lines.append(f"{res}: {len(ids)}")
-            for i in ids:
-                r, run = rows[i], rows[i].get("run", {})
-                st = run.get("steps", {})
-                t = f"build {sum(st.values()) / 60:.1f} min ({', '.join(f'{k} {v:.0f}s' for k, v in st.items())})" if st else ""
-                extra = ""
-                if res == "parked":
-                    extra = "; " + run.get("reason", "")
-                elif run.get("gate", {}).get("warn"):
-                    extra = "; WARN " + ", ".join(run["gate"]["warn"])
-                lines.append(f"  {i} {r['name']} ({r.get('iso2')}, {r['people'] / 1e6:.2f}M): {t}{extra}")
-        for rr in self.report["regions"]:
-            lines.append(f"region {rr['n']} ({', '.join(rr['extracts'])}): " +
-                         ", ".join(f"{k} {v / 60:.1f} min" for k, v in rr["seconds"].items()) +
-                         (f"; deleted {len(rr.get('deleted', []))} files" if rr.get("deleted") else ""))
-        if "join_seconds" in self.report:
-            lines.append(f"joint solve and market, once for the batch: {self.report['join_seconds'] / 60:.1f} min")
-        for p in self.report.get("problems", []):
-            lines.append("problem: " + p)
-        text = "\n".join(lines)
+            with self.held(lock, "clean up", root=REAL):
+                if e in finished():
+                    gone += osm_sweep.remove(OSM, [e], self.made())
+                    self.made(drop=[e])
+        if gone:
+            print(f"  downloads of the run's finished extracts deleted: {', '.join(gone)}", flush=True)
+
+    def write_report(self, t0, join=False, stopped=False):
+        """The batch's end: its time since t0 (a join's all join time), the run commit, then report.txt and report.json."""
+        self.report.update(seconds=round(time.time() - t0), stopped=stopped)
+        if join:
+            self.report["join_seconds"] = self.report["seconds"]
+        self.commit_outputs()
+        text = run_report.text(self.report, {r["id"]: r for r in self.rows()}, self.jobs)
         print("\n" + text, flush=True)
         self.logs.mkdir(parents=True, exist_ok=True)
         (self.logs / "report.txt").write_text(text + "\n", encoding="utf-8")
@@ -1784,36 +2018,17 @@ class Run:
 
 
 def status(root):
-    import collections
-    plan = Path(root or REAL) / "pipeline/world_plan.json"
-    rows = [r for r in json.loads(plan.read_text(encoding="utf-8"))["metros"] if r.get("units")]
-    stop = Path(root or REAL) / "data/work/world_run/STOP"
-    print(f"STOP file: {stop}{' (present: the next run will not start)' if stop.exists() else ''}")
-    print(dict(collections.Counter(r["status"] for r in rows)))
-    sl = shared()
-    for r in sorted(rows, key=lambda r: r["order"]):
-        if r["status"] in ("built", "gated", "shipped", "parked"):
-            claim = (r.get("run") or {}).get("claim")
-            live = claim and sl.is_held(f"batch-{claim}", root or REAL)
-            print(f"  {r['order']:>4} {r['id']} {r['name']}: {r['status']}"
-                  f"{'; ' + r.get('run', {}).get('reason', '') if r['status'] == 'parked' else ''}"
-                  f"{'; claimed by run ' + claim if live else ''}")
-    # T-786: locks held now (runs at once): which run holds what
-    locks = sorted((Path(root or REAL) / "data/work/world_run/locks").glob("*.lock"))
-    if root:
-        locks += sorted((REAL / "data/work/world_run/locks").glob("extract-*.lock"))
-    for p in locks:
-        if sl.is_held(p.stem, p.parents[4]):
-            w = sl.who(p.stem, p.parents[4]) or {}
-            print(f"lock {p.stem}: held by pid {w.get('pid')} ({w.get('what')}) since {w.get('since')}")
+    run_report.status(root, REAL)
 
 
 def parse(argv):
     o = {}
     flags = {"--no-browser": "no_browser", "--keep-downloads": "keep_downloads", "--no-join": "no_join",
-             "--build-only": "build_only", "--market-only": "market_only"}
+             "--build-only": "build_only", "--market-only": "market_only",
+             "--reseam": "reseam", "--dry": "dry", "--dry-run": "dry_run", "--merged-solve": "merged_solve"}
     valued = {"--ids": "ids", "--from-log": "from_log", "--rows": "rows", "--countries": "countries", "--limit": "limit", "--jobs": "jobs",
-              "--port": "port", "--root": "root", "--workers": "workers", "--coarse": "coarse"}
+              "--port": "port", "--root": "root", "--workers": "workers", "--coarse": "coarse", "--rebuild": "rebuild",
+              "--origins": "origins", "--retry-unchanged": "retry_unchanged", "--batch": "batch"}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -1828,20 +2043,34 @@ def parse(argv):
     return o
 
 
+def run_cli(cmd, opts):
+    """Run `run` or `join` and send its one end message in finally (T-6037)."""
+    r, code, err = Run(opts), 0, None
+    try:
+        (r.go if cmd == "run" else r.join_only)()
+    except BaseException as e:
+        code, err = (e.code, None) if isinstance(e, SystemExit) else (None, e)
+        raise
+    finally:
+        r.tell_end(code, err)
+
+
 if __name__ == "__main__":
+    os.environ.setdefault("TW_CORE_POOL", "world")
     if len(sys.argv) > 1 and sys.argv[1] == "step":
-        step_main(sys.argv[2:])
-        sys.exit()
+        sys.exit(step_main(sys.argv[2:]))
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     opts = parse(sys.argv[2:])
     if cmd == "plan":
         Run(opts).dry()
-    elif cmd == "run":
-        Run(opts).go()
-    elif cmd == "join":
-        Run(opts).join_only()
+    elif cmd in ("run", "join"):
+        run_cli(cmd, opts)
+    elif cmd == "mark-gated":
+        Run(opts).mark_gated()
     elif cmd == "status":
         status(opts.get("root"))
+    elif cmd == "sweep-osm":
+        osm_sweep.run(Run(opts).rows(), REAL, OSM, go=not opts.get("dry_run"))
     else:
         raise SystemExit(__doc__)

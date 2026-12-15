@@ -20,7 +20,7 @@ import { isLineShape } from "./lineShape";
 import { decompressGzip } from "../workers/gzip";
 import { GZIP_DAMAGED } from "../workers/gzipCore";
 import { DAYS_KEPT } from "../workers/ledgerFold";
-import { encodeSave, isNewerTrackFormat, isRetiredTrackFormat, isThisWorld, NEW_HEADWAY_KINDS, SAVE_FORMAT, SAVE_HEADER_FIELDS, SAVE_LEVEL, SAVE_MAGIC, type SaveHeader } from "../workers/saveFile";
+import { appendLineageHop, cleanLineage, encodeSave, isLineageShare, isNewerTrackFormat, isRetiredTrackFormat, isSaveLineage, isThisWorld, NEW_HEADWAY_KINDS, SAVE_FORMAT, SAVE_HEADER_FIELDS, SAVE_LEVEL, SAVE_MAGIC, savedBorders, stripLineageSnapshots, type LineageHop, type SaveHeader } from "../workers/saveFile";
 
 /** shonei-server's MaxTwCommunitySave and MaxTwCommunitySaveUnpacked, the same as one account save's (T-3642) */
 export const MAX_SHARED_SAVE = 4 << 20;
@@ -55,7 +55,7 @@ const opt = (f: (v: unknown) => boolean) => (v: unknown) => v === undefined || f
 const FIELDS: Record<keyof SaveHeader, (v: unknown) => boolean> = {
   game: (v) => v === "anitabuilder", format: (v) => num(v) && Number.isInteger(v), city: str, region: opt(str), cities: opt(arr(str)),
   clock: (v) => num(v) && (v as number) >= 0, cash: num, loan: opt(num), loanPay: opt(num), loanDays: opt(num),
-  fleet: opt(num), fleetFast: opt(num), fleetBus: opt(num), fleetFerry: opt(num), fleetFerrySmall: opt(num), fleetFerryLarge: opt(num), fleetTram: opt(num),
+  fleet: opt(num), fleetFast: opt(num), fleetBus: opt(num), fleetBusArt: opt(num), fleetFerry: opt(num), fleetFerrySmall: opt(num), fleetFerryLarge: opt(num), fleetTram: opt(num),
   fares: (v) => plain(v) && num(v.base) && num(v.perKm) && opt(arr((p) => Array.isArray(p) && p.length === 2 && p.every(num)))(v.nodes)
     && opt(rec(num))(v.scales) && opt(rec(num))(v.cityScales) && opt((b) => typeof b === "boolean")(v.byCity) && opt(rec(num))(v.lines) && opt(str)(v.baseline) && opt(str)(v.ref) && opt((b) => b === "usd")(v.basis)
     && ["income", ...KIND_FARE_KEYS, "transfer"].every((k) => opt(num)(v[k])),
@@ -66,9 +66,11 @@ const FIELDS: Record<keyof SaveHeader, (v: unknown) => boolean> = {
   notes: opt(rec((n) => Array.isArray(n) && n.length === 2 && num(n[0]) && str(n[1]))),
   shapes: opt(rec(isLineShape)), hidden: opt(arr(str)), schematic: opt(arr(str)),
   mode: opt((m) => m === "normal" || m === "sandbox"), start: opt(str), dayShift: opt((v) => typeof v === "number" && Number.isFinite(v)), opened: opt(arr(str)),
-  demandFine: opt(arr(str)), demandBuilt: opt(arr(arr(str))), newCars: opt(num), newWeekendShare: opt(num), newHeadway: opt((v) => plain(v) && Object.keys(v).every((k) => (NEW_HEADWAY_KINDS as readonly string[]).includes(k)) && Object.values(v).every((h) => Array.isArray(h) && (h.length === 3 || h.length === 5) && h.every(num))), level: opt(num),
+  demandFine: opt(arr(str)), demandBuilt: opt(arr(arr(str))), demandCosts: opt(rec((v) => Array.isArray(v) && v.length >= 5 && v.length <= 7 && v.every((x) => num(x) && (x as number) >= 0))), newCars: opt(num), newWeekendShare: opt(num), newHeadway: opt((v) => plain(v) && Object.keys(v).every((k) => (NEW_HEADWAY_KINDS as readonly string[]).includes(k)) && Object.values(v).every((h) => Array.isArray(h) && (h.length === 3 || h.length === 5) && h.every(num))), level: opt(num), release: opt(str),
   guide: opt(plain), achievements: opt(rec((a) => plain(a) && num(a.at) && opt(str)(a.of) && opt(num)(a.v) && opt(arr(str))(a.in))),
-  home: opt(str), copy: opt(str), modded: opt(arr(str)),
+  home: opt(str), copy: opt(str), lineage: opt(isSaveLineage), modded: opt(arr(str)),
+  borders: opt((v) => plain(v) && Object.keys(savedBorders(v)).length === Object.keys(v).length),
+  legacyAsked: opt((v) => v === true),
 };
 
 /** Whether a parsed value stays inside the limits: depth, node (up to `maxNodes`) and key counts, string lengths,
@@ -114,7 +116,7 @@ async function readChecked(gz: Uint8Array, own = false): Promise<{ header: SaveH
   const track = raw.slice(8 + n);
   const magic = new TextDecoder().decode(track.subarray(0, 4));
   if (isRetiredTrackFormat(track) || isNewerTrackFormat(track)) throw new CopyRefused("version");
-  if (!/^TWT[4-6]$/.test(magic)) throw new CopyRefused("bad");
+  if (!/^TWT[4-7]$/.test(magic)) throw new CopyRefused("bad");
   const h = header as unknown as SaveHeader;
   if (!isThisWorld(h)) throw new CopyRefused("version");
   return { header: h, track };
@@ -125,8 +127,9 @@ async function readChecked(gz: Uint8Array, own = false): Promise<{ header: SaveH
 export async function forShare(bytes: Uint8Array): Promise<Uint8Array | "big" | null> {
   try {
     const { header, track } = await readChecked(bytes, true);
-    const { guide: _g, copy: _c, ...rest } = header;
-    const out = await encodeSave(recentRegions(rest), track);
+    const { guide: _g, copy: legacyCopy, lineage, ...rest } = header;
+    const kept = lineage ? stripLineageSnapshots(cleanLineage(lineage, legacyCopy)) : legacyCopy ? cleanLineage(undefined, legacyCopy) : undefined;
+    const out = await encodeSave(recentRegions({ ...rest, ...(kept ? { lineage: kept } : {}) }), track);
     await readChecked(out); // every check `copyFromShare` makes, so what goes up opens
     return out;
   } catch (e) { return e instanceof CopyRefused && e.why === "big" ? "big" : null; }
@@ -144,10 +147,15 @@ function recentRegions(h: SaveHeader): SaveHeader {
   return { ...h, regions };
 }
 
-/** A shared save, as downloaded, checked and made the viewer's copy of share `id`: tagged with it (so its figures
- * never rank), no Getting started card. Throws CopyRefused. */
-export async function copyFromShare(gz: Uint8Array, id: string): Promise<Uint8Array> {
+/** A shared save, as downloaded, checked and made the viewer's copy of share `hop`: tagged with its lineage (so its
+ * figures never rank and earlier hops stay intact), no Getting started card, and the legacy station redraw not yet
+ * offered (the sharer's answer was theirs, T-5325). Throws CopyRefused. */
+export async function copyFromShare(gz: Uint8Array, hop: LineageHop): Promise<Uint8Array> {
+  if (!isLineageShare(hop?.share)) throw new CopyRefused("bad");
   const { header, track } = await readChecked(gz);
-  const { guide: _g, ...rest } = header;
-  return encodeSave({ ...rest, copy: id }, track);
+  const { guide: _g, legacyAsked: _l, copy: legacyCopy, lineage, ...rest } = header;
+  const base = lineage ? stripLineageSnapshots(cleanLineage(lineage, legacyCopy)) : legacyCopy ? cleanLineage(undefined, legacyCopy) : undefined;
+  const next = appendLineageHop(base, hop);
+  const parent = next.hops?.at(-1)?.share;
+  return encodeSave({ ...rest, ...(parent ? { copy: parent } : {}), lineage: next }, track);
 }

@@ -4,7 +4,9 @@ and everything below is national.
 
 - **Outline and municipalities**: KSJ N03 administrative areas (MLIT, 2025-01-01, per prefecture),
   municipalities dissolved from their parts; designated cities by ward, the unit the census uses.
-  Tokyo's Izu and Ogasawara islands (codes 13360 and up) are left out.
+  Tokyo's Izu Islands are in Tokyo, and of Ogasawara village only the Bonin Islands (`BONIN`). Reclaimed coastal land and
+  near-shore islands from the OSM coastline join the bordering prefecture via `osm_units.reclaimed`
+  (T-3530), excluding foreign land, neighbouring Japanese units and other packs.
 - **Population**: 2020 census 500 m mesh (e-Stat T001141, JGD2011, per first mesh). A suppressed
   mesh's people are counted in the mesh it was merged into (HTKSAKI), so the numbered meshes sum
   to the census. Each mesh is spread over the signal cells inside it by GHSL; a mesh cut by the
@@ -37,9 +39,10 @@ import zipfile
 import numpy as np
 import pandas as pd
 import shapely
-from shapely import STRtree, make_valid, union_all
+from shapely import STRtree, make_valid
 from shapely.geometry import mapping
 
+from geom import clip, overlay, poly_parts, unite
 import build_city as b
 import england
 
@@ -53,7 +56,11 @@ FLOWS_URL = "https://www.e-stat.go.jp/stat-search/file-download?statInfId={:012d
 FLOWS_ID0 = 32214305  # e04-00-01; each prefecture's three files follow in order, with gaps
 FINEST = {"0", "2", "3"}
 MIN_PART_DEG2 = 2e-6
-ISLANDS = 13360         # Tokyo codes from here on are the Izu and Ogasawara islands
+# Tokyo's islands are Tokyo's (T-4405, Anita 12-07: too few people for zones of their own): the Izu Islands whole,
+# and of Ogasawara village (OGASAWARA) only the land in BONIN, Chichijima, Hahajima and the Mukojima group; its
+# other islands (Nishinoshima, Iwo To, Minamitorishima, Okinotorishima) have no residents and lie up to 1,700 km
+# farther, so they would stretch the pack's box over open ocean
+OGASAWARA, BONIN = "13421", shapely.box(141.9, 26.4, 142.4, 27.8)
 # Units smaller than a prefecture (T-432), usable wherever a prefecture code is: Hokkaido's
 # subprefectures by their N03 name (N03_002), or one municipality as "<pref>-<code>"; "~<code>"
 # after a unit leaves that municipality out (stage 3: Shiribeshi less Otaru, which is Sapporo's)
@@ -188,7 +195,7 @@ def _n03(pref):
 
 
 def municipalities(prefs):
-    """[(code, name, prefecture, polygon)], designated cities by ward, Tokyo's islands left out.
+    """[(code, name, prefecture, polygon)], designated cities by ward, Ogasawara cut to BONIN.
     Cached as one GeoJSON per prefecture set."""
     path = raw(f"municipalities_{'_'.join(prefs)}.geojson")
     if not os.path.exists(path) and len(prefs) > 1:  # one cache per unit, joined (stage 3: 38 zones share them)
@@ -205,8 +212,6 @@ def municipalities(prefs):
                 df = df[df.code == base[3:]]
             if df.empty:
                 raise ValueError(f"N03 has no municipality for unit {pref}")
-            if pref == "13":
-                df = df[df.code.astype(int) < ISLANDS]
             df = df[~df.code.isin(NOT_ADMINISTERED)]
             merged = df.code.isin(CITY_OF_WARD)
             if merged.any():
@@ -214,11 +219,13 @@ def municipalities(prefs):
                 df.loc[merged, "name"] = df.loc[merged, "code"].map(CITY_OF_WARD).map(CITY_NAME)
                 df.loc[merged, "code"] = df.loc[merged, "code"].map(CITY_OF_WARD)
             named = df[~df.code.str.endswith("000")]
-            near = union_all([make_valid(x) for x in named.geometry if x is not None]).buffer(0.02)
+            near = unite([make_valid(x) for x in named.geometry if x is not None]).buffer(0.02)
             for code, g in df.groupby("code"):
-                geom = union_all([make_valid(x) for x in g.geometry if x is not None]).buffer(0)
+                geom = unite([make_valid(x) for x in g.geometry if x is not None]).buffer(0)
+                if code == OGASAWARA:
+                    geom = overlay(geom, "intersection", BONIN)
                 if code.endswith("000"):  # land of no municipality (Tokyo Bay's landfill, far islets): only beside the rest
-                    geom = union_all([p for p in getattr(geom, "geoms", [geom]) if p.intersects(near)])
+                    geom = unite([p for p in getattr(geom, "geoms", [geom]) if p.intersects(near)])
                     if geom.is_empty:
                         continue
                 feats.append({"type": "Feature", "properties": {"code": code, "name": g.name.iloc[0], "pref": pref},
@@ -235,7 +242,7 @@ def municipalities(prefs):
 
 def _drop_far_islets(parts):
     """Parts under FAR_ISLET_KM2 farther than FAR_ISLET_KM from every larger part go."""
-    k = math.cos(math.radians(union_all(parts).centroid.y))
+    k = math.cos(math.radians(unite(parts).centroid.y))
     km2 = [q.area * 111.32 ** 2 * k for q in parts]
     big = [q for q, a in zip(parts, km2) if a >= FAR_ISLET_KM2]
     tree = STRtree(big)
@@ -249,24 +256,71 @@ def _drop_far_islets(parts):
     return keep
 
 
-def boundary_file(city, prefs, far_islets=True):
-    """The prefectures, each dissolved from its municipalities, as one GeoJSON for tier0's
-    `boundary_file`; its path. far_islets=False (stage 3 zones) leaves out uninhabited far islets."""
+def _has_reclaimed(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return '"reclaimed": true' in f.read(256)
+    except OSError:
+        return False
+
+
+def reclaim_coastal(city, prefs, geoms, sea=None, foreign=None, neighbours=(), cut_existing=True):
+    """Add reclaimed coastal land to `geoms` (one per unit in `prefs`) using `osm_units.reclaimed` (T-3530),
+    excluding foreign countries' land, neighbouring Japanese units' land and other existing packs."""
+    import osm_units as ou
+    if not geoms:
+        return list(geoms)
+    geoms = list(geoms)
+    bounds = unite(geoms).bounds
+    lat0 = (bounds[1] + bounds[3]) / 2
+    if sea is None:
+        sea = ou.sea_union(bounds, lat0)
+    if sea.is_empty:
+        return geoms
+    if foreign is None:
+        rbox = ou.reclaim_box(bounds, lat0)
+        excl = [ou.foreign_land({"JPN"}, rbox)]
+        if neighbours:
+            nb_geom = unite([m[3] for m in municipalities(list(neighbours))])
+            if not nb_geom.is_empty:
+                excl.append(clip(nb_geom, *rbox))
+        excl = [g for g in excl if g is not None and not g.is_empty]
+        foreign = unite(excl) if excl else None
+    for j, piece in ou.reclaimed(geoms, sea, lat0, foreign):
+        if cut_existing:
+            rest = ou.cut_packs(piece, {city})
+            kept = [q for q in poly_parts(rest) if ou.km2(q, lat0) >= ou.RECLAIM_MIN_KM2]
+            if not kept:
+                continue
+            piece = unite(kept)
+        print(f"  {city}: {prefs[j]} takes {ou.km2(piece, lat0):.1f} km2 of reclaimed land at "
+              f"{piece.centroid.x:.3f}, {piece.centroid.y:.3f}", flush=True)
+        geoms[j] = overlay(geoms[j], "union", piece)
+    return geoms
+
+
+def boundary_file(city, prefs, far_islets=True, neighbours=None, refresh=False):
+    """The prefectures, each dissolved from its municipalities plus reclaimed coastal land
+    (`osm_units.reclaimed`, T-3530), as one GeoJSON for tier0's `boundary_file`; its path.
+    far_islets=False (stage 3 zones) leaves out uninhabited far islets."""
     out = raw(f"{city}_prefectures.geojson")
-    if os.path.exists(out):
+    if not refresh and _has_reclaimed(out):
         return out
+    if neighbours is None:
+        neighbours = b.CITIES.get(city, {}).get("neighbours", ())
     ms = municipalities(prefs)
-    feats = []
+    geoms = []
     for p in prefs:
-        g = union_all([m[3] for m in ms if m[2] == p]).buffer(0)
+        g = unite([m[3] for m in ms if m[2] == p]).buffer(0)
         # N03 draws every pier, breakwater and rock apart: parts under about 0.02 km² go
         parts = [q for q in getattr(g, "geoms", [g]) if q.area >= MIN_PART_DEG2]
         if not far_islets:
             parts = _drop_far_islets(parts)
-        g = union_all(parts)
-        feats.append({"type": "Feature", "properties": {"pref": p}, "geometry": mapping(g)})
+        geoms.append(unite(parts))
+    geoms = reclaim_coastal(city, prefs, geoms, neighbours=neighbours)
+    feats = [{"type": "Feature", "properties": {"pref": p}, "geometry": mapping(g)} for p, g in zip(prefs, geoms)]
     with open(out + ".part", "w", encoding="utf-8") as f:
-        json.dump({"type": "FeatureCollection", "features": feats}, f)
+        json.dump({"type": "FeatureCollection", "reclaimed": True, "features": feats}, f)
     os.replace(out + ".part", out)
     return out
 
@@ -277,15 +331,15 @@ _LAND = {}
 def _land(prefs, neighbours):
     key = tuple(sorted(set(prefs) | set(neighbours)))
     if key not in _LAND:
-        _LAND[key] = union_all([m[3] for m in municipalities(list(key))])
+        _LAND[key] = unite([m[3] for m in municipalities(list(key))])
         shapely.prepare(_LAND[key])
     return _LAND[key]
 
 
 def mesh_inside_share(codes, boundary, land, k=6):
     """Per mesh: the share of its land inside the boundary, from k x k points over the mesh (1 for
-    a mesh wholly inside; a mesh with no point on N03 land, reclaimed or offshore, counts by its
-    centre)."""
+    a mesh wholly inside; points inside `boundary` count as land too so reclaimed coast outside N03
+    keeps its full share; a mesh with no land point counts by its centre)."""
     lat, lon = mesh_sw(codes)
     boxes = shapely.box(lon, lat, lon + 1 / 160, lat + 1 / 240)
     shapely.prepare(boundary)
@@ -295,10 +349,12 @@ def mesh_inside_share(codes, boundary, land, k=6):
         f = (np.arange(k) + 0.5) / k
         px = (lon[cut, None, None] + f[None, None, :] / 160 + 0 * f[None, :, None]).ravel()
         py = (lat[cut, None, None] + f[None, :, None] / 240 + 0 * f[None, None, :]).ravel()
-        inb = shapely.contains_xy(boundary, px, py).reshape(len(cut), -1).sum(1)
-        onl = shapely.contains_xy(land, px, py).reshape(len(cut), -1).sum(1)
+        inb_pt = shapely.contains_xy(boundary, px, py)
+        onl_pt = inb_pt | shapely.contains_xy(land, px, py)
+        inb = inb_pt.reshape(len(cut), -1).sum(1)
+        onl = onl_pt.reshape(len(cut), -1).sum(1)
         centre = shapely.contains_xy(boundary, lon[cut] + 1 / 320, lat[cut] + 1 / 480)
-        share[cut] = np.where(onl > 0, np.minimum(inb / np.maximum(onl, 1), 1.0), centre.astype(float))
+        share[cut] = np.where(onl > 0, inb / np.maximum(onl, 1), centre.astype(float))
     return share
 
 
@@ -741,9 +797,10 @@ def outline(city):
             x, y = p.exterior.xy
             ax.fill(x, y, color={"11": "#cde", "12": "#edc", "13": "#dec", "14": "#ecd"}.get(pref, "#ddd"), ec="#888", lw=0.2)
     from shapely.geometry import shape
-    with open(boundary_file(city, cfg["prefectures"])) as f:
+    with open(boundary_file(city, cfg["prefectures"], far_islets=cfg.get("kind") != "zone",
+                            neighbours=cfg.get("neighbours"))) as f:
         fc = json.load(f)
-    merged = union_all([make_valid(shape(ft["geometry"])) for ft in fc["features"]])
+    merged = unite([make_valid(shape(ft["geometry"])) for ft in fc["features"]])
     for p in getattr(merged, "geoms", [merged]):
         ax.plot(*p.exterior.xy, color="k", lw=0.8)
         for r in p.interiors:
@@ -765,8 +822,8 @@ def fetch(city):
     municipalities(prefs)
     municipalities(sorted(set(prefs) | set(nb)))
     from shapely.geometry import shape
-    with open(boundary_file(city, prefs)) as f:
-        bounds = union_all([shape(ft["geometry"]) for ft in json.load(f)["features"]]).bounds
+    with open(boundary_file(city, prefs, far_islets=cfg.get("kind") != "zone", neighbours=nb)) as f:
+        bounds = unite([shape(ft["geometry"]) for ft in json.load(f)["features"]]).bounds
     for sid in (POP_MESH, JOBS_MESH):
         t = mesh_table(sid, first_meshes(bounds))
         print(f"{sid}: {len(t):,} meshes; columns {list(t.columns[:3])}; first column total {t.iloc[:, 0].sum():,.0f}", flush=True)

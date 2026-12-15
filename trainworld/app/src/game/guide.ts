@@ -11,7 +11,7 @@ import { AVERAGE_DAY } from "./days";
 import { cityDemandViews, demandByDay, zoneView } from "./demand";
 import { moneyState } from "./money";
 import { display, guideFinished, guideVerbose, selection, tab, type MapRow } from "./ui";
-import { trainsShown, world } from "./world";
+import { rowTrainsShown, world } from "./world";
 import { zoomedOut } from "../map/intercityView";
 import type { WorldView } from "./types";
 import { saveGuide } from "../workers/clockClient";
@@ -76,10 +76,14 @@ const crowdSeen = signal(false), splitSeen = signal(false);
 export const GUIDE_SPLIT = "#topbar .split-row";
 
 /** How many stations stand at least GUIDE_APART_M from each other (taken in order, a station within
- * reach of one already taken counts as part of it), so three side by side count as one. */
+ * reach of one already taken counts as part of it), so three side by side count as one. Stops at
+ * GUIDE_STATIONS, the most the card asks for: the scan is quadratic in the kept stations, and a big
+ * save would otherwise pay for it on every edit while the card is up (T-4741). */
 function spaced(list: readonly { x: number; y: number }[]): number {
   const kept: { x: number; y: number }[] = [];
-  for (const s of list) if (kept.every((k) => Math.hypot(k.x - s.x, k.y - s.y) >= GUIDE_APART_M)) kept.push(s);
+  for (const s of list) {
+    if (kept.every((k) => Math.hypot(k.x - s.x, k.y - s.y) >= GUIDE_APART_M) && kept.push(s) >= GUIDE_STATIONS) break;
+  }
   return kept.length;
 }
 
@@ -87,7 +91,7 @@ function spaced(list: readonly { x: number; y: number }[]): number {
 function firstSteps(w: WorldView, g: GuideSave): GuideStep[] {
   let laid = 0, built = 0;
   for (const e of w.edges) {
-    if (e.off || e.crossover) continue;
+    if (e.off) continue;
     laid += e.lengthM;
     if (e.built) built += e.lengthM;
   }
@@ -115,7 +119,7 @@ function firstSteps(w: WorldView, g: GuideSave): GuideStep[] {
   return steps;
 }
 
-/** The second card's steps: running the line. `trains`: a line's trains per demand level. */
+/** The second card's steps: running the line. `trains`: a line's trains per row. */
 function secondSteps(w: WorldView, trains: (line: string) => readonly number[] | null): GuideStep[] {
   const lines = w.save.lines;
   const anyTrain = lines.some((l) => Math.max(0, ...(trains(l.id) ?? [])) >= 1);
@@ -136,7 +140,7 @@ function secondSteps(w: WorldView, trains: (line: string) => readonly number[] |
 }
 
 /** The steps of the card in hand. */
-export function guideSteps(w: WorldView, g: GuideSave, trains: (line: string) => readonly number[] | null = trainsShown): GuideStep[] {
+export function guideSteps(w: WorldView, g: GuideSave, trains: (line: string) => readonly number[] | null = rowTrainsShown): GuideStep[] {
   return g.card === 2 ? secondSteps(w, trains) : firstSteps(w, g);
 }
 
@@ -173,7 +177,7 @@ export function guideNewGame(on: boolean) {
 export function startGuide() {
   addEventListener("pointerover", (e) => {
     const t = e.target as Element | null;
-    if (!crowdSeen.peek() && t?.closest?.(".crowd-dot")) crowdSeen.value = true;
+    if (!crowdSeen.peek() && t?.closest?.(".crowd-dot:not(.waiting)")) crowdSeen.value = true;
     if (!splitSeen.peek() && t?.closest?.(GUIDE_SPLIT)) splitSeen.value = true;
   }, { capture: true, passive: true });
   let sent = -1;

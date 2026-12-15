@@ -2,12 +2,14 @@
 // t1177-cross-everyday.mjs (the worker) and t1177-cross-everyday-page.mjs (the page). Boston's and
 // Providence's biggest zones, with pairs from the first to the second written into Boston's market
 // pack in memory; nothing under data/ is touched.
-import { marketPacks } from './lib.mjs';
+import { marketPacks, lineService } from './lib.mjs';
+import { PURPOSE_KEYS } from '../app/src/game/purposeTable.ts';
 
 export const R = 6371008.8, RAD = Math.PI / 180;
 export const FRAME = { kind: 'equirect', lon: -73.985, lat: 40.758 };
 export const KINDS = [0, 1, 2], TRIPS = [3000, 1000, 500], WALK = [0.3, 0.1, 0.0];
-export const NAMES = ['shopping', 'social', 'school', 'university', 'airport', 'medical', 'attractions'];
+/** the everyday kinds' keys, by kind */
+export const NAMES = PURPOSE_KEYS.slice(1, -1);
 
 export function pairData(homeId, awayId) {
   const homeMarket = JSON.parse(marketPacks([homeId])[0].pack), awayMarket = JSON.parse(marketPacks([awayId])[0].pack);
@@ -46,7 +48,6 @@ export function pairData(homeId, awayId) {
 export function lineNet(pts) {
   const km = pts.slice(1).map((p, k) => Math.hypot(p[0] - pts[k][0], p[1] - pts[k][1]) / 1000);
   const hops = [120, Math.round(km[1] * 60 * 0.8), 120]; // seconds, the long hop at 75 km/h
-  const m = pts.length, times = new Array(6 * m).fill(0);
-  for (let lev = 0; lev < 3; lev++) for (let k = 0; k < m - 1; k++) { times[lev * m + k] = hops[k]; times[(3 + lev) * m + k + 1] = hops[m - 2 - k]; }
-  return { frame: FRAME, stXY: new Float32Array(pts.flat()), complex: new Uint32Array(m).map((_, i) => i), lineN: new Uint32Array([m]), stops: new Uint32Array(m).map((_, i) => i), times: new Float32Array(times), tph: new Float32Array([12, 10, 6]), cars: new Float32Array([6]), fare: { base: 2.9, perKm: 0.1 }, hopKm: new Float32Array([...km, 0, ...km.slice().reverse(), 0]) };
+  const m = pts.length, { times, tph } = lineService(hops, [12, 10, 6]);
+  return { frame: FRAME, stXY: new Float32Array(pts.flat()), complex: new Uint32Array(m).map((_, i) => i), lineN: new Uint32Array([m]), stops: new Uint32Array(m).map((_, i) => i), times: new Float32Array(times), tph: new Float32Array(tph), cars: new Float32Array([6]), fare: { base: 2.9, perKm: 0.1 }, hopKm: new Float32Array([...km, 0, ...km.slice().reverse(), 0]) };
 }

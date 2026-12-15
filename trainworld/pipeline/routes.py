@@ -517,6 +517,7 @@ def write_parts(city, part, block, dry=False):
     takes them in its res-9 copy and, merged by merge_cells' rule, in itself (as nocar.py does);
     one whose merged cells would span two parts is merged again from the res-9 copy. `dry`: only
     say which it would be."""
+    import built_dirs
     import merge_cells as mc
     import packio
     from read_pack import load_pack
@@ -529,7 +530,8 @@ def write_parts(city, part, block, dry=False):
         return "res-9 pack"
     if mc.written(city) != mc.stamp(PACKS, city):
         sys.exit(f"{city}: the merged pack changed after merging; merge it again first")
-    h9, a9 = load_pack(city, mc.WORK)
+    res9 = built_dirs.res9()
+    h9, a9 = load_pack(city, res9)
     assert len(part) == h9["cells"], f"{city}: {len(part)} parts for {h9['cells']} res-9 cells"
     specs = [e for e in h9["arrays"] if e["name"] != "part"] + [{"name": "part", "dtype": "u16", "per": "cell", "count": h9["cells"]}]
     cells, _ = mc.merge(dict(h9, arrays=specs), dict(a9, part=part))
@@ -538,17 +540,16 @@ def write_parts(city, part, block, dry=False):
                if e.get("per") == "cell" and e["name"] != "part")
     if dry:
         return "would add" if same else f"would merge again ({lh['cells']:,} -> {len(cells['h3']):,} cells)"
-    packio.put_arrays(os.path.join(mc.WORK, city), h9, arr, "parts", block)
+    packio.put_arrays(os.path.join(res9, city), h9, arr, "parts", block)
     if not same:
         import contextlib
         import io
         with contextlib.redirect_stdout(io.StringIO()):
             info = mc.run(city)
         return f"merged again ({h9['cells']:,} -> {info['cells']:,} cells, was {lh['cells']:,})"
-    lh["merged"]["source"] = mc.stamp(mc.WORK, city)
+    lh["merged"]["source"] = mc.stamp(res9, city)
     packio.put_arrays(os.path.join(PACKS, city), lh, {"part": (cells["part"], "u16", "cell")}, "parts", block)
-    with open(os.path.join(mc.WORK, f"{city}.merged.json"), "w") as f:
-        json.dump(mc.stamp(PACKS, city), f)
+    mc.write_stamp(city)
     return "added"
 
 
@@ -631,6 +632,12 @@ class RoadGraph:
         self.la, self.lb = (cum - cum[prv])[ok], (cum[nxt] - cum)[ok]
         self.pseg = prv[ok]          # the edge's first point: the same for every point of one edge
         self.pcum = cum[ok]
+
+    @property
+    def joinable(self):
+        """Whether any road point is there to snap to (none on an island whose roads are all
+        pieces under MIN_COMPONENT, with no network in reach)."""
+        return len(self.px) > 0
 
     def csr(self, extra=None):
         """The graph as a symmetric CSR matrix, with `extra` edges (a, b, metres) added."""
@@ -811,21 +818,8 @@ def super_of(city):
 
 def drive_tables(zs, graph, wm, dense, workers=2, log=print, side=SUPER, cell_part=None, road_part=None):
     """Near (zone windows) and far (supercells of side x side squares) drive factors. With
-    `cell_part` and `road_part`, places join roads on their own land part (T-2213)."""
-    import multiprocessing as mp
-    import tempfile
-    t0 = time.time()
-    rp = None if cell_part is None else cell_part[zs.rep]
-    zp, zd = graph.snap(zs.rx, zs.ry, dense, wm, part=rp, road_part=road_part)
-    cp, cd = graph.snap(zs.cx, zs.cy, dense, wm, part=cell_part, road_part=road_part)
-    log(f"  snapped {zs.n:,} zones and {len(zs.cx):,} cells to the roads in {time.time() - t0:.0f} s "
-        f"(median cell {np.median(cd):.0f} m from a road, 95% {np.quantile(cd, 0.95):.0f} m)", flush=True)
-    nj = graph.n
-    # a virtual node per zone representative, joined to the two junctions of its road point
-    vz = nj + np.arange(zs.n)
-    extra = (np.concatenate([vz, vz]), np.concatenate([graph.pa[zp], graph.pb[zp]]),
-             np.maximum(np.concatenate([graph.la[zp], graph.lb[zp]]), 0.01))
-    g = graph.csr(extra)
+    `cell_part` and `road_part`, places join roads on their own land part (T-2213). A pack with
+    no road to join (`RoadGraph.joinable`) drives every pair at ROAD_DETOUR (T-5718)."""
     wins = [zs.window(i, DRIVE_WIN) for i in range(zs.n)]
     win_off = np.zeros(zs.n + 1, np.int64)
     win_off[1:] = np.cumsum([len(w) for w in wins])
@@ -844,6 +838,38 @@ def drive_tables(zs, graph, wm, dense, workers=2, log=print, side=SUPER, cell_pa
         if zs.wz[i] > best[sup[i]]:
             best[sup[i]] = zs.wz[i]
             srep[sup[i]] = i
+    rows = np.repeat(np.arange(zs.n), np.diff(win_off))
+    if graph.joinable:
+        f, ff, snap_m = _routed(zs, graph, wm, dense, workers, log, cell_part, road_part, rows, win_off, win_ids,
+                                sup, srep)
+    else:
+        # as a far pair with no finite road already is: the straight line at ROAD_DETOUR
+        log(f"  no road to join within reach ({graph.n:,} junctions, none in a piece of {MIN_COMPONENT}): "
+            f"every drive at {ROAD_DETOUR}", flush=True)
+        f, ff, snap_m = np.full(len(win_ids), ROAD_DETOUR), np.full((nsup, nsup), ROAD_DETOUR), None
+    stats = {"zones": zs.n, "near_pairs": int(len(f)), "supercells": nsup,
+             "snap_median_m": snap_m, "near_limit_m": NEAR_LIMIT_M}
+    return quantise(f), sup.astype(np.uint16), quantise(ff).ravel(), stats, (rows, win_ids, f, None)
+
+
+def _routed(zs, graph, wm, dense, workers, log, cell_part, road_part, rows, win_off, win_ids, sup, srep):
+    """`drive_tables`' factors over the roads: each near pair's (mean of the two directions), the
+    supercells' (nsup x nsup), and the median metres from a cell to its road."""
+    import multiprocessing as mp
+    import tempfile
+    nsup = len(srep)
+    t0 = time.time()
+    rp = None if cell_part is None else cell_part[zs.rep]
+    zp, zd = graph.snap(zs.rx, zs.ry, dense, wm, part=rp, road_part=road_part)
+    cp, cd = graph.snap(zs.cx, zs.cy, dense, wm, part=cell_part, road_part=road_part)
+    log(f"  snapped {zs.n:,} zones and {len(zs.cx):,} cells to the roads in {time.time() - t0:.0f} s "
+        f"(median cell {np.median(cd):.0f} m from a road, 95% {np.quantile(cd, 0.95):.0f} m)", flush=True)
+    nj = graph.n
+    # a virtual node per zone representative, joined to the two junctions of its road point
+    vz = nj + np.arange(zs.n)
+    extra = (np.concatenate([vz, vz]), np.concatenate([graph.pa[zp], graph.pb[zp]]),
+             np.maximum(np.concatenate([graph.la[zp], graph.lb[zp]]), 0.01))
+    g = graph.csr(extra)
     tmp = os.path.join(tempfile.gettempdir(), f"t275_graph_{os.getpid()}.npz")
     np.savez(tmp, data=g.data, indices=g.indices, indptr=g.indptr, shape=np.array(g.shape), njunctions=nj,
              zconn=zd * ROAD_DETOUR, zseg=graph.pseg[zp], zcum=graph.pcum[zp],
@@ -873,13 +899,11 @@ def drive_tables(zs, graph, wm, dense, workers=2, log=print, side=SUPER, cell_pa
     os.remove(tmp)
     # near: the mean of the two directions
     from scipy.sparse import coo_matrix
-    rows = np.repeat(np.arange(zs.n), np.diff(win_off))
     vals = np.concatenate(near)
     M = coo_matrix((vals, (rows, win_ids)), shape=(zs.n, zs.n)).tocsr()
     fwd = np.asarray(M[rows, win_ids]).ravel()
     back = np.asarray(M[win_ids, rows]).ravel()
     f = 0.5 * (fwd + back)
-    near_q = quantise(f)
     # far: from each supercell's representative to every zone, weighted by the zones' commuters
     S = np.hypot(zs.rx[srep][:, None] - zs.rx[None, :], zs.ry[srep][:, None] - zs.ry[None, :])
     good = np.isfinite(Rs) & (S > 1.0)
@@ -891,10 +915,7 @@ def drive_tables(zs, graph, wm, dense, workers=2, log=print, side=SUPER, cell_pa
         den[a_] = np.bincount(sup, weights=w[a_] * S[a_], minlength=nsup)
     num, den = num + num.T, den + den.T
     ff = np.where(den > 0, num / np.maximum(den, 1e-9), ROAD_DETOUR)
-    far_q = quantise(ff)
-    stats = {"zones": zs.n, "near_pairs": int(len(f)), "supercells": int(nsup),
-             "snap_median_m": round(float(np.median(cd)), 1), "near_limit_m": NEAR_LIMIT_M}
-    return near_q, sup.astype(np.uint16), far_q.ravel(), stats, (rows, win_ids, f, None)
+    return f, ff, round(float(np.median(cd)), 1)
 
 
 # ---------------------------------------------------------------- any list of places
@@ -912,8 +933,10 @@ def drive_factors(lon, lat, extracts, lon0=None, lat0=None, pad_m=20_000.0):
     x, y = local_xy(lon, lat, lon0, lat0)
     ways = [read_ways(e, True) for e in extracts]
     graph = RoadGraph(ways, lon0, lat0, (x.min() - pad_m, y.min() - pad_m, x.max() + pad_m, y.max() + pad_m))
-    p, d = graph.snap(x, y)
     n, nj = len(x), graph.n
+    if not graph.joinable:
+        return np.full((n, n), ROAD_DETOUR)  # as drive_tables'
+    p, d = graph.snap(x, y)
     v = nj + np.arange(n)
     g = graph.csr((np.concatenate([v, v]), np.concatenate([graph.pa[p], graph.pb[p]]),
                    np.maximum(np.concatenate([graph.la[p], graph.lb[p]]), 0.01)))
@@ -1044,12 +1067,12 @@ def build(city, ex_arg=None, keep=False, workers=2, stage="all"):
 
 
 def res9_pack(city):
-    """The pack's res-9 version (header, arrays): data/packs's, or a merged pack's copy in data/work/res9."""
-    import merge_cells as mc
+    """The pack's res-9 version (header, arrays): data/packs's, or a merged pack's copy in data/built/res9."""
+    import built_dirs
     from read_pack import load_pack
     with open(os.path.join(PACKS, f"{city}.json"), encoding="utf-8") as f:
         merged_ = "merged" in json.load(f)
-    return load_pack(city, mc.WORK if merged_ else PACKS)
+    return load_pack(city, built_dirs.res9() if merged_ else PACKS)
 
 
 def parts_stage(city, ex_arg=None, keep=False):

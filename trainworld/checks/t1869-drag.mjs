@@ -2,13 +2,13 @@
 // events in headless Chrome (a point added to track: t2951-add-point.mjs).
 //   node trainworld/checks/t1869-drag.mjs [url]      (from the maps root; about a minute)
 // A new game in New York gets a curved blueprint piece and a straight one with a station on it.
-// 1. From zoom 16 the station's platform ends have squares; dragging one moves the station by the
+// 1. From zoom 16 the selected station's platform ends have squares; dragging one moves the station by the
 //    pointer's move, the end held under the pointer.
 // 2. The Select tool's pick of everything shows a square on each movable node; dragging the pick
 //    moves the squares with it and shows the curves' speed labels.
 // Screenshots (before and during each) to artifacts/trainworld/t1869/. One PASS or FAIL line each.
 import { mkdir } from 'node:fs/promises';
-import { launchChrome, GL, ARTIFACTS } from './lib.mjs';
+import { GAME_NAVIGATION, launchChrome, GL, ARTIFACTS } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6169/';
 const OUT = `${ARTIFACTS}t1869/`;
@@ -22,7 +22,7 @@ const report = (ok, what, detail = '') => {
 try {
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log('pageerror', e.message));
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.tools, undefined, { timeout: 180000 });
   await page.waitForTimeout(2000);
   // a curve turning 60 degrees between two 400 m legs, and a straight piece with a station on it
@@ -31,11 +31,11 @@ try {
     const pi = { x: a.x + 400, y: a.y }, b = { x: pi.x + 400 * Math.cos(Math.PI / 3), y: pi.y + 400 * Math.sin(Math.PI / 3) };
     const ids = () => new Set(tw.world.value.edges.map((e) => e.id));
     let before = ids();
-    await c.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: 0 }, to: { kind: 'free', x: b.x, y: b.y, level: 0 }, pis: [{ x: pi.x, y: pi.y, level: 0 }], single: false });
+    await c.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: 0 }, to: { kind: 'free', x: b.x, y: b.y, level: 0 }, pis: [{ x: pi.x, y: pi.y, level: 0 }], tracks: 2 });
     const curve = tw.world.value.edges.find((e) => !before.has(e.id))?.id ?? null;
     const s0 = { x: a.x, y: a.y - 700 }, s1 = { x: a.x + 600, y: a.y - 700 };
     before = ids();
-    await c.edit({ op: 'route', from: { kind: 'free', x: s0.x, y: s0.y, level: 0 }, to: { kind: 'free', x: s1.x, y: s1.y, level: 0 }, pis: [], single: false });
+    await c.edit({ op: 'route', from: { kind: 'free', x: s0.x, y: s0.y, level: 0 }, to: { kind: 'free', x: s1.x, y: s1.y, level: 0 }, pis: [], tracks: 2 });
     const straight = tw.world.value.edges.find((e) => !before.has(e.id))?.id ?? null;
     const st = straight === null ? null : await c.edit({ op: 'addStation', at: { kind: 'edge', edge: straight, x: a.x + 300, y: a.y - 700 }, platform: 200, name: '' });
     const station = tw.world.value.save.stations.at(-1)?.num ?? null;
@@ -67,9 +67,11 @@ try {
   await jump(stLL, 16);
   await page.waitForTimeout(1500);
   await page.mouse.move(5, 5);
+  await page.evaluate(async (n) => { (await import('/src/game/ui.ts')).selection.value = { kind: 'station', station: String(n) }; }, made.station);
+  await page.waitForTimeout(800);
   const ends = await page.evaluate(async () => (await import('/src/map/dragHandles.ts')).stationEnds(window.tw.overlay));
   await page.screenshot({ path: `${OUT}station-before.png` });
-  report(ends.length === 2, 'from zoom 16 the blueprint station has a handle at each platform end', `${ends.length} ends`);
+  report(ends.length === 2, 'from zoom 16 the selected blueprint station has a handle at each platform end', `${ends.length} ends`);
   if (ends.length === 2) {
     const r = await rect(), e = ends[1], ex = Math.round(e.x + r.left), ey = Math.round(e.y + r.top);
     const n0 = await page.evaluate((n) => { const p = window.tw.world.value.nodes.get(n); return { x: p.x, y: p.y }; }, made.station);

@@ -1,16 +1,18 @@
 import { t } from "../i18n";
-import { edit, lineById, say, stationsById, world } from "./world";
+import { edit, lineById, refusalText, say, stationsById, world } from "./world";
 import { closeNetworkView, inClickOrder, lineDraft, newLine, renameLinePrompt, selection, tool } from "./ui";
 import { live } from "../map/live";
+import { freeStarted } from "../map/stationFree";
 import { busDraft } from "../map/busDraw";
 import { ferryDraft } from "../map/ferryDraw";
 import { money } from "./format";
+import { metresBetween } from "./frame";
 import { viewedZone, type CityId } from "./cities";
 import { stationZone } from "./listScope";
-import { blueprintQuote } from "./quotes";
+import { refreshBlueprintQuote } from "./quotes";
 import { pickColour } from "./colourPick";
 import { rememberPicked, settleNewLineColour } from "./lineColour";
-import { planStopsOf, type LineInput, type StationInput, type TrackEdge } from "./types";
+import type { LineInput, StationInput, TrackEdge } from "./types";
 
 /** The lines that share a new line's city: a line's city is its first stop's zone (the Lines tab's
  * City column); a line with no stops yet counts in the city being viewed. */
@@ -60,12 +62,11 @@ export function nextFreeColour(at: [number, number] | null, cityLines = Infinity
   const w = world.peek();
   const lines = w?.save.lines ?? [];
   const pos = w ? stationsById(w) : new Map<string, StationInput>();
-  const kx = at ? 111_320 * Math.cos((at[1] * Math.PI) / 180) : 0;
   const near = lines.map((l) => {
     let d = Infinity;
     if (at) for (const s of l.stops) {
       const p = pos.get(s);
-      if (p) d = Math.min(d, Math.hypot((p.lng - at[0]) * kx, (p.lat - at[1]) * 111_320));
+      if (p) d = Math.min(d, metresBetween(p.lng, p.lat, at[0], at[1]));
     }
     return { colour: l.colour, d: at ? d : 0 };
   }).sort((a, b) => a.d - b.d);
@@ -179,7 +180,7 @@ export function toggleEditStops(l: LineInput) {
     if (bus && !bus.hand) return;
     if (tool.peek() === "line" && lineDraft.peek().line === l.num) { live.tools?.exit(); return; }
     live.tools?.exit();
-    lineDraft.value = { line: l.num, stops: planStopsOf(l).map(Number) };
+    lineDraft.value = { line: l.num, stops: l.stops.map(Number) };
     tool.value = "line";
     selection.value = { kind: "line", line: l.id };
   });
@@ -200,16 +201,25 @@ export async function addAllPassedSelected() {
   const l = s?.kind === "line" ? lineById(s.line) : undefined;
   const passed = l && w?.lineStats[l.id]?.passed;
   if (!l || !passed?.length) return;
-  const stops = planStopsOf(l).flatMap((x, i) => [Number(x), ...passed.filter((p) => p.gap === i).map((p) => p.node)]);
+  const stops = l.stops.flatMap((x, i) => [Number(x), ...passed.filter((p) => p.gap === i).map((p) => p.node)]);
   const a = await edit({ op: "setStops", line: l.num, stops });
   if (a.ok && lineDraft.peek().line === l.num) lineDraft.value = { line: l.num, stops };
 }
 
 /** Construct every blueprint piece (the Build tab's button and the C key); nothing to build does nothing. */
 export async function constructBlueprints() {
-  const w = world.peek();
-  const items = w ? await blueprintQuote(w.version, true) : null;
-  if (!items?.some((r) => r.cost > 0)) return;
-  const a = await edit({ op: "constructAll" });
-  if (a.ok) say(t("lineActions.constructed", { cost: money(a.charge * 1e6) }));
+  if (!world.peek()) return;
+  const hadFree = freeStarted();
+  const op = { op: "constructAll" } as const;
+  // Pass quiet=true so NothingToConstruct stays silent; any other refusal still shows.
+  const a = await edit(op, true, false, "click");
+  if (a.ok) {
+    if (hadFree) live.tools?.cancelFreeStation();
+    live.overlay?.renderer.clearHeldStations();
+    live.overlay?.invalidate();
+    refreshBlueprintQuote();
+    say(t("lineActions.constructed", { cost: money(a.charge * 1e6) }));
+  } else if (a.issues.length && !(a.issues.length === 1 && a.issues[0] === "NothingToConstruct")) {
+    say(refusalText(op, a.issues), true);
+  }
 }

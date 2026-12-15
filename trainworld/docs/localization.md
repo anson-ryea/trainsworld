@@ -31,6 +31,9 @@ is plain text.
   One key per meaning, not per English wording: "Keep" on two different questions is two keys, since another
   language may word them differently.
 - **Every key gets a note** in `context.json`, written with the message.
+- **A key no code uses any more** goes with `node trainworld/checks/l10n.mjs drop <key> [<key> ...]`, which takes it
+  out of `en.json`, `context.json` and every language's `messages/` and `sources/` at once (a key left in one of them
+  fails the check). Not by hand or with sed.
 - **A sentence is one message.** Never join pieces of a sentence in code ("Fares cover " + chip + " of costs"):
   write `"Fares cover {share} of costs"` and pass the piece as a value; another language moves `{share}`
   where its grammar wants it. Joining whole sentences is fine only where each is a message of its own.
@@ -62,10 +65,14 @@ is plain text.
 Chinese take theirs, as Intl (ICU) writes them for the locale.
 
 - **Short counts and money** (`count`, `money`, `moneyShort`, `moneyCash`, `millions`, `pointsShort`): English
-  "763k", "1.17M", "$74.0M", "$6B", "$10-55M". Any other language gets the value English shows (after English's
+  "763k", "1.17M", "$74.0M", "$6B", "$10-55M". `count` and `moneyShort` keep two significant digits to 99,999 ("1.0k", "12k")
+  and three above ("125k", "1.25M", "12.4M"); `shorten` is the one place that writes k, M, B, T and Q (T-4911, T-4917).
+  Japanese, Chinese and Korean count by ten thousand, with the same figures: 1.2万, 12.5万, 125万, 1.23億 (`MYRIAD_UNITS`
+  in `i18n/intl.ts`: 万 億 兆 in Japanese, 万 亿 万亿 in zh-Hans, 萬 億 兆 in zh-TW, 만 억 조 in Korean, which has no 천);
+  below 10,000 they write 5,200. Any other language gets the value English shows (after English's
   rounding) to as many significant digits, in `Intl.NumberFormat(lang, { notation: "compact" })`
-  (`i18n/intl.ts` `formatCompact`, through `compactOf`): 76.3万, 117万, $7400万, $60億 in Japanese; 万 and 亿 in
-  zh-Hans (1.2万亿 above 1万亿); 萬 and 億 in zh-TW. Money is "$" before the figure in every language, a minus
+  (`i18n/intl.ts` `formatCompact`, through `compactOf`), and so do `millions`, `moneyCash` and `millionsRange` in every
+  language: $7400万, $60億 in Japanese. Money is "$" before the figure in every language, a minus
   "−" before that. Exact sums (`moneyExact`, `exact`) keep en-US's commas in every language. T-2798: the symbol is
   the player's currency's ("£", "€", "¥", "₩"; `game/currency.ts` has the rates), and a T (trillion, 兆) follows B
   for yen and won. T-2860: 44 currencies in all (`CURRENCIES` is the picker's order: USD EUR GBP JPY CNY KRW CAD AUD
@@ -73,11 +80,16 @@ Chinese take theirs, as Intl (ICU) writes them for the locale.
   not chosen starts on the currency of the first browser language that says one (`defaultCurrency`): a language with a
   region by its region (en-GB, es-MX), a plain ja, ko or zh by yen, won and yuan, zh-Hant by Taiwan's dollar (T-3316), the first such entry in the
   list wins (`["ja", "en-US"]` is yen); any other plain language says nothing; USD when none does. Not on the account.
-- **Durations** (`duration`, `i18n/intl.ts` `formatDuration`): English "4m08s", "1h01m", "42s". Japanese 4分8秒,
-  1時間1分, 42秒; zh-Hans 4分8秒, 1小时1分; zh-TW 4分8秒, 1小時1分. A zero last part is left off (1時間, and a
-  whole minute 2分, 2分钟, 2分鐘). A language with no words in `DURATION_UNITS` writes English's.
-- **Minutes** (`headway`, `minutesText`, `ui/inspector/tripText.ts` `minText` and the like) go through the
-  `inspector.min` message: "5.5 min", 5.5分, 5.5分钟, 5.5分鐘.
+- **Durations** (`duration`, `minutesText`, `playedText`, `minText`, `minRound`, `i18n/intl.ts` `formatDuration` and
+  `formatDurationMin`): English `"42s"`, `"4min 8s"`, `"45min"`, `"1h 5min"`, `"2h"`, `"25h 10min"` (no space inside
+  each part, a space between parts, zero trailing part omitted, over a day kept in hours; see `docs/text-style.md`).
+  Japanese `42秒`, `4分8秒`, `45分`, `1時間5分`, `2時間`; zh-Hans `4分8秒`, `45分钟`, `1小时5分`; zh-TW `4分8秒`,
+  `45分鐘`, `1小時5分`; Korean `4분 8초`, `45분`, `1시간 5분`; German `4 Min 8 Sek.`, `1 Std. 5 Min`; Russian
+  `1 ч 5 мин`. The shape is English's in every language; the words are each language's own, from its
+  translators (`inspector.min` and the old `playtime.*` messages), in `DURATION_UNITS`, a table every
+  language must fill. Parts are apart where the language spaces words (`SPACED`).
+- **Standalone / decimal minutes** (`headway`, `headwayText`, and `game/tripText.ts` `minNum1`/`minFix1` under an hour)
+  go through the `inspector.min` message: `"5.5 min"`, `5.5分`, `5.5分钟`, `5.5分鐘`.
 - **Units** km, m, mi, ft, km/h, mph and m² stay as written in every language: they are international, and
   Japanese and Chinese players read them so in games and on maps.
 
@@ -85,7 +97,7 @@ Chinese take theirs, as Intl (ICU) writes them for the locale.
 
 - Save data and anything stored: ids, kinds, slot keys, the names a player gave.
 - Station, line, zone and place names from the data (they are the data's, in their own language). Registry
-  cities are the exception (below).
+  cities, zones, basemap labels and CJK/Korean place search results are the exceptions (below).
 - Logs, `console.*`, thrown errors that only a developer sees, the `?debug` readouts, checks' output.
 - Message keys, CSS classes, `data-*` values other than `data-tip`, URLs.
 - The privacy and terms pages (the English is the binding text). The licence notices are on the about page
@@ -117,6 +129,13 @@ sheet and the map search box find a city by its shown name as well as its Latin 
 `isRegistryCity` stays on the Latin name). Every place a city's name is worded (hovers, the status tag, saves panel,
 guide, records, bubble tags, diagram labels) reads it through `tPlace`; an achievement record keeps the Latin name and
 is translated when shown.
+
+**Basemap labels and place search** (T-2586): basemap symbol layers prefer OpenMapTiles' `name:<lang>` property
+(`name:zh-Hans`/`name:zh-CN`/`name:zh` for Simplified Chinese; `name:zh-Hant`/`name:zh-TW`/`name:zh` for Traditional
+Chinese) before falling back to Positron's guarded English/Latin label, updated live without reloading tiles
+(`map/basemap.ts` `setBasemapLanguage`). In the search box, place-list hits show the place's native alias where the
+player's language reads it (`game/placeList.ts` `displayPlaceName`, for `ja`, `zh-Hans`, `zh-TW`, `ko`), using the
+local names Japan, China, Taiwan, Hong Kong and Korea already keep.
 
 ## Workers
 
@@ -160,25 +179,23 @@ this device.
 
 ## Fonts
 
-`--font` (`ui/style.css`) follows `<html lang>`: Nunito first everywhere (its Latin, Latin extended and Cyrillic subsets, `game/fonts.ts`), so Latin letters and digits, and so
-tabular figures, are the same in every language; then the language's own face. Japanese: Zen Maru Gothic
-(`ui/zenmaru.css`). Traditional Chinese: Huninn (jf open-huninn, rounded like Zen Maru, SIL OFL; Google Fonts'
+`--font` (`ui/style.css`) follows `<html lang>` and element-level `[lang]` attributes (`ja`, `zh`/`zh-Hans`/`zh-CN`/`zh-SG`, `zh-TW`/`zh-Hant`/`zh-HK`/`zh-MO`, `ko`, `ar`): Nunito first everywhere (its Latin, Latin extended, Vietnamese and Cyrillic subsets, `game/fonts.ts`), so Latin letters and digits, and so
+tabular figures, are the same in every language and no Latin name in a panel changes font partway (T-5581); then the language's own face. Japanese: Zen Maru Gothic
+(`ui/zenmaru.css`), then Hiragino Sans, Hiragino Kaku Gothic ProN, Yu Gothic, Meiryo, Noto Sans JP, Source Han Sans JP. Traditional Chinese (`zh-TW`, `zh-Hant`, `zh-HK`, `zh-MO`): Huninn (jf open-huninn, rounded like Zen Maru, SIL OFL; Google Fonts'
 111 woff2 slices self-hosted in `public/fonts/Huninn-400-*.woff2`, 2.5 MB in all, `i18n/huninn.css`; a page
-loads only the slices its text uses), then PingFang TC, Microsoft JhengHei, Noto Sans TC. Huninn has no bold, so
-zh-TW turns off the browser's made-up bold (`font-synthesis-weight: none`) and sets `.h` headings at 16px instead.
-Simplified Chinese: Hanzi Round (T-2936), which is Chill Round M (Warren2060/ChillRound, SIL OFL; Zen Maru
+loads only the slices its text uses), then PingFang TC, Microsoft JhengHei, Noto Sans TC, Source Han Sans TC. Huninn has no bold, so
+Chinese turns off the browser's made-up bold (`font-synthesis-weight: none`) and sets `.h` headings at 16px instead.
+Simplified Chinese (`zh-Hans`, `zh-CN`, `zh-SG`, bare `zh`): Hanzi Round (T-2936), which is Chill Round M (Warren2060/ChillRound, SIL OFL; Zen Maru
 Gothic completed to GB2312) cut into 12 woff2 slices, `public/fonts/HanziRound-400-*.woff2`, 1.5 MB in all,
 `i18n/hanziround.css`. It covers GB2312 and the whole level 1 list of the Table of General Standard Chinese
 Characters; the font's Reserved Font Name forbids keeping its name in a cut, so the family is renamed inside the
 files and in CSS, and the licence text is `public/fonts/OFL-HanziRound.txt`. Slice 0 is punctuation, slice 1 the
 hanzi the zh-Hans messages and place names use, then GB2312 in 500-650 character pieces. Fallback: PingFang SC,
-Microsoft YaHei, Noto Sans SC (for the rare hanzi outside GB2312). It has no bold, so zh-Hans takes the same
-`font-synthesis-weight: none` and 16px `.h` headings as zh-TW. To regenerate: slice the TTF by the same rule
-(notes/T-2936.md). Chinese never falls into Zen Maru, which lacks a third of common Simplified hanzi and draws
+Hiragino Sans GB, Microsoft YaHei, Noto Sans SC, Source Han Sans SC (for the rare hanzi outside GB2312). Korean: Pretendard, Apple SD Gothic Neo, Malgun Gothic, Noto Sans KR, Source Han Sans K. Chinese never falls into Zen Maru, which lacks a third of common Simplified hanzi and draws
 Japanese glyph shapes. In Japanese and Chinese the page sets `text-autospace` (the small gap between hanzi or kana
 and Latin letters or digits, so messages carry no space for it); Japanese lines break between phrases
-(`word-break: auto-phrase`). The line height is the page's fixed 1.45 in every language. MapLibre's own CJK
-labels (`localIdeographFontFamily`) are not yet set per language (T-2586).
+(`word-break: auto-phrase`). The line height is the page's fixed 1.45 in every language. MapLibre's own CJK/Korean
+labels (`localIdeographFontFamily`, `map/mapView.ts` `ideographFont`) follow the language's font stack at startup (T-2586, T-5212).
 
 ## The check
 
@@ -189,11 +206,15 @@ for; a formatted argument or a tag; an English key without a note or not shaped 
 term the English uses whose rendering the translation lacks (a key listed in the term's `except` is let off).
 It reports each language's progress (translated, stale, without a source; `--stale` lists them) and then counts
 the player text still written inline in `app/src`, per folder (`--list <folder>` lists each, file:line). That
-count reaching zero, `i18n-ignore` aside, is stage 1 done.
+count is zero (T-4355), so a new line in it is a string to move or to mark `// i18n-ignore: <why>`. Whole files of data or
+diagnostics (`game/currency.ts`, `saveState.ts`, `crashCount.ts`, `freezeTrace.ts`, `oomRetry.ts`, `workers/clockPatch.ts`,
+`demandTrace.ts`) are skipped by the scan (`SKIP` in the check).
 
 ## Translating
 
-Claude translates and reviews; nobody else reads the result, so each unit of work goes through passes by
+For the release sweep, use `trainworld/tools/brief.py --kind translate` on the release tree for all languages and the final sample review.
+
+For a new language, Claude translates and reviews. Each unit of work goes through passes by
 different agents (the reasons: `research/localization.md` 5). The tools are `checks/l10n.mjs` (its header lists
 the commands), `checks/i18n.mjs` (faults) and `checks/l10n-shots.mjs` (screenshots).
 

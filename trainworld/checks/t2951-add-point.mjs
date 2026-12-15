@@ -3,13 +3,12 @@
 //   node trainworld/checks/t2951-add-point.mjs [url]      (from the maps root; about a minute)
 // 1. Anita's case: two segments drawn with the track tool, the middle dragged with the select tool:
 //    every square drawn sits on the track, none round.
-// 2. A double click on blueprint track adds a point there (one undo takes it away), and does not zoom.
-// 3. Dragging the new point bends the track through it; one undo for the drag, one for the point.
-// 4. The selection bar's Add point (a clicked blueprint piece, T-3746) puts one halfway along.
-// 5. A double click on constructed track adds nothing and says why.
+// 2. A double click on blueprint track picks: no point, no alert, no zoom (T-5541).
+// 3. The selection bar's Add point (a clicked blueprint piece, T-3746) asks where to split; dragging
+//    it bends the track through it; one undo for the drag, one for the point.
 // Screenshots to artifacts/trainworld/trackvertex/. One PASS or FAIL line each.
 import { mkdir } from 'node:fs/promises';
-import { launchChrome, GL, ARTIFACTS } from './lib.mjs';
+import { GAME_NAVIGATION, launchChrome, GL, ARTIFACTS } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6310/';
 const OUT = `${ARTIFACTS}trackvertex/`;
@@ -23,7 +22,7 @@ const report = (ok, what, detail = '') => {
 try {
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log('pageerror', e.message));
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.tools, undefined, { timeout: 180000 });
   await page.waitForTimeout(2000);
   await page.evaluate(() => window.tw.map.jumpTo({ center: [-73.97, 40.775], zoom: 15 }));
@@ -61,19 +60,19 @@ try {
     }
     return out;
   });
-  // the drawn piece's point halfway along it on screen, page px
-  const halfway = (edge) => page.evaluate(([e, r]) => {
+  // the drawn piece's point at a fraction of its length on screen, page px
+  const along = (edge, fraction) => page.evaluate(([e, r, f]) => {
     const ov = window.tw.overlay, pts = ov.renderer.net.edgePts.get(e), s = [];
     for (let k = 0; k + 1 < pts.length; k += 3) s.push(ov.toScreen(pts[k], pts[k + 1]));
     let total = 0;
     for (let i = 1; i < s.length; i++) total += Math.hypot(s[i][0] - s[i - 1][0], s[i][1] - s[i - 1][1]);
     for (let i = 1, run = 0; i < s.length; i++) {
       const l = Math.hypot(s[i][0] - s[i - 1][0], s[i][1] - s[i - 1][1]);
-      if (run + l >= total / 2) { const u = (total / 2 - run) / l; return { x: Math.round(s[i - 1][0] + u * (s[i][0] - s[i - 1][0]) + r.left), y: Math.round(s[i - 1][1] + u * (s[i][1] - s[i - 1][1]) + r.top) }; }
+      if (run + l >= total * f) { const u = (total * f - run) / l; return { x: Math.round(s[i - 1][0] + u * (s[i][0] - s[i - 1][0]) + r.left), y: Math.round(s[i - 1][1] + u * (s[i][1] - s[i - 1][1]) + r.top) }; }
       run += l;
     }
     return null;
-  }, [edge, rect]);
+  }, [edge, rect, fraction]);
   const nodeScreen = (id) => page.evaluate(([id, r]) => { const n = window.tw.world.value.nodes.get(id), p = window.tw.map.project([n.lng, n.lat]); return { x: p.x + r.left, y: p.y + r.top }; }, [id, rect]);
 
   // 1: her case
@@ -89,6 +88,8 @@ try {
   const drawn = await page.evaluate(() => window.tw.world.value.edges.map((e) => ({ id: e.id, a: e.a, b: e.b })));
   const mid = drawn.length === 2 ? drawn[0].b : -1;
   if (mid < 0 || drawn[1].a !== mid) throw new Error('setup: two pieces through a middle node, got ' + JSON.stringify(drawn));
+  // only what is selected has handles: both pieces
+  await page.evaluate(async (edges) => { (await import('/src/game/blueprintPick.ts')).bpPicked.value = { edges, stations: [] }; }, drawn.map((e) => e.id));
   const m0 = await nodeScreen(mid);
   await drag(m0.x, m0.y, 0, -80);
   await page.mouse.move(5, 5);
@@ -99,31 +100,53 @@ try {
   report(Math.hypot(m1.x - m0.x, m1.y - m0.y + 80) < 2, 'the middle point goes where it is dragged', `moved ${(m1.x - m0.x).toFixed(1)}, ${(m1.y - m0.y).toFixed(1)} px`);
   report(ms.length >= 3 && ms.every((m) => !m.round && m.off < 3), 'after the drag no round handles, and every square sits on the track', ms.map((m) => `${m.round ? 'round' : 'square'} ${m.off.toFixed(1)} px`).join(', '));
 
-  // 2: a double click on the right piece adds a point
+  // 2: a double click on blueprint track picks and edits nothing, near a piece's end too (T-5541)
   const c0 = await counts(), z0 = await zoom();
-  const on = await halfway(drawn[1].id);
-  await page.mouse.move(on.x, on.y);
-  await page.waitForTimeout(200);
-  await page.mouse.dblclick(on.x, on.y);
-  await page.waitForTimeout(1500);
-  await page.mouse.move(5, 5);
-  const c1 = await counts(), z1 = await zoom();
-  await page.screenshot({ path: `${OUT}2-point-added.png` });
-  const added = await page.evaluate((before) => [...window.tw.world.value.nodes.values()].find((n) => !n.bus && !n.port && !before.includes(n.id))?.id ?? -1, drawn.flatMap((e) => [e.a, e.b]));
-  const pAdd = added >= 0 ? await nodeScreen(added) : null;
-  report(c1.edges === c0.edges + 1 && c1.nodes === c0.nodes + 1 && pAdd && Math.hypot(pAdd.x - on.x, pAdd.y - on.y) < 3, 'a double click on blueprint track adds a point where it was clicked', `${c0.edges} -> ${c1.edges} pieces, point ${pAdd ? Math.hypot(pAdd.x - on.x, pAdd.y - on.y).toFixed(1) : '-'} px from the click`);
-  report(Math.abs(z1 - z0) < 1e-6, 'a double click does not zoom the map', `zoom ${z0.toFixed(3)} -> ${z1.toFixed(3)}`);
-  ms = await marks();
-  report(ms.some((m) => pAdd && Math.hypot(m.x - pAdd.x, m.y - pAdd.y) < 2), 'the new point has its square');
+  const near = await nodeScreen(drawn[1].b), on = await along(drawn[1].id, 0.5);
+  const away = Math.hypot(on.x - near.x, on.y - near.y);
+  const end = { x: near.x + ((on.x - near.x) * 12) / away, y: near.y + ((on.y - near.y) * 12) / away };
+  for (const p of [end, on]) {
+    await page.mouse.move(p.x, p.y);
+    await page.waitForTimeout(200);
+    await page.mouse.dblclick(p.x, p.y);
+    await page.waitForTimeout(1500);
+  }
+  await page.screenshot({ path: `${OUT}2-double-click.png` });
+  const said = await page.evaluate(() => document.body.innerText.includes('Too close to the end'));
+  const edges = (await counts()).edges;
+  report(edges === c0.edges && !said, 'a double click on blueprint track adds no point and no alert', `${c0.edges} -> ${edges} pieces, said ${said}`);
+  report(Math.abs((await zoom()) - z0) < 1e-6, 'a double click does not zoom the map');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(500);
 
-  // 3: drag it; the track goes through it; one undo each
-  if (pAdd) {
+  // 3: the selection bar's button for the piece clicked (T-3746); drag the point; one undo each
+  await page.evaluate(async (e) => { (await import('/src/game/ui.ts')).selection.value = { kind: 'track', edge: e }; }, drawn[0].id);
+  await page.waitForTimeout(800);
+  const btn = page.locator('button[aria-label="Add point"]');
+  const has = await btn.count();
+  report(has === 1, 'a clicked blueprint piece has Add point in the selection bar');
+  if (has) {
+    const lengthOf = () => page.evaluate((e) => window.tw.world.value.edges.find((x) => x.id === e).lengthM, drawn[0].id);
+    const len0 = await lengthOf();
+    await btn.click();
+    const spot = await along(drawn[0].id, 1 / 3);
+    await page.mouse.move(spot.x, spot.y);
+    await page.waitForTimeout(300);
+    report((await counts()).edges === c0.edges && (await marks()).some((m) => Math.hypot(m.x - spot.x, m.y - spot.y) < 3), 'Add point waits for a click with a square at the chosen spot');
+    await page.mouse.click(spot.x, spot.y);
+    await page.waitForTimeout(1500);
+    await page.mouse.move(5, 5);
+    await page.screenshot({ path: `${OUT}3-point-added.png` });
+    const len1 = await lengthOf(), c1 = await counts();
+    report(c1.edges === c0.edges + 1 && Math.abs(len1 - len0 / 3) < 3, 'Add point splits at the clicked third', `${len0.toFixed(0)} m -> ${len1.toFixed(0)} m`);
+    const added = await page.evaluate((before) => [...window.tw.world.value.nodes.values()].find((n) => !n.bus && !n.port && !before.includes(n.id))?.id ?? -1, drawn.flatMap((e) => [e.a, e.b]));
+    const pAdd = await nodeScreen(added);
     await drag(pAdd.x, pAdd.y, 20, 60);
     await page.mouse.move(5, 5);
     await page.waitForTimeout(600);
     const p2 = await nodeScreen(added);
     ms = await marks();
-    await page.screenshot({ path: `${OUT}3-point-dragged.png` });
+    await page.screenshot({ path: `${OUT}4-point-dragged.png` });
     const sq = ms.find((m) => Math.hypot(m.x - p2.x, m.y - p2.y) < 2);
     report(Math.hypot(p2.x - pAdd.x - 20, p2.y - pAdd.y - 60) < 2 && sq && sq.off < 3, 'dragging the new point reshapes the track through it', `point moved ${(p2.x - pAdd.x).toFixed(1)}, ${(p2.y - pAdd.y).toFixed(1)} px, track ${sq ? sq.off.toFixed(1) : '-'} px from it`);
     report(ms.every((m) => !m.round && m.off < 3), 'every square still on the track', ms.map((m) => m.off.toFixed(1)).join(', '));
@@ -133,34 +156,6 @@ try {
     await undo();
     report((await counts()).edges === c0.edges, 'a second undo takes the point away');
   }
-
-  // 4: the selection bar's button for the piece clicked (T-3746)
-  await page.evaluate(async (e) => { (await import('/src/game/ui.ts')).selection.value = { kind: 'track', edge: e }; }, drawn[0].id);
-  await page.waitForTimeout(800);
-  const btn = page.locator('button[aria-label="Add point"]');
-  const has = await btn.count();
-  report(has === 1, 'a clicked blueprint piece has Add point in the selection bar');
-  if (has) {
-    const len0 = await page.evaluate((e) => window.tw.world.value.edges.find((x) => x.id === e).lengthM, drawn[0].id);
-    await btn.click();
-    await page.waitForTimeout(1500);
-    await page.mouse.move(5, 5);
-    await page.screenshot({ path: `${OUT}4-inspector-button.png` });
-    const len1 = await page.evaluate((e) => window.tw.world.value.edges.find((x) => x.id === e).lengthM, drawn[0].id);
-    report((await counts()).edges === c0.edges + 1 && Math.abs(len1 - len0 / 2) < 3, 'Add point splits the piece halfway', `${len0.toFixed(0)} m -> ${len1.toFixed(0)} m`);
-    await undo();
-  }
-
-  // 5: constructed track
-  await page.evaluate(async () => { await window.tw.client.edit({ op: 'constructAll' }); });
-  await page.waitForTimeout(1500);
-  const c5 = await counts();
-  const on5 = await halfway(drawn[0].id);
-  await page.mouse.dblclick(on5.x, on5.y);
-  await page.waitForTimeout(1500);
-  const said = await page.evaluate(() => document.body.innerText.includes('Built track cannot be moved'));
-  await page.screenshot({ path: `${OUT}5-built-refused.png` });
-  report((await counts()).edges === c5.edges && said, 'a double click on constructed track adds nothing and says why', `said ${said}`);
 } catch (e) {
   failed = true;
   console.log(`FAIL  T-2951 check  ${e.message}`);

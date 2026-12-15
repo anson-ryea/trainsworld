@@ -16,13 +16,14 @@ import { drawnReversed } from "../../game/northUp";
 import { nearestStation } from "../../game/places";
 import { display, shade as uiShade } from "../../game/ui";
 import { rgb } from "../../game/palette";
-import { linesByNum, stationNames, stationsById, world } from "../../game/world";
+import { linesByNum, stationNames, stopsById, world } from "../../game/world";
 import type { LineInput, LineStats } from "../../game/types";
 import { live } from "../../map/live";
-import type { NetworkBuffers } from "../../map/network";
+import type { NetworkBuffers } from "../../map/networkTypes";
 import { queryClock } from "../../workers/clockClient";
-import { useClockQuery } from "../useClockQuery";
+import { useClockQuery, useFirstAsk } from "../useClockQuery";
 import { clipPath, gradePasses, sharedStretches, type Pass, type Shared } from "./mareyShare";
+import { lineTrips, type LineTrip } from "./lineTrips";
 import { profileRun } from "../../map/profiles";
 
 const TOP = 8, AXIS = 22;
@@ -32,20 +33,21 @@ const DEBUG = typeof location !== "undefined" && new URLSearchParams(location.se
 /** Tick spacing in minutes: the smallest giving at most 8 ticks over the span. */
 const tickMinutes = (span: number) => [5, 10, 15, 30, 60, 120, 180, 240].find((m) => span / 60 / m <= 8) ?? 240;
 
-/** Run `r`'s offset `s` as a distance along run 0, through the stops both runs share (run 1's stop
- * `k` is run 0's `n - 1 - k`), straight between them. */
-function toRun0(stopS: [number[], number[]], r: number, s: number): number {
-  const [a, b] = stopS;
-  if (r === 0 || b.length !== a.length || a.length < 2) return r === 0 ? s : (a[a.length - 1] ?? 0) - s;
+/** Run `r`'s offset `s` (on `stopS`, or a share's `from` mapped onto `stopS[0]`, T-3335) as a distance
+ * along run 0, through the stops both runs share, straight between them. */
+function toRun0(stopS: [number[], number[]], r: number, s: number, from?: [number[], number[]]): number {
+  const a = stopS[0], b = (from ?? stopS)[r];
+  if ((!from && r === 0) || b.length !== a.length || a.length < 2) return r === 0 ? s : (a[a.length - 1] ?? 0) - s;
   const n = b.length;
-  if (s <= b[0]) return a[n - 1];
+  const at = (k: number) => (r === 0 ? a[k] : a[n - 1 - k]);
+  if (s <= b[0]) return at(0);
   for (let k = 1; k < n; k++) {
     if (s <= b[k]) {
       const f = b[k] > b[k - 1] ? (s - b[k - 1]) / (b[k] - b[k - 1]) : 1;
-      return a[n - k] + (a[n - 1 - k] - a[n - k]) * f;
+      return at(k - 1) + (at(k) - at(k - 1)) * f;
     }
   }
-  return a[0];
+  return at(n - 1);
 }
 
 /** A profile's curve as (trip seconds, offset) points: each phase's start, a few points inside a
@@ -80,8 +82,8 @@ function reachTau(pts: number[], s: number): number {
   return pts[pts.length - 2] ?? 0;
 }
 
-interface Trip { p: number; dep: number; end: number }
-const tripsOf = (d: Float64Array): Trip[] => Array.from({ length: d.length / 4 }, (_, i) => ({ p: d[i * 4], dep: d[i * 4 + 1], end: d[i * 4 + 2] }));
+type Trip = LineTrip;
+const tripsOf = lineTrips;
 
 /** What the chart draws besides the line's own trains (T-2660): the lines over its track and the
  * at-grade crossings of its path, by the network build. */
@@ -108,7 +110,7 @@ function flatsFrom(d: Float64Array, stopS: number[]): Flat[] {
 /** A train's trip: its profile's path (`path`, x in trip seconds, y px), its departure `x` s from the
  * window's start and its length `len` s. `own`: another line drawn at full strength, a line of the
  * charted group (T-3346); `back`: the way the table doesn't show. */
-interface Run { key: string; path: Path2D; coarse: Path2D; x: number; len: number; colour?: string; own?: boolean; back?: boolean; tip: string }
+interface Run { key: string; path: Path2D; coarse: Path2D; x: number; len: number; colour?: string; own?: boolean; back?: boolean; tip: string; run?: number; dep?: number; at?: number }
 
 /** Below this many px a second a run is drawn from its phases' starts alone: a speed change then spans a
  * pixel or two, and a day of trips draws about a third of the points. */
@@ -145,10 +147,13 @@ const placedPath = (r: Run, k: number, x0: number) => {
  * both the table's. `plotH` sets the height of its stops' span (else by its stop count), and
  * `group`'s lines are drawn where they share its track whether or not other lines are shown, at full
  * strength (T-3346). T-3475: `dir` the run of `l` the table shows, drawn in front, the other way dimmed
- * behind; `hot` the train hovered (line@profile@departure), lit over the rest faded, set by `onHot`. */
-export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, hot, onHot }: {
+ * behind; `hot` the train hovered (line@profile@departure), lit over the rest faded, set by `onHot`. T-4555: `picked`
+ * the train picked, drawn lit; a click on the chart gives `onPick` the train under it, or null. */
+export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, hot, onHot, picked = null, onPick, exact = false, adding = false, onAddAt, onDragMove }: {
   l: LineInput; st: LineStats; links: Links | null; width: number; plotH?: number; group?: ReadonlySet<number>;
   win: { t0: number; t1: number }; view: { t0: number; k: number }; dir?: number; hot: string | null; onHot: (k: string | null) => void;
+  picked?: string | null; onPick?: (k: string | null) => void;
+  exact?: boolean; adding?: boolean; onAddAt?: (gameSec: number) => void; onDragMove?: (run: number, dep: number, newDep: number) => void;
 }) {
   const r0 = DEBUG ? performance.now() : 0;
   const w = world.value!;
@@ -161,13 +166,19 @@ export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, h
   const answer = useClockQuery({ what: "lineTrips", line: l.num, t0: win.t0, t1: win.t1 }, [l.num, w.version, win.t0, win.t1],
     (d) => ({ line: l.num, base, trips: tripsOf(d) }));
   const showOthers = display.value.chartOtherLines;
-  const otherKey = links ? [...new Set([...links.shared.keys(), ...links.passes.map((p) => p.o)])].filter((o) => showOthers || group?.has(o)).join(",") : "";
+  const otherKey = (() => {
+    if (!links) return "";
+    return [...new Set([...links.shared.keys(), ...links.passes.map((p) => p.o)])]
+      .filter((o) => o !== l.num && (showOthers || group?.has(o))).join(",");
+  })();
   const otherNums = useMemo(() => (otherKey ? otherKey.split(",").map(Number) : []), [otherKey]);
   const [otherAnswer, setOtherAnswer] = useState<{ base: number; byLine: Map<number, Trip[]> } | null>(null);
+  const firstOthers = useFirstAsk();
   useEffect(() => {
     if (!otherNums.length) { setOtherAnswer(null); return; }
     let on = true;
-    void Promise.all(otherNums.map((o) => queryClock({ what: "lineTrips", line: o, t0: win.t0, t1: win.t1 }))).then((ds) => {
+    const fresh = firstOthers();
+    void Promise.all(otherNums.map((o) => queryClock({ what: "lineTrips", line: o, t0: win.t0, t1: win.t1 }, false, () => on, fresh))).then((ds) => {
       if (!on) return;
       const byLine = new Map<number, Trip[]>();
       ds.forEach((d, i) => { if (d) byLine.set(otherNums[i], tripsOf(d)); });
@@ -175,9 +186,9 @@ export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, h
     });
     return () => { on = false; };
   }, [otherNums, w.version, win.t0, win.t1]);
-  const flats = useClockQuery({ what: "lineMarks", line: l.num }, [l.num, w.version], (d) => flatsFrom(d, st.stopS[0])) ?? [];
+  const flats = useClockQuery(st.bus ? null : { what: "lineMarks", line: l.num }, [l.num, w.version, !!st.bus], (d) => flatsFrom(d, st.stopS[0])) ?? [];
 
-  const names = stationNames(w), byId = stationsById(w);
+  const names = stationNames(w), byId = stopsById(w);
   const n = l.stops.length;
   const flip = drawnReversed(byId.get(l.stops[0]), byId.get(l.stops[n - 1]), !!st.loop);
   const d0 = st.stopS[0][0] ?? 0, d1 = st.stopS[0][n - 1] ?? 1;
@@ -193,31 +204,33 @@ export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, h
   const drawn = useMemo(() => {
     const t0 = performance.now();
     if (!answer || answer.line !== l.num || !net) return null;
-    const paths = new Map<number, { path: Path2D; coarse: Path2D; pts: number[]; run: number }>();
-    const pathFrom = (pts: number[], run: number) => {
+    const paths = new Map<number, { path: Path2D; coarse: Path2D; pts: number[]; run: number; stopS: [number[], number[]] }>();
+    const pathFrom = (pts: number[], run: number, from?: [number[], number[]]) => {
       let d = "";
-      for (let i = 0; i < pts.length; i += 2) d += `${i ? "L" : "M"}${pts[i].toFixed(1)} ${yOf(toRun0(st.stopS, run, pts[i + 1])).toFixed(1)}`;
+      for (let i = 0; i < pts.length; i += 2) d += `${i ? "L" : "M"}${pts[i].toFixed(1)} ${yOf(toRun0(st.stopS, run, pts[i + 1], from)).toFixed(1)}`;
       return new Path2D(d);
     };
     for (const t of answer.trips) {
       if (paths.has(t.p) || !net.meta[t.p * 4 + 1]) continue;
       const run = profileRun(t.p), pts = profilePoints(net, t.p);
-      paths.set(t.p, { path: pathFrom(pts, run), coarse: pathFrom(profilePoints(net, t.p, false), run), pts, run });
+      paths.set(t.p, { path: pathFrom(pts, run), coarse: pathFrom(profilePoints(net, t.p, false), run), pts, run, stopS: st.stopS });
     }
     const stands: number[][] = [];
     const runs: Run[] = answer.trips.filter((t) => paths.has(t.p)).map((t) => {
-      const pr = paths.get(t.p)!, tripS = net.meta[t.p * 4 + 2], stops = st.stopS[pr.run];
+      const pr = paths.get(t.p)!, tripS = net.meta[t.p * 4 + 2], stops = pr.stopS[pr.run];
       const first = pr.run === 0 ? l.stops[0] : l.stops[n - 1], last = pr.run === 0 ? l.stops[n - 1] : l.stops[0];
       const arrive = t.dep + reachTau(pr.pts, stops[stops.length - 1] ?? 0);
-      if (t.end > t.dep + tripS + 1) stands.push([t.dep + tripS - answer.base, t.end - answer.base, yOf(toRun0(st.stopS, pr.run, pr.pts[pr.pts.length - 1] ?? 0))]);
+      if (t.end > t.dep + tripS + 1) stands.push([t.dep + tripS - answer.base, t.end - answer.base, yOf(toRun0(st.stopS, pr.run, pr.pts[pr.pts.length - 1] ?? 0, pr.stopS === st.stopS ? undefined : pr.stopS))]);
       return {
         key: `${l.num}@${t.p}@${t.dep}`, path: pr.path, coarse: pr.coarse, x: t.dep - answer.base, len: tripS, back: dir !== undefined && pr.run !== dir,
-        tip: tr("mareyChart.tip", { from: names.get(first) ?? "", leave: local(t.dep), to: names.get(last) ?? "", arrive: local(arrive) }),
+        run: pr.run, dep: t.dep, at: t.at,
+        tip: tr("mareyChart.tip", { from: names.get(first) ?? "", leave: local(t.dep), to: names.get(last) ?? "", arrive: local(arrive) })
+          + (exact ? "\n" + tr("mareyChart.dragToMove") : ""),
       };
     });
     if (DEBUG) (window as unknown as { __mareyMs?: number }).__mareyMs = performance.now() - t0;
     return { stands, runs };
-  }, [answer, net, w.version, flip, H, dir]);
+  }, [answer, net, w.version, flip, H, dir, exact]);
 
   // the other lines' trains on the stretches they share, and their passes over at-grade conflicts
   const otherDrawn = useMemo(() => {
@@ -275,7 +288,12 @@ export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, h
   // read once per size and shade, not every frame: each read would work out the page's style again
   const zoomFor = useRef({ w: 0, z: 1 });
   const bg = useMemo(() => getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() || "#fff", [dark]);
-  const lit = hot === null ? null : (drawn?.runs.find((r) => r.key === hot) ?? otherDrawn?.runs.find((r) => r.key === hot) ?? null);
+  const runOf = (key: string | null) => (key === null ? null : (drawn?.runs.find((r) => r.key === key) ?? otherDrawn?.runs.find((r) => r.key === key) ?? null));
+  // T-5116: dragging an own train horizontally in Exact mode previews and moves it in 15 s steps
+  const [dragState, setDragState] = useState<{ key: string; run: number; dep: number; startX: number; deltaS: number; moved: boolean } | null>(null);
+  const dragRef = useRef<{ id: number; key: string; run: number; dep: number; at: number; startX: number; deltaS: number; moved: boolean } | null>(null);
+  const justDragged = useRef(false);
+  const lit = runOf(dragState?.key ?? hot), sel = runOf(picked);
   const view0 = view.t0;
   // px from the plot's left of the window's start
   const x0 = -(view0 - base) * k;
@@ -345,12 +363,14 @@ export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, h
       ctx.stroke();
     }
     stroke(front.filter((r) => !r.colour));
-    if (lit) {
-      const [wd] = strokeOf(lit, true);
+    for (const r of [sel, lit]) {
+      if (!r) continue;
+      const [wd] = strokeOf(r, true);
       ctx.globalAlpha = 1;
-      ctx.strokeStyle = inkOf(lit.colour ?? l.colour, dark);
+      ctx.strokeStyle = inkOf(r.colour ?? l.colour, dark);
       ctx.lineWidth = wd;
-      ctx.stroke(placedPath(lit, k, x0));
+      const shiftX = dragState && dragState.key === r.key ? dragState.deltaS * k : 0;
+      ctx.stroke(placedPath(r, k, x0 + shiftX));
     }
     ctx.globalAlpha = 1;
     if (DEBUG) ((window as unknown as { __mareyDraw?: number[] }).__mareyDraw ??= []).push(performance.now() - d0);
@@ -358,9 +378,9 @@ export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, h
   });
   // the train or pass dot under the pointer: the one drawn last there. The canvas always has a data-tip, so
   // the tag (tip.ts) watches it from the first move and shows a change as it is made
-  const onMove = (e: PointerEvent) => {
+  const hitAt = (e: MouseEvent): { key: string | null; tip: string | null; run: Run | null; px: number } => {
     const cv = canvas.current, ctx = cv?.getContext("2d");
-    if (!cv || !ctx || e.buttons) return;
+    if (!cv || !ctx) return { key: null, tip: null, run: null, px: 0 };
     const z = (cv as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom ?? 1, r = cv.getBoundingClientRect();
     const px = (e.clientX - r.left) / z, py = (e.clientY - r.top) / z;
     let key: string | null = null, tip: string | null = null;
@@ -381,9 +401,69 @@ export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, h
     if (!run && !tip) run = hit(all.filter((r) => r.back || r.colour));
     if (run) { key = run.key; tip = run.tip; }
     ctx.restore();
-    if (tip) cv.setAttribute("data-tip", tip);
-    else cv.setAttribute("data-tip", "");
+    return { key, tip, run, px };
+  };
+  const onDown = (e: PointerEvent) => {
+    if (!exact || adding || !onDragMove || e.button !== 0) return;
+    const { run } = hitAt(e);
+    if (!run || run.colour || run.run === undefined || run.dep === undefined) return;
+    e.stopPropagation();
+    const cv = canvas.current;
+    cv?.setPointerCapture(e.pointerId);
+    const d = { id: e.pointerId, key: run.key, run: run.run, dep: run.dep, at: run.at ?? run.dep, startX: e.clientX, deltaS: 0, moved: false };
+    dragRef.current = d;
+    setDragState({ key: d.key, run: d.run, dep: d.dep, startX: d.startX, deltaS: 0, moved: false });
+  };
+  const onMove = (e: PointerEvent) => {
+    const cv = canvas.current;
+    if (!cv) return;
+    const d = dragRef.current;
+    if (d && d.id === e.pointerId) {
+      e.stopPropagation();
+      const z = (cv as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom ?? 1;
+      const dx = (e.clientX - d.startX) / z;
+      if (!d.moved && Math.abs(dx) < 4) return;
+      d.moved = true;
+      d.deltaS = Math.round((dx / k) / 15) * 15;
+      setDragState({ key: d.key, run: d.run, dep: d.dep, startX: d.startX, deltaS: d.deltaS, moved: true });
+      cv.style.cursor = "ew-resize";
+      cv.setAttribute("data-tip", local(d.dep + d.deltaS));
+      return;
+    }
+    if (adding) {
+      cv.style.cursor = "crosshair";
+      const z = (cv as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom ?? 1, r = cv.getBoundingClientRect();
+      const px = (e.clientX - r.left) / z;
+      cv.setAttribute("data-tip", `${tr("schedulePanel.addingTrain")} (${local(view0 + px / k)})`);
+      return;
+    }
+    if (e.buttons) return;
+    const { key, tip, run } = hitAt(e);
+    cv.setAttribute("data-tip", tip ?? "");
+    if (onPick) cv.style.cursor = key === null ? "" : (exact && run && !run.colour ? "grab" : "pointer");
     if (key !== hot) onHot(key);
+  };
+  const onUp = (e: PointerEvent) => {
+    const d = dragRef.current;
+    if (!d || d.id !== e.pointerId) return;
+    e.stopPropagation();
+    dragRef.current = null;
+    setDragState(null);
+    justDragged.current = d.moved;
+    if (d.moved && Math.abs(d.deltaS) >= 15) {
+      onDragMove?.(d.run, d.at, d.dep + d.deltaS);
+    } else if (!d.moved) {
+      onPick?.(d.key);
+    }
+  };
+  const onClick = (e: MouseEvent) => {
+    if (justDragged.current) { justDragged.current = false; return; }
+    if (adding && onAddAt) {
+      const { px } = hitAt(e);
+      onAddAt(view0 + px / k);
+      return;
+    }
+    onPick?.(hitAt(e).key);
   };
   const passAt = (px: number, py: number): string | null => {
     for (const m of otherDrawn?.marks ?? []) if (Math.hypot(x0 + m.x * k - px, m.y - py) <= 4.5) return m.tip;
@@ -435,7 +515,7 @@ export function MareyBody({ l, st, links, width, plotH, group, win, view, dir, h
         <svg class="marey-ticks" width={PLOT_W} height={height}>
           {ticks.map((t) => <line class="marey-tick" x1={(t - view0) * k} x2={(t - view0) * k} y1={TOP} y2={height - AXIS} />)}
         </svg>
-        <canvas class="marey-layer" ref={canvas} data-tip="" style={{ width: PLOT_W + "px", height: height + "px" }} onPointerMove={onMove} onPointerLeave={onLeave} />
+        <canvas class="marey-layer" ref={canvas} data-tip="" style={{ width: PLOT_W + "px", height: height + "px" }} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onPointerLeave={onLeave} onClick={onPick || adding ? onClick : undefined} />
         <svg class="marey-over" width={PLOT_W} height={height}>
           <rect class="marey-past" x={0} y={TOP - 2} width={nowX} height={H + 4} />
           {ticks.map((t) => {

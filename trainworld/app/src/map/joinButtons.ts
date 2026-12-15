@@ -14,7 +14,7 @@ import { world } from "../game/world";
 import { dotGroups } from "../game/complexView";
 import { brtJoins } from "../game/busLinks";
 import type { StationId } from "../game/types";
-import { Icon } from "../ui/widgets";
+import { Icon } from "./icons";
 import { anchor, toLocal } from "./geo";
 import { BoxGrid } from "./labelLayout";
 import { STATION_BOX_ZOOM } from "./stationGeometry";
@@ -99,7 +99,8 @@ export class JoinButtons {
 
   place() {
     let k = 0;
-    if (linking.peek() !== null && this.map.getZoom() >= STATION_BOX_ZOOM) {
+    // (a passage's pick only: a bus stop's connection removes no join)
+    if (typeof linking.peek() === "string" && this.map.getZoom() >= STATION_BOX_ZOOM) {
       this.refresh();
       const W = this.overlay.cssW, H = this.overlay.cssH, half = SIDE / 2 + PAD, p = this.scratch;
       const taken = new BoxGrid();
@@ -130,7 +131,7 @@ export class JoinButtons {
     let el = this.pool[k];
     if (!el) {
       el = this.pool[k] = document.createElement("button");
-      el.className = "btn icon join-x";
+      el.className = "btn icon join-x"; // i18n-ignore: diagnostics, not shown to players
       el.setAttribute("aria-label", t("stationInspector.removeLink"));
       render(h(Icon.cross, {}), el);
       // the press is the button's own: the map never sees it, so the passage being placed goes on

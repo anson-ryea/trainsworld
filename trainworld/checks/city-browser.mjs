@@ -20,10 +20,10 @@
 // Needs a Vite dev server (BASE, default http://localhost:6125) and Playwright (PLAYWRIGHT_MODULE,
 // else `playwright`, else the npx cache). Screenshots artifacts/trainworld/<task>-<id>-homes.png and
 // -line.png; results <task>-<id>-browser.json (OUT and JSON_OUT override).
-import { writeFile, readFile } from 'node:fs/promises';
+import { writeFile, readFile, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, launchChrome } from './lib.mjs';
 
 // name: as the top bar shows it; water: two points either side of a river or bay; line: [station, lon, lat]
 const CITIES = {
@@ -240,7 +240,10 @@ if (multi) {
 const BASE = process.env.BASE ?? 'http://localhost:6125';
 const WORKERS = process.env.WORKERS ?? '3';
 const { ctx, close } = await launchChrome({ prefix: join(process.env.PROFILE_DIR ?? tmpdir(), `tw-cb-${multi ? 'rows' : zones[0].id}-`), args: ['--enable-unsafe-swiftshader'] });
+// screenshots have no wait of their own, and Playwright's 30 s is short for a busy machine
+ctx.setDefaultTimeout(300000);
 const IGNORE = /favicon|openfreemap|AJAXError/;
+const NET_ERROR = /net::ERR_/;
 const topBar = (page) => page.evaluate(() => ({ city: document.querySelector('.topbar .city, .city')?.textContent ?? null, split: document.querySelector('.split-row')?.getAttribute('data-tip') ?? null }));
 // a condition, waited for at most `ms` (the fixed waits these replace, T-928): whether it held
 const settle = (page, fn, arg, ms) => page.waitForFunction(fn, arg, { timeout: ms }).then(() => true, () => false);
@@ -260,6 +263,8 @@ function within(p, dead, ms, what) {
 }
 const never = new Promise(() => {});
 const ZONE_LIMIT_MS = 1000 * Number(process.env.ZONE_LIMIT_S ?? 1500);
+// from the first request to the game ready: the gate's Vite compiles the app on its first load
+const NEW_GAME_MS = 240000;
 
 /** A new game (a sandbox when checking several zones, so later zones' lines are not short of money). */
 async function openPage() {
@@ -269,9 +274,20 @@ async function openPage() {
   dead.catch(() => {});
   page.on('crash', () => { page.__twStale = true; console.log('note: the page crashed'); crashed(Error('the page crashed')); });
   page.on('pageerror', e => errors.push(e.message));
-  page.on('console', m => { if (m.type() === 'error' && !IGNORE.test(m.text())) errors.push(m.text()); });
-  await page.goto(`${BASE}/?debug=1&new=1${multi ? '&mode=sandbox' : ''}&opened=all&paused=1&demandWorkers=${WORKERS}&v=${Date.now()}`);
-  await within(page.waitForFunction(() => window.tw?.world.value && window.twDemand?.client && window.twDemand.view()?.round >= 0, undefined, { timeout: 240000 }), dead, 250000, 'a new game');
+  // Chrome's "Failed to load resource" text has no URL
+  page.on('console', m => { if (m.type() === 'error' && !IGNORE.test(m.text())) errors.push(NET_ERROR.test(m.text()) ? `${m.text()} (${m.location().url})` : m.text()); });
+  const url = `${BASE}/?debug=1&new=1${multi ? '&mode=sandbox' : ''}&opened=all&paused=1&demandWorkers=${WORKERS}&v=${Date.now()}`;
+  const load = async () => {
+    await page.goto(url, GAME_NAVIGATION);
+    await page.waitForFunction(() => window.tw?.world.value && window.twDemand?.client && window.twDemand.view()?.round >= 0, undefined, { timeout: 0 });
+  };
+  try {
+    await within(load(), dead, NEW_GAME_MS, 'a new game');
+  } catch (e) {
+    await closePage({ page });
+    // pack_gate compares rows by the error's first line, and all rows failing alike is a run fault
+    throw Object.assign(Error(`opening ${url}: ${e.message.split('\n')[0]}`), { retry: true });
+  }
   return { page, errors, dead };
 }
 
@@ -314,8 +330,8 @@ async function checkZone(page, errors, id, C, out, result) {
   if (C.water) {
   const water = await page.evaluate(async ([p, q]) => {
     const t = window.tw, a = t.lngLatToPack(p[0], p[1]), b = t.lngLatToPack(q[0], q[1]);
-    const g = await t.client.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: 0 }, to: { kind: 'free', x: b.x, y: b.y, level: 0 }, pis: [], single: false });
-    const u = await t.client.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: -2 }, to: { kind: 'free', x: b.x, y: b.y, level: -2 }, pis: [], single: false });
+    const g = await t.client.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: 0 }, to: { kind: 'free', x: b.x, y: b.y, level: 0 }, pis: [], tracks: 2 });
+    const u = await t.client.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: -2 }, to: { kind: 'free', x: b.x, y: b.y, level: -2 }, pis: [], tracks: 2 });
     if (u.ok) await t.client.edit({ op: 'undo' });
     if (g.ok) await t.client.edit({ op: 'undo' });
     return { ground: g.ok ? 'accepted' : JSON.stringify(g).slice(0, 200), tunnel: u.ok };
@@ -337,7 +353,7 @@ async function checkZone(page, errors, id, C, out, result) {
     const nodes = [];
     for (let i = 1; i < path.length; i++) {
       const from = i === 1 ? { kind: 'free', x: path[0].x, y: path[0].y, level: -2 } : { kind: 'node', node: nodes.at(-1) };
-      await run({ op: 'route', from, to: { kind: 'free', x: path[i].x, y: path[i].y, level: -2 }, pis: [], single: false });
+      await run({ op: 'route', from, to: { kind: 'free', x: path[i].x, y: path[i].y, level: -2 }, pis: [], tracks: 2 });
       const e = t.world.value.edges.at(-1);
       if (i === 1) nodes.push(e.a);
       nodes.push(e.b);
@@ -366,7 +382,7 @@ async function checkZone(page, errors, id, C, out, result) {
   }, [lineName, C.line.map(s => s[0])]);
   result.line = sums;
   check(`the ${C.lineName} reaches a final solve with riders`, sums.final && sums.riders > 0, { final: sums.final, riders: sums.riders });
-  check(`the ${C.lineName} carries every purpose, purposes add up`, (C.purposes ?? ['work', 'shopping', 'social', 'school', 'medical']).every(k => sums.by[k] > 0) && sums.worst < 1e-4, { ...sums.by, required: C.purposes ?? 'all five' });
+  check(`the ${C.lineName} carries every purpose, purposes add up`, (C.purposes ?? ['work', 'errands', 'social', 'school', 'medical']).every(k => sums.by[k] > 0) && sums.worst < 1e-4, { ...sums.by, required: C.purposes ?? 'all five' });
   await settle(page, id => (window.twDemand.cities().get(id)?.railTripsPerDay ?? 0) > 0, id, 4000);
   result.withLine = { topBar: await topBar(page), cities: await page.evaluate(id => window.twDemand.cities().get(id) ?? null, id) };
   check(`${C.name} has a mode split with the line`, result.withLine.cities, result.withLine);
@@ -399,7 +415,8 @@ let pass = true, cur = null, onPage = 0;
 for (const z of zones) {
   let result, lineName = null;
   const t = Date.now();
-  // a wait that timed out (the machine busy, T-788) or a crashed page is tried once more in a fresh page
+  // a page that did not open, a wait that timed out (the machine busy, T-788), a refused or dropped load or a
+  // crashed page is tried once more in a fresh page
   for (let tries = 1; tries <= 2; tries++) {
     result = { city: z.id, checks: [], tries };
     try {
@@ -411,18 +428,23 @@ for (const z of zones) {
       }
       onPage++;
       lineName = await within(checkZone(cur.page, cur.errors, z.id, z.C, z.out, result), cur.dead, ZONE_LIMIT_MS, `${z.id}'s checks`);
-      break;
+      if (tries > 1 || !result.errors.some(e => NET_ERROR.test(e))) break;
+      console.log(`note ${z.id}: a load failed, trying again in a fresh page: ${result.errors.find(e => NET_ERROR.test(e))}`);
+      await closePage(cur);
+      cur = null;
     } catch (e) {
       // the page may be half way through an edit: the next try or zone gets a fresh one
       result.error = String(e?.stack ?? e).slice(0, 2000);
       console.log('FAIL', z.id, result.error.split('\n')[0]);
       if (cur) await closePage(cur);
       cur = null;
-      if (!(e?.name === 'TimeoutError' || /TimeoutError|page crashed/.test(result.error))) break;
+      if (!(e?.retry || e?.name === 'TimeoutError' || /TimeoutError|page crashed|net::ERR_/.test(result.error))) break;
     }
   }
   result.seconds = Math.round((Date.now() - t) / 100) / 10;
-  await writeFile(z.json, JSON.stringify(result, null, 2));
+  // whole or absent: pack_gate takes a row as in once its file exists and reads it then
+  await writeFile(`${z.json}.part`, JSON.stringify(result, null, 2));
+  await rename(`${z.json}.part`, z.json);
   const ok = result.checks.length === (z.C.water ? 8 : 7) && result.checks.every(c => c.ok);
   pass &&= ok;
   console.log(ok ? `PASS city-browser ${z.id}` : `FAIL city-browser ${z.id}`, `${result.seconds} s`);

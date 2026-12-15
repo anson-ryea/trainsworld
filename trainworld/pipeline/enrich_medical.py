@@ -40,6 +40,7 @@ import build_city as b
 import packio
 import enrich_airports as air
 import overpass
+import row_caches
 
 SIZE = {"clinic": 10000.0, "doctors": 4000.0, "dentist": 3000.0}
 VISITS_PER_BED = 1000.0
@@ -65,16 +66,30 @@ def beds_of(tags):
     return None
 
 
+def facilities_query(s, w, n, e):
+    """Overpass query for medical facilities in (s, w, n, e). Uses `out geom;` (body verbosity),
+    not `out geom tags;`, so multipolygon relations include their members for `overpass.polygon`."""
+    bb = f"({s},{w},{n},{e})"
+    return (f'[out:json][timeout:600];(nwr["amenity"~"^(hospital|clinic|doctors|dentist)$"]{bb};'
+            f'nwr["healthcare"~"^(hospital|clinic|doctor|dentist)$"]{bb};);out geom;')
+
+
+def buildings_query(sites):
+    """Overpass query for buildings in each hospital site's bounding box (`wr` + `out geom;` so
+    courtyard/multipolygon hospital buildings include their members)."""
+    boxes = "".join(f'wr["building"]({bb[1]:.5f},{bb[0]:.5f},{bb[3]:.5f},{bb[2]:.5f});'
+                    for bb in (r["poly"].bounds for r in sites))
+    return f'[out:json][timeout:600];({boxes});out geom;'
+
+
 def facilities(city, boundary=None, keep=None):
     """The pack's medical facilities, one record per place, hospitals with their building floor
     parts. `boundary` filters; without it, `keep` (OSM ids from an audit) does, from the caches."""
     q = ""
     if boundary is not None:
-        s, w, n, e = overpass.bbox_of(boundary)
-        q = (f'[out:json][timeout:600];(nwr["amenity"~"^(hospital|clinic|doctors|dentist)$"]({s},{w},{n},{e});'
-             f'nwr["healthcare"~"^(hospital|clinic|doctor|dentist)$"]({s},{w},{n},{e}););out geom tags;')
+        q = facilities_query(*overpass.bbox_of(boundary))
         shapely.prepare(boundary)  # T-425: an unprepared covers() is tens of ms on a long coastline
-    data = overpass.fetch(f"{SUB}osm_medical_{city}", q)
+    data = overpass.fetch(SUB + row_caches.MEDICAL.format(city), q)
     rows = []
     for el in data.get("elements", []):
         tags = el.get("tags", {})
@@ -131,8 +146,7 @@ def floor_area(city, hosp):
         return
     # buildings in each site's bounding box (a map_to_area query over the whole pack timed out
     # on the public servers); only those inside a site polygon count below
-    boxes = "".join(f'way["building"]({b[1]:.5f},{b[0]:.5f},{b[3]:.5f},{b[2]:.5f});' for b in (r["poly"].bounds for r in sites))
-    data = overpass.fetch(f"{SUB}osm_hospital_buildings_{city}", f'[out:json][timeout:600];({boxes});out geom tags;')
+    data = overpass.fetch(SUB + row_caches.HOSPITAL_BUILDINGS.format(city), buildings_query(sites))
     tree = STRtree([r["poly"] for r in sites])
     seen = set()
     for el in data.get("elements", []):
@@ -304,7 +318,7 @@ def main(city="nyc", dry=False):
         beds=stats, rate_per_resident=0.04, decay_m=5000,
         limitations="OSM coverage of doctors and dentists is uneven; sizes are judgement, not visit counts",
         sources=["OpenStreetMap amenity=hospital|clinic|doctors|dentist, healthcare=* (ODbL), Overpass " +
-                 hashlib.sha256(overpass.cache_bytes(f"{SUB}osm_medical_{city}")).hexdigest()[:16],
+                 hashlib.sha256(overpass.cache_bytes(SUB + row_caches.MEDICAL.format(city))).hexdigest()[:16],
                  f"{rate_src}, {stats.get('rate_from')} {stats.get('year')} (CC BY 4.0)"])
     packio.write(stem, header, buf)
     with open(os.path.join(b.WORK, city + ".medical.audit.json"), "w") as f:

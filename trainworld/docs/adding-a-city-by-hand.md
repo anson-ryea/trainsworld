@@ -49,7 +49,7 @@ Logs, check outputs and images go in `../artifacts/trainworld/` (from the maps r
 ## 2. Back up
 
 `data/work/pre-T###/`: `app/src/game/registry.json`, `market-rows.json` and the joint commutes files
-of the group it joins (`data/work/<group>.joint_commutes.json`), the shared files a city addition
+of the group it joins (`data/built/pairs/<group>.joint_commutes.json`), the shared files a city addition
 overwrites. Existing city packs are never rebuilt by a city
 addition; take their sha256 now so you can show they did not change. If the batch edits shared
 pipeline code, rebuild one existing pack into a scratch folder (patch `build_city.PACKS` and
@@ -86,7 +86,7 @@ From the maps root, one city at a time, in the background, with `CARGO_BUILD_JOB
 `build_city.py` puts `~/.cargo/bin` on PATH itself; `pack_gravity` runs from `data/work/target`.
 **The sim crate must compile**: another agent mid-edit in `sim/` stops the build at the gravity step;
 then point `TW_SIM_DIR` at a copy of the committed crate (`git archive HEAD trainworld/sim`, with
-junctions to `data` and `app` beside it for `pack_gate.py`'s rates test and the joint solve:
+junctions to `data` and `app` beside it for the joint solve:
 `mklink /J <copy>\data trainworld\data` and the same for `app`), which `build_city.py`,
 `routes.py`, `market_zones.py`, `zones.py` and `pack_gate.py` honour. Canada's adapter has
 `canada.py <id> --finish` to resume from the cached cells.
@@ -108,7 +108,10 @@ down.
 Then the place list for search and station names (T-177): `venv\Scripts\python.exe
 trainworld\pipeline\places.py wor` → `data/packs/wor.places.json` (it prints the count by kind).
 A tier 0 city takes it from the extract's cached features; any other city makes one Overpass
-request, cached in `data/raw/osm_places_wor.json` (used whenever it exists).
+request, cached in `data/raw/osm_places_wor.json` (used whenever it exists). Where the local names are not
+Latin (`"latin_names"`, or a planned city whose units or places are mostly non-Latin) a place shows `name:en`, else
+the Latin tag of its own script (pinyin for Han, `ja-Latn` for kana, `ko-Latn` for Hangul), else Revised
+Romanization of Hangul (`pipeline/hangul.py`, T-4723); a tag for another script is never used.
 
 Then routed walking and driving (T-275): `venv\Scripts\python.exe trainworld\pipeline\routes.py
 wor` adds the `walk` and `drive` arrays from the Geofabrik extract of each region (`EXTRACTS` in
@@ -121,7 +124,7 @@ median drive factor (1.3-1.5 in the US packs) and the snapping distance (a media
 
 Last, merge the sparse cells (T-044, docs/demand-sources.md 4.1): `venv\Scripts\python.exe
 trainworld\pipeline\merge_cells.py wor`, seconds. It keeps the res-9 pack in
-`data/work/res9/wor.json/.bin` and writes the merged one to `data/packs`: sparse res-8 parents
+`data/built/res9/wor.json/.bin` and writes the merged one to `data/packs`: sparse res-8 parents
 become one cell, in busier parents the sparse children that touch merge among themselves (T-466), and
 a sparse cell left alone joins a touching merged cell of its zone across its parent's edge (T-510).
 Every other step reads and writes the res-9 pack: to rerun one on a merged pack,
@@ -184,9 +187,10 @@ zone registered by hand needs too.
 
 Every registered zone is in the world market (docs/regional.md 5.1, T-377). Its pack header
 should name its country (`"country"`, ISO 3166 alpha-2; absent means US), which the joint commute
-gravity reads for border factors (`pipeline/borders.json`: add the country's admin-1 default
-only if its census shows a pack line other than the default 0.5 (`pack_line_default`, T-584, T-1163), and its
-national pairs); the market takes the country from the world field. Then, in order:
+gravity reads for border factors. In `pipeline/borders.json`, a country in `commute_reach_km`
+uses its national reach and no cut between packs. Only unlisted countries use `admin1_default`
+or the default 0.5. Set exceptions for national pairs in `national`. The market takes the
+country from the world field. Then, in order:
 
     venv\Scripts\python.exe trainworld\pipeline\zones.py             (non-city zones: registers built ones)
     venv\Scripts\python.exe trainworld\pipeline\market_zones.py <id> (its market pack and the rows it reaches, seconds)
@@ -200,7 +204,7 @@ It works out again only the rows of zones whose market pack changed, came or wen
 place within 250 km of one (T-929: a row reads only its own pack and those of places under
 `near_km`, so the result is the same to the bit as every row worked out again;
 `data/work/market_rows.inputs.json` records what each row was made from, and a changed
-`market_pack` binary or market rule redoes them all). `--rows --full` redoes every row.
+`market_pack` binary (built without `track-api`, so track-only changes leave its key alone) or market rule redoes them all). `--rows --full` redoes every row.
 
 A pack whose outline comes within 50 km of another registered pack's is in a joint gravity group
 with it, so existing packs change here too: record the commuters between packs the solve prints
@@ -216,8 +220,7 @@ docs/zones.md 2).
 
 ## 8. Tests that list cities
 
-- `sim/src/demand/everyday.rs`, test `every_pack_everyday`, and `checks/t066-worker-check.mjs`
-  read the registry: nothing to add.
+- `checks/t066-worker-check.mjs` reads the registry: nothing to add.
 - The browser check needs no hand row: the gate (below) makes one from OSM stations and the mask.
   It requires the test line to carry work and social, and each of shopping, school and medical
   that the pack has sites for within 1.5 km of a station; a purpose with no sites there is
@@ -248,12 +251,12 @@ check SKIPs.
 
 Native and Node (`npm run wasm --prefix trainworld/app` only if Rust changed):
 
-    cargo test --release --features demand --manifest-path trainworld/sim/Cargo.toml every_pack_everyday -- --ignored --nocapture
+    python trainworld/checks/pack_gate.py <id>
     npm run check --prefix trainworld/app
     node trainworld/checks/t066-worker-check.mjs
     node trainworld/checks/t149-worker-check.mjs
 
-`every_pack_everyday` prints each city's per-resident outings: school about 0.11-0.15, university
+The gate checks weekday outings per resident with `trip_bands`: school about 0.11-0.15, university
 0.02-0.08, errands and social at New York's rates by construction; the gate fails a pack outside
 school 0.06-0.35 or university 0.001-0.08. A pack with no university sites (OSM maps none in the
 outline) opens with that purpose empty and only WARNs.
@@ -317,13 +320,13 @@ real pack in notes/T-287.md):
 
 | Input | US | Canada | Tier 0 (any country) |
 |---|---|---|---|
-| Population and grain | 2020 blocks, TIGER polygons | 2021 dissemination areas (StatCan 98-10-0015-01; polygons from Esri Canada's copy) | GHSL GHS-POP E2020 100 m (R2023A, CC BY), its people per residential m³ held within 2x of the 2 km neighbourhood's (T-1150), each pixel over four 50 m points off water, into cells; scaled to census totals by unit where the config gives them (`admin_totals`: each unit's cells take its total times the share of the unit's GHSL people they hold) |
+| Population and grain | 2020 blocks, TIGER polygons | 2021 dissemination areas (StatCan 98-10-0015-01; polygons from Esri Canada's copy) | GHSL GHS-POP E2020 100 m (R2023A, CC BY), its people per residential m³ held within 2x of the 2 km neighbourhood's (T-1150), each pixel over four 50 m points off water, into cells (a cell centred on the sea folds into the nearest land cell within 1 km when that one is in the pack, T-2099); scaled to census totals by unit where the config gives them (`admin_totals`: each unit's cells take its total times the share of the unit's GHSL people they hold) |
 | Institutions | PL 94-171 P5 off homes | none (no small-area figure) | none |
 | Jobs at work | LODES WAC by block | census usual place of work by census tract of work (98-10-0498-01), at-home workers put back by income band, no fixed workplace added; to DAs by OSM job places and population | population x jobs a resident (World Bank: ILO employment-to-population 15+ x share 15+), spread 30% by GHSL non-residential built-up volume (GHS-BUILT-V NRES) x height^2, 50% OSM job places, 20% population; or a country's workplace counts by small area spread by that blend (`jobs` hook) |
 | Home end | LODES RAC x ACS work from home | commuters by tract of residence (98-10-0480-01) plus at-home workers commuting again | population x commuters a resident |
-| Work from home | ACS 2019-2023 by tract and industry | Labour Force Survey May 2024 (24.7%, Toronto CMA), at both ends | one national share from the config (default 0) |
+| Work from home | ACS 2019-2023 by tract and industry | Labour Force Survey May 2024 (24.7%, Toronto CMA), at both ends | the country's share from `pipeline/work_from_home.json` (0 with no entry; a `wfh` in the config wins) |
 | Everyday destinations | LODES retail, service, food, leisure sectors | the same sectors by census tract of work (98-10-0492-01) | each 2 km zone's jobs (errands also 25% residents) blended with its OSM shops and services, or restaurants, bars, venues and hotels, as far as the pack's OSM is complete; or a country's jobs by sector by small area that pass the plausibility check (`everyday` hook: Japan's mesh, England's BRES); set after the gravity (`tier0.everyday_pack`, T-453) |
-| Gravity curve | fitted on LODES OD (T-198) | fitted on census flows between municipalities (98-10-0459-01; `pipeline/curves/t277_fit.py`) | power 1.4 with the length fitted to a published median or mean commute (`tier0.fit_curve`), or with none, `"curve": "borrowed"` (`tier0.borrowed_curve`, T-314); a country's flow table, fitted (London); both parameters fitted to commuters by distance band (`tier0.fit_curve_bands`, Mumbai; a travel survey's home-to-job distances, Sao Paulo) |
+| Gravity curve | fitted on LODES OD (T-198) | fitted on census flows between municipalities (98-10-0459-01; `pipeline/curves/t277_fit.py`) | national reach if listed, otherwise power 1.4 with the length fitted to a published median or mean commute (`tier0.fit_curve`), or with none, `"curve": "borrowed"` (`tier0.borrowed_curve`, T-314); both parameters fitted to commuters by distance band (`tier0.fit_curve_bands`, Mumbai; a travel survey's home-to-job distances, Sao Paulo) |
 | Regions, border | states, 0.23 | provinces, factor 1 | one region, factor 1; or a module's `regions` hook with its factor (`usa`: the states, 0.23) |
 | Drawn boundary | TIGER/Line counties, water included (T-352) | cartographic census subdivisions, clipped at the shore (hugs Lake Ontario) | the config's district polygons (a GeoJSON, or a callable that writes one: London's whole ITL3 units, `england.itl3_boundary`) |
 | Water | TIGER AREAWATER and states | StatCan lakes and rivers; land = cartographic municipalities plus US states | OSM: `osm_water.source([extracts])` as the config's `water_source` (below) |
@@ -335,9 +338,10 @@ real pack in notes/T-287.md):
 **Land use in the OSM signal and the `osm_signal` line (T-460).** Every tier 0 build counts OSM
 industrial, commercial and retail land as job places (one per 5,000 m²), each area's weight capped
 at 1 km² (`land_cap_km2`) and spread over a 0.003 degree grid inside it (`land_spread_deg`); a
-config sets either to 0 to turn it off, or to another value. The rows cached in
-`data/raw/tier0/osm_jobs_<id>.csv.gz` keep the settings they were made with: delete the file to
-remake them. Where few shops are mapped, land use dominates the signal. Every build prints one line
+config sets either to 0 to turn it off, or to another value. Industrial land and the GHSL volume on
+it count at `INDUSTRIAL_JOBS` (0.25, T-3376); the summed weights below are after it. The rows cached in
+`data/raw/tier0/osm_jobs_<id>.csv.gz` keep the settings they were made with (a cache with no `use`
+column, from before T-3376, keeps full weight for industrial land): delete the file to remake them. Where few shops are mapped, land use dominates the signal. Every build prints one line
 for the gate (`checks/pack_gate.py`):
 
     osm_signal: errand=1101 leisure=527 job=2464 land=10232 land_share=0.7143 top_place=w732895785 top_place_jobs_share=0.00419 top_cell=6.4348,3.3586 top_cell_jobs_share=0.00288 top_place_name=-
@@ -401,7 +405,7 @@ cell (Manila's barangays) lose their totals where no cell centre falls in them: 
 London (`lon`,
 T-288 and T-360, notes/T-288.md) is the worked example: the outline as whole ITL3 units (ONS),
 Census 2021 population by LSOA, BRES jobs by LSOA, GIAS schools, the curve fitted on the 2011
-WU01EW flows (`pipeline/curves/t360_curve.py`), work from home one national share. The chain: read the
+WU01EW flows (`pipeline/curves/t360_curve.py`), work from home the country's share (`work_from_home.json`). The chain: read the
 extract's features and water, `build_city.py lon` (reads every OSM input from the feature cache),
 `routes.py lon --extracts europe/united-kingdom/england`, `places.py`. Measure each upgrade
 against tier 0 before switching, at the 2 km zone the game feels; use district totals and
@@ -453,8 +457,8 @@ timings: `notes/adding-a-city-history.md`; the notes of each task have the sourc
   (Japan is not in `routes.EXTRACTS`). Place names need fugashi and unidic-lite in the venv
   (`japan.kanji_romaji`). A rebuilt pack's caches (`data/work/<id>.*`, the `osm_*_<id>` files under
   `data/raw/`, `<id>_prefectures.geojson`) must go first, or the old extent's are reused. A Hokkaido
-  pack names subprefectures (`japan.SUBPREFECTURES`) or one municipality (`"01-01203"`); each
-  regional metro fits its own curve before the build. Japanese downloads go through curl
+  pack names subprefectures (`japan.SUBPREFECTURES`) or one municipality (`"01-01203"`).
+  All packs use Japan's national reach. Japanese downloads go through curl
   (`japan._get`, T-441): KSJ's server, and Geofabrik's on a bad night, stall a Python request for
   good. The rest of Japan (T-420 stage 3) is 38 non-city zones built as one batch by
   `pipeline/japan_zones.py`: `plan` (zones, neighbours, extracts, origin, wfh into

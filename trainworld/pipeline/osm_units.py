@@ -5,11 +5,13 @@ Each of the world plan row's units (geoBoundaries, NUTS-3 or ITL3, as the plan c
 boundary=administrative relation, at any admin level, that overlaps it best, or the several relations
 (level 8 or coarser, mostly inside it) that overlap it better together, when that overlap is
 at least MATCH of the two areas' union, both taken on land less inland water; any part of a unit
-the relations leave uncovered keeps the unit's own polygon when that is at least REST_MIN of it (a
-NUTS-3 unit's, whose geometry may not ship, geoBoundaries' units mostly inside it instead: T-925). Units are
-clipped to land by the OSM coastline, holes filled (but for other plan rows' units in them), cut
-along every existing pack, and pieces
-under MIN_PART_KM2 or with nobody in them (GHSL 100 m) dropped. OSM's names are kept per unit.
+the relations leave uncovered keeps the unit's own polygon when that is at least REST_MIN of it
+(or at least REST_MIN_KM2 on a large unit), or when it touches land already filled that way
+(fill_strips; a NUTS-3 unit, whose geometry may not ship, uses geoBoundaries' units mostly inside
+it instead: T-925). Units are clipped to land by the OSM coastline, holes filled (but for other
+plan rows' units in them), REST_MIN or REST_MIN_KM2 of another plan row's unit — plus touching
+strips of the same row and any piece stranded off the row's own units — left out (held_land), a unit's
+small detached part inside another row's land left to that row (stray_parts), cut along every existing pack, and pieces under MIN_PART_KM2 or with nobody in them (GHSL 100 m) dropped. OSM's names are kept per unit.
 
     python pipeline/osm_units.py <id> [plan.json]     write the units and outline, print the matches
 
@@ -23,10 +25,14 @@ import unicodedata
 
 import numpy as np
 import shapely
-from shapely import STRtree, make_valid, union_all
+from shapely import STRtree
 from shapely.geometry import mapping, shape
 
+# T-5609: every two-shape predicate here goes through `holds`, which retries on a grid. STRtree predicate queries need
+# no retry: they prepare the query shape, and GEOS's prepared intersects never builds the graph that raises
+from geom import clip, holds, overlay, poly_parts, polygonal, unite
 import build_city as b
+import row_caches
 
 MATCH = 0.5            # overlap / union an OSM relation needs to stand for a plan unit
 INSIDE = 0.5           # share of an OSM relation that must lie inside a plan unit to be one of its several
@@ -35,6 +41,18 @@ INSIDE = 0.5           # share of an OSM relation that must lie inside a plan un
 TERRITORY = "Natural Earth admin 0"
 TERRITORY_INSIDE = 0.25
 REST_MIN = 0.1         # share of a plan unit OSM leaves uncovered at which the unit's own polygon fills it
+# cap the 10% threshold on huge desert/rural units (> 2,000 km2) so a neighbour holding hundreds of km2
+# (kuw 491 km2 of Bar Jahra at 7%; ksg 753 km2 and yrk 485 km2 of Akto/Peyziwat at 3-6%) is still cut & filled (T-3033)
+REST_MIN_KM2 = 200.0
+# T-3033: a unit's detached part this small, wholly inside another row's land, is that row's (`stray_parts`); Dagestan's
+# biggest such piece is 18 km2
+ENCLOSED_KM2 = 25.0
+ENCLOSED_SLACK_M = 100.0  # how far an owner's OSM part may run past the land its host keeps and still move (`leave_enclosed`)
+# the owner rows `stray_parts` applies to (Dagestan's pieces inside khy, and krb's inside mak) until the worldwide rule,
+# which needs a way to keep an owner rebuilt before its host from leaving the land in no zone. Gated on the owner, not
+# the country: an owner left out keeps its pieces, so no rebuild of it can drop land its host has not yet taken in
+ENCLOSED_ROWS = {"boy", "krb", "mak", "urb"}
+STRIP_TOUCH_DEG = 2e-5  # about 2 m: bridges floating-point and grid-snap gaps between adjacent plan units (T-5060)
 MULTI_LEVEL = 8        # finest admin level that may combine into one plan unit
 SEA_PAD = 0.25         # degrees around the plan's box over which the OSM sea is read
 # inland water smaller than this is left out of the match's water: it cannot move an overlap much,
@@ -49,8 +67,11 @@ BUILT_KEEP_M2 = 200_000
 # T-3428: land the units never covered because it was sea when their polygons were drawn (Shenzhen's Houhai and
 # Shenzhen Bay Port reclamation: 6 km2 in no zone, so no demand there). A piece of land that lies within
 # RECLAIM_KM of the units, is closed in by units and sea (at most RECLAIM_OPEN of its edge on other land),
-# and is RECLAIM_MIN_KM2 to RECLAIM_MAX_KM2 joins the unit it shares the longest edge with.
+# and is RECLAIM_MIN_KM2 to RECLAIM_MAX_KM2 joins the unit it shares the longest edge with. An island across a strait
+# of up to RECLAIM_STRAIT_KM counts as beside them (T-2869: Jakarta's port islands lie 130-230 m off Tanjung Priok and
+# Kamal Muara, and a unit's own polygon stops at the shore), and joins the unit it lies nearest.
 RECLAIM_KM = 3.0
+RECLAIM_STRAIT_KM = 0.5
 RECLAIM_REACH_KM = 2.5   # a piece reaching past this may be cut by the search edge, so it may run on inland
 RECLAIM_OPEN = 0.1
 RECLAIM_MIN_KM2 = 0.1
@@ -94,14 +115,36 @@ def admin_areas(extract):
     return pyogrio.read_dataframe(out)
 
 
-def gb_source(iso, sources):
+def gb_source(iso, sources, st=None):
     """[(unit id, name, Mollweide geometry)] of a geoBoundaries country's plan units: the plan state's
     where its zone rule says `plan_units` (the units it zoned on, T-1239), else the files read afresh."""
     import world_plan as wp
     if wp.ZONE_RULES.get(iso, {}).get("plan_units"):
-        return wp.state_units(iso)
-    meta = wp.europe_isos()[1]
-    return [u for adm in sources[iso]["urls"] for u in wp.gb_units(meta, iso, adm)]
+        have = wp.units_of_state(st, iso) if st is not None else wp.state_units(iso)
+    else:
+        meta = wp.europe_isos()[1]
+        have = [u for adm in sources[iso]["urls"] for u in wp.gb_units(meta, iso, adm)]
+    return [(uid, name, polygonal(g)) for uid, name, g in have]
+
+
+def _country_units(iso, sources, st=None):
+    """[(unit id, name, Mollweide geometry)] of a country's plan units, from the files the plan read."""
+    import world_plan as wp
+    src = sources[iso]
+    if src["kind"] == "geoBoundaries":
+        return gb_source(iso, sources, st=st)
+    if src["kind"] == "NUTS3":
+        return wp.load_nuts({iso})[iso]
+    if src["kind"] == "ITL3":
+        gj = json.loads(wp.ITL3.read_text(encoding="utf-8"))
+        return [(f["properties"]["ITL325CD"], f["properties"]["ITL325NM"], wp.to_moll(shape(f["geometry"])))
+                for f in gj["features"]]
+    if src["kind"] == "Census counties":
+        import pyogrio
+        df = pyogrio.read_dataframe(f"zip://{wp.COUNTIES}")
+        return [(r.GEOID, f"{r.NAMELSAD}, {r.STUSPS}", polygonal(wp.to_moll(r.geometry)))
+                for r in df.itertuples() if wp.COUNTY_ISO.get(r.STATEFP, "USA") == iso]
+    return wp.territory_units(iso)  # the territory whole (Hong Kong, Macau)
 
 
 def plan_units(row, sources):
@@ -111,21 +154,47 @@ def plan_units(row, sources):
     out = []
     for iso, ids in row["units"].items():
         src, want = sources[iso], set(ids)
-        if src["kind"] == "geoBoundaries":
-            have = gb_source(iso, sources)
-        elif src["kind"] == "NUTS3":
-            have = wp.load_nuts({iso})[iso]
-        elif src["kind"] == "ITL3":
-            gj = json.loads(wp.ITL3.read_text(encoding="utf-8"))
-            have = [(f["properties"]["ITL325CD"], f["properties"]["ITL325NM"], wp.to_moll(shape(f["geometry"])))
-                    for f in gj["features"]]
-        else:  # the territory whole (Hong Kong, Macau)
-            have = wp.territory_units(iso)
-        got = [(uid, name, wp.polygonal(wp.to_ll(g)), src["kind"]) for uid, name, g in have if uid in want]
+        have = _country_units(iso, sources)
+        got = [(uid, name, polygonal(wp.to_ll(g)), src["kind"]) for uid, name, g in have if uid in want]
         missing = want - {u[0] for u in got}
         if missing:
             raise SystemExit(f"{row['id']}: plan units {sorted(missing)[:5]} not in {src['kind']} for {iso}")
         out += got
+    return out
+
+
+def row_extents(rows, sources, skip=()):
+    """{row id: lon/lat outline} computed from each row's plan units less existing packs (skipping the row's
+    own pack and any pack ids in `skip`), reading each country's units and state.pkl at most once (T-5725)."""
+    import glob
+    import world_plan as wp
+    rows = [r for r in rows if r.get("units")]
+    if not rows:
+        return {}
+    want_by_iso = {}
+    for r in rows:
+        for iso, ids in r["units"].items():
+            want_by_iso.setdefault(iso, set()).update(ids)
+    need_state = any(sources[iso]["kind"] == "geoBoundaries" and wp.ZONE_RULES.get(iso, {}).get("plan_units")
+                     for iso in want_by_iso)
+    st = wp.load_state() if need_state else None
+    by_iso = {}
+    for iso, want in want_by_iso.items():
+        have = _country_units(iso, sources, st=st)
+        by_iso[iso] = {uid: polygonal(wp.to_ll(g)) for uid, _, g in have if uid in want}
+    boxes = pack_boxes(glob.glob(os.path.join(PACKS, "*.boundary.geojson")))
+    skip_set = set(skip)
+    out = {}
+    for r in rows:
+        parts = []
+        for iso, ids in r["units"].items():
+            have = by_iso[iso]
+            missing = [uid for uid in ids if uid not in have]
+            if missing:
+                raise SystemExit(f"{r['id']}: plan units {sorted(missing)[:5]} not in {sources[iso]['kind']} for {iso}")
+            parts.extend(have[uid] for uid in ids)
+        g = polygonal(unite(parts))
+        out[r["id"]] = polygonal(cut_packs(g, skip_set | {r["id"]}, boxes=boxes))
     return out
 
 
@@ -151,7 +220,7 @@ def gb_ll(iso, adm):
         r = wp.gb_level(wp.europe_isos()[1], iso, adm)
         path = wp.fetch(f"{iso}_{adm}.geojson", r["simplifiedGeometryGeoJSON"], "geoboundaries")
         gj = json.loads(path.read_text(encoding="utf-8"))
-        _gb_ll[iso, adm] = [wp.polygonal(shape(f["geometry"])) for f in gj["features"] if f["geometry"]]
+        _gb_ll[iso, adm] = [polygonal(shape(f["geometry"])) for f in gj["features"] if f["geometry"]]
     return _gb_ll[iso, adm]
 
 
@@ -171,12 +240,12 @@ def gb_fill(iso, g, lat0):
         pick = []
         for i in tree.query(g, predicate="intersects"):
             u = units[int(i)]
-            if _local(u, lat0).intersection(gl).area >= 0.5 * _local(u, lat0).area:
+            if overlay(_local(u, lat0), "intersection", gl).area >= 0.5 * _local(u, lat0).area:
                 pick.append(u)
         if not pick:
             continue
-        fill = make_valid(union_all(pick))
-        cov = _local(fill, lat0).intersection(gl).area / gl.area
+        fill = unite(pick)
+        cov = overlay(_local(fill, lat0), "intersection", gl).area / gl.area
         if cov > best[0] + 0.01:
             r = wp.gb_level(meta, iso, adm)
             best = (cov, fill, f"geoBoundaries {iso} {adm} ({r['boundaryLicense']})")
@@ -185,14 +254,14 @@ def gb_fill(iso, g, lat0):
 
 def _local(g, lat0):
     k = np.cos(np.radians(lat0))
-    return shapely.transform(g, lambda a: a * [k, 1.0])
+    return polygonal(shapely.transform(g, lambda a: a * [k, 1.0]))
 
 
 def match(units, admin, lat0):
     """For each plan unit, ([OSM row indexes], overlap / union), the list empty when nothing matches.
     A unit is one OSM relation, or several when together they overlap it better (a NUTS-3 unit is
     often two or three districts: T-610)."""
-    loc = [_local(make_valid(g), lat0) for g in admin.geometry]
+    loc = [_local(g, lat0) for g in admin.geometry]
     tree = STRtree(loc)
     levels = [int(x) for x in admin.admin_level]
     out = []
@@ -203,7 +272,7 @@ def match(units, admin, lat0):
         near = [int(i) for i in tree.query(gl, predicate="intersects")]
         over = {}
         for i in near:
-            inter = over[i] = gl.intersection(loc[i]).area
+            inter = over[i] = overlay(gl, "intersection", loc[i]).area
             iou = inter / (gl.area + loc[i].area - inter)
             if iou > best[1]:
                 best = (i, iou)
@@ -213,19 +282,19 @@ def match(units, admin, lat0):
                         key=lambda i: (levels[i], -loc[i].area))
         taken, cover = [], shapely.Polygon()
         for i in inside:
-            if loc[i].intersection(cover).area < INSIDE * loc[i].area:
+            if overlay(loc[i], "intersection", cover).area < INSIDE * loc[i].area:
                 taken.append(i)
-                cover = cover.union(loc[i])
+                cover = overlay(cover, "union", loc[i])
         # each level alone too: a coarse relation mostly inside the unit can shadow the finer ones
         # that fit it (Region Syddanmark, 71% inside Sydjylland, hid its kommuner and took in Fyn: T-788)
         cands = [(taken, cover)] if len(taken) > 1 else []
         for lv in sorted({levels[i] for i in inside}):
             idx = [i for i in inside if levels[i] == lv]
             if len(idx) > 1:
-                cands.append((idx, union_all([loc[i] for i in idx])))
+                cands.append((idx, unite([loc[i] for i in idx])))
         multi, multi_idx = 0.0, []
         for idx, cov in cands:
-            inter = gl.intersection(cov).area
+            inter = overlay(gl, "intersection", cov).area
             iou = inter / (gl.area + cov.area - inter)
             if iou > multi:
                 multi, multi_idx = iou, idx
@@ -287,11 +356,28 @@ def without_islets(sea, lat0):
         holes = [r for r in p.interiors if km2(shapely.Polygon(r), lat0) >= MIN_PART_KM2]
         polys.append(shapely.Polygon(p.exterior, holes) if len(holes) < len(p.interiors) else p)
     out = shapely.MultiPolygon(polys) if len(polys) != 1 else polys[0]
-    return out if out.is_valid else union_all(polys)  # sea inside a filled islet's lagoon
+    return out if out.is_valid else unite(polys)  # sea inside a filled islet's lagoon
+
+
+def sea_union(bounds, lat0):
+    """OSM coastline sea polygons over `bounds` padded by SEA_PAD, dissolved with islets under MIN_PART_KM2 filled."""
+    import osm_water
+    w, s, e, n = bounds
+    box = (w - SEA_PAD, s - SEA_PAD, e + SEA_PAD, n + SEA_PAD)
+    # the pieces first, which makes their union quick; then islets on a piece's edge, now inside
+    return without_islets(unite([without_islets(p, lat0) for p in osm_water.sea(box)]), lat0)
+
+
+def reclaim_box(bounds, lat0):
+    """`bounds` padded to the reach of `reclaimed` (RECLAIM_KM + 0.05 deg), for clipping `foreign_land`."""
+    x0, y0, x1, y1 = bounds
+    d = RECLAIM_KM / 111.0 + 0.05
+    dx = d / max(np.cos(np.radians(lat0)), 0.2)
+    return (x0 - dx, y0 - d, x1 + dx, y1 + d)
 
 
 def km2(g, lat0):
-    return _local(g, lat0).area * 111.32 * 110.57
+    return g.area * np.cos(np.radians(lat0)) * 111.32 * 110.57  # `_local`'s scale; an area needs no scaled copy
 
 
 def build(cid, row, sources):
@@ -309,17 +395,16 @@ def build(cid, row, sources):
     admin = pd.concat(frames, ignore_index=True).drop_duplicates("osm_id").reset_index(drop=True)
     # only relations meeting a unit can match one; the rest of the box (Manner-Suomi beside Åland)
     # would only be cut from the sea for nothing (T-888)
-    admin["geometry"] = [make_valid(g) for g in admin.geometry]
+    admin["geometry"] = [polygonal(g) for g in admin.geometry]
     meets = STRtree([u[2] for u in units]).query(admin.geometry.to_numpy(), predicate="intersects")[0]
     admin = admin.iloc[sorted(set(meets.tolist()))].reset_index(drop=True)
     # units are clipped to land by the coastline; they are compared on land less inland water too,
     # since OSM relations often run out over lagoons and lakes where geoBoundaries' stop at the shore
     # (Lagos Island's relation is 161 km2, its land about 9)
     box = (w - SEA_PAD, s - SEA_PAD, e + SEA_PAD, n + SEA_PAD)
-    # the pieces first, which makes their union quick; then islets on a piece's edge, now inside
-    sea = without_islets(union_all([without_islets(p, lat0) for p in osm_water.sea(box)]), lat0)
+    sea = sea_union((w, s, e, n), lat0)
     lakes = [g for g in osm_water.inland(row["extracts"], box) if km2(g, lat0) >= WET_MIN_KM2]
-    wet = union_all(lakes) if lakes else shapely.Polygon()  # the sea is cut from every shape below (`landed`), so only inland water is left to dry
+    wet = unite(lakes) if lakes else shapely.Polygon()  # the sea is cut from every shape below (`landed`), so only inland water is left to dry
     shapely.prepare(sea)
 
     def once(f):  # relations often repeat a shape at two levels (Åland 3 and 4): cut it once
@@ -332,18 +417,11 @@ def build(cid, row, sources):
             return memo[k]
         return cached
 
-    def clip(water, g):
-        # polygons only: clip_by_rect leaves lines along the box's edge, and a difference with a
-        # collection holding lines ran over an hour on Highland (T-903; 3.5 s without them)
-        c = shapely.clip_by_rect(water, *g.bounds)
-        c = shapely.MultiPolygon([q for x in shapely.get_parts(c) for q in shapely.get_parts(x) if q.geom_type == "Polygon"])
-        return c if c.is_valid else make_valid(c)
-
     @once
     def landed(g):  # the sea within the shape's box only: a difference with a whole archipelago's coast never ends (Stockholm)
         if g.is_empty:
             return g
-        return g.difference(clip(sea, g)).buffer(0)
+        return overlay(g, "difference", clip(sea, *g.bounds)).buffer(0)
     admin["geometry"] = [landed(g) for g in admin.geometry]
     units = [(uid, name, landed(g), kind) for uid, name, g, kind in units]
 
@@ -351,7 +429,7 @@ def build(cid, row, sources):
     def dried(g):  # the water within the shape's box only: a difference with all of it is slow
         if g.is_empty:
             return g
-        return g.difference(clip(wet, g))
+        return overlay(g, "difference", clip(wet, *g.bounds))
     dry = admin.copy()
     dry["geometry"] = [dried(g) for g in admin.geometry]
     picks = foreign(row, sources, units, admin, match([(u[0], u[1], dried(u[2]), u[3]) for u in units], dry, lat0))
@@ -372,46 +450,71 @@ def build(cid, row, sources):
     # whatever of a unit no OSM relation covers (a relation cut off at an extract's edge, or none
     # matching) keeps the plan's own polygon there, when it is a real part of the unit (T-610: a
     # unit left out silently halved Cardiff)
-    have = union_all(geoms) if geoms else shapely.Polygon()
+    have = unite(geoms) if geoms else shapely.Polygon()
     iso_of = {u: iso for iso, ids in row["units"].items() for u in ids}
+    filled_geoms, strip_cands = [], []
     for (uid, gname, g, kind), (idx, iou) in zip(units, picks):
-        rest = make_valid(g.difference(have))
-        share = _local(rest, lat0).area / _local(g, lat0).area
-        src, fill_it = kind, share >= REST_MIN
+        rest = overlay(g, "difference", have)
+        unit_km2 = km2(g, lat0)
+        rest_km2 = km2(rest, lat0)
+        share = rest_km2 / unit_km2 if unit_km2 > 0 else 0.0
+        src, fill_it = kind, _needs_fill(rest_km2, unit_km2)
         if fill_it and kind == "NUTS3":
             # the NUTS unit says a fill is needed; geoBoundaries' pieces of FILL_PART_KM2 or more make
             # it (smaller ones are slivers along OSM's lines; T-925: Heidenheim's 13 km2 hole was 9.9%)
             fill, src = gb_fill(iso_of[uid], g, lat0)
-            rest = make_valid(landed(fill).difference(have)) if not fill.is_empty else fill
+            rest = overlay(landed(fill), "difference", have) if not fill.is_empty else fill
             parts = [p for p in shapely.get_parts(rest) if p.geom_type == "Polygon" and km2(p, lat0) >= FILL_PART_KM2]
-            rest = union_all(parts) if parts else shapely.Polygon()
-            share = _local(rest, lat0).area / _local(g, lat0).area if parts else 0.0
+            rest = unite(parts) if parts else shapely.Polygon()
+            share = km2(rest, lat0) / unit_km2 if parts and unit_km2 > 0 else 0.0
             fill_it = bool(parts)
             if not parts:
                 print(f"  {cid}: {uid} {gname}: geoBoundaries leaves no piece of {FILL_PART_KM2} km2 uncovered by OSM; no fill", flush=True)
         if fill_it:
             geoms.append(rest)
+            filled_geoms.append(rest)
             feats.append({"name": gname, "local": "", "plan_unit": uid, "source": src, "match": round(iou, 3)})
             print(f"  {cid}: {uid} {gname}: {share:.0%} of its land from {src} "
                   f"({len(idx)} OSM relations, overlap {iou:.2f})", flush=True)
-    d = RECLAIM_KM / 111.0 + 0.05
-    dx = d / max(np.cos(np.radians(lat0)), 0.2)
-    x0, y0, x1, y1 = union_all(geoms).bounds if geoms else (0, 0, 0, 0)
-    abroad = foreign_land(set(row["units"]), (x0 - dx, y0 - d, x1 + dx, y1 + d)) if geoms else None
+        elif share > 0 and kind != "NUTS3":
+            strip_cands.append((uid, gname, g, kind, idx, iou, rest))
+    if filled_geoms and strip_cands:
+        for i, strip in fill_strips([(i, c[6]) for i, c in enumerate(strip_cands)], unite(filled_geoms)):
+            uid, gname, g, kind, idx, iou, _ = strip_cands[i]
+            g_area = _local(g, lat0).area
+            share = _local(strip, lat0).area / g_area if g_area > 0 else 0.0
+            geoms.append(strip)
+            feats.append({"name": gname, "local": "", "plan_unit": uid, "source": kind, "match": round(iou, 3)})
+            print(f"  {cid}: {uid} {gname}: {share:.1%} of its land from {kind} "
+                  f"(touches filled land; {len(idx)} OSM relations, overlap {iou:.2f})", flush=True)
+    abroad = foreign_land(set(row["units"]), reclaim_box(unite(geoms).bounds, lat0)) if geoms else None
     for j, piece in reclaimed(geoms, sea, lat0, abroad):
         print(f"  {cid}: {feats[j]['name']} takes {km2(piece, lat0):.1f} km2 of reclaimed land at "
               f"{piece.centroid.x:.3f}, {piece.centroid.y:.3f}", flush=True)
-        geoms[j] = make_valid(union_all([geoms[j], piece]))
+        geoms[j] = overlay(geoms[j], "union", piece)
     out_units = [{"type": "Feature", "properties": props, "geometry": mapping(g)} for props, g in zip(feats, geoms)]
-    whole = union_all([shape(f["geometry"]) for f in out_units]).buffer(0)
+    whole = unite([shape(f["geometry"]) for f in out_units]).buffer(0)
     shells = [shapely.Polygon(p.exterior) for p in shapely.get_parts(whole) if p.geom_type == "Polygon"]
     filled = shapely.MultiPolygon(shells)  # holes are water or enclaves; cut below if packs
     if not filled.is_valid:  # a part inside another's hole: the shells overlap (Daegu, T-1262)
-        filled = union_all(shells)
-    enc = enclaves(row, sources, make_valid(filled.difference(whole)))
-    whole = make_valid(filled.difference(enc)) if not enc.is_empty else filled
+        filled = unite(shells)
+    enc = enclaves(row, sources, overlay(filled, "difference", whole))
+    whole = overlay(filled, "difference", enc) if not enc.is_empty else filled
+    import world_plan as wp
+    # the box's meridian edges curve in Mollweide: segmentized so no unit near them is missed
+    others = [(f"{name} ({', '.join(rids)})", polygonal(wp.to_ll(g)), tuple(rids)) for _, name, g, rids in
+              other_units(row, sources, polygonal(wp.to_moll(shapely.segmentize(shapely.box(*whole.bounds).buffer(0.01), 0.1))))]
+    whole, held = held_land(whole, [(n, landed(g), rids) for n, g, rids in others if holds(g, "intersects", whole)],
+                            unite([u[2] for u in units]), lat0)
+    if held:
+        # those rows take the land back only when built again after this one: until then it is in no zone
+        print(f"  {cid}: other rows' units left out ({REST_MIN:.0%} or {REST_MIN_KM2:.0f} km2, plus touching or stranded strips), "
+              "for their rows' next build: " + ", ".join(f"{n} {a:,.0f} km2" for n, a in held), flush=True)
     whole = line_cut(row, whole, units)
     whole = cut_packs(whole, {cid, row.get("test_of")})
+    # after the packs: OSM's exclave can run well past geoBoundaries' piece into land the host's pack already holds
+    # (Gumbetovsky's 24 km2 part over a 1 km2 piece), and only what is left moves
+    whole = leave_enclosed(cid, whole, enclosed_strays(row, sources), lat0)
     parts = sorted([p for p in shapely.get_parts(whole) if p.geom_type == "Polygon"], key=lambda p: -p.area)
     big = [p for p in parts[1:] if km2(p, lat0) >= MIN_PART_KM2]
     people = _people_many(big)
@@ -435,81 +538,92 @@ def build(cid, row, sources):
           f"{len(geoms) - len(chosen)} plan polygons; outline "
           f"{len(keep)} parts ({len(by_built)} of them built-up with nobody in them; {len(dropped)} dropped, "
           f"{sum(km2(p, lat0) for p in dropped):.2f} km2), {km2(whole, lat0):,.0f} km2", flush=True)
-    stem = os.path.join(b.WORK, cid)
+    units_path, outline_path = (os.path.join(b.WORK, n.format(cid)) for n in (row_caches.UNITS, row_caches.OUTLINE))
     os.makedirs(b.WORK, exist_ok=True)
-    for path, doc in ((stem + ".units.geojson", {"type": "FeatureCollection", "features": out_units}),
-                      (stem + ".outline.geojson", {"type": "FeatureCollection", "features": [
+    for path, doc in ((units_path, {"type": "FeatureCollection", "features": out_units}),
+                      (outline_path, {"type": "FeatureCollection", "features": [
                           {"type": "Feature", "properties": {"city": cid}, "geometry": mapping(whole)}]})):
         with open(path + ".part", "w", encoding="utf-8") as f:
             json.dump(doc, f, ensure_ascii=False)
         os.replace(path + ".part", path)
-    return stem + ".outline.geojson"
+    return outline_path
 
-
-def _polys_in(water, bounds):
-    c = shapely.clip_by_rect(water, *bounds)
-    return shapely.MultiPolygon([q for x in shapely.get_parts(c) for q in shapely.get_parts(x) if q.geom_type == "Polygon"])
 
 
 def reclaimed(geoms, sea, lat0, foreign=None):
     """T-3428: [(index into geoms, piece)] for coastal land no geometry covers, to be added to that geometry.
-    Pieces are land beside the geometries, closed in by them and the sea (a strip of inland land next to another
-    country, or a pack, is open along its far edge and stays out). `foreign` (lon/lat, see foreign_land) is other
+    Pieces are land beside the geometries, or an island across a strait of RECLAIM_STRAIT_KM, closed in by them and the
+    sea (a strip of inland land next to another country, or a pack, is open along its far edge and stays out). `foreign` (lon/lat, see foreign_land) is other
     countries' land, which no piece may take (T-3529)."""
-    if not geoms:
+    if not geoms or sea is None or sea.is_empty:
         return []
     k = np.cos(np.radians(lat0))
     deg = RECLAIM_KM / 111.0
-    loc = [make_valid(_local(g, lat0)) for g in geoms]
-    cov = union_all(loc)
+    loc = [_local(g, lat0) for g in geoms]
+    cov = unite(loc)
     zone = cov.buffer(deg)
-    water = _local(_polys_in(sea, shapely.transform(zone, lambda a: a / [k, 1.0]).bounds), lat0)
-    gap = make_valid(zone.difference(cov)).difference(make_valid(water))
+    water = _local(clip(sea, *shapely.transform(zone, lambda a: a / [k, 1.0]).bounds), lat0)
+    gap = overlay(overlay(zone, "difference", cov), "difference", water)
     near = cov.buffer(RECLAIM_REACH_KM / 111.0)
     tol = 0.0005
-    closed = cov.union(water).buffer(tol)
+    closed = overlay(cov, "union", water).buffer(tol)
     # once, not per part: Mokpo's island coast has so many gap parts that buffering cov for each ran past the
     # 90-minute step limit
     cov_t = cov.buffer(tol)
+    cov_s = cov.buffer(RECLAIM_STRAIT_KM / 111.0)
     shapely.prepare(cov_t)
+    shapely.prepare(cov_s)
     shapely.prepare(near)
+    zone_edge = zone.boundary
+    shapely.prepare(zone_edge)
     loc_t = [None] * len(loc)
+    loc_b = [g.bounds for g in loc]
     out = []
     for p in shapely.get_parts(gap):
-        if p.geom_type != "Polygon" or not p.intersects(cov_t):
-            continue
+        # the size first, which is cheap and leaves out most parts (Saga: 4,278 slivers); the prepared shape asks
+        # each predicate, since only the first shape's preparation is used (unprepared, these took 41 of Saga's 55 s)
         a = p.area * 111.32 * 110.57
-        if a < RECLAIM_MIN_KM2 or a > RECLAIM_MAX_KM2 or not near.contains(p):
+        if p.geom_type != "Polygon" or a < RECLAIM_MIN_KM2 or a > RECLAIM_MAX_KM2 or not holds(cov_s, "intersects", p):
+            continue
+        # an island is whole when the search edge misses it, so it may reach out as far as the search does
+        whole_isle = not holds(cov_t, "intersects", p) and not holds(zone_edge, "intersects", p)
+        if not (whole_isle or holds(near, "contains", p)):
             continue
         edge = p.exterior
-        if edge.difference(closed).length / edge.length > RECLAIM_OPEN:
+        # the edge's own box (padded past tol, so no box side meets it) clipped from the outline first: each part then
+        # costs its neighbourhood, not the whole outline (Nagasaki: 311 parts against 778k vertices took 2 hours)
+        x0, y0, x1, y1 = edge.bounds
+        x0, y0, x1, y1 = x0 - 2 * tol, y0 - 2 * tol, x1 + 2 * tol, y1 + 2 * tol
+        if overlay(edge, "difference", clip(closed, x0, y0, x1, y1)).length / edge.length > RECLAIM_OPEN:
             continue
         share = []
         for i, g in enumerate(loc):
+            gx0, gy0, gx1, gy1 = loc_b[i]
+            if gx0 - tol > x1 or gx1 + tol < x0 or gy0 - tol > y1 or gy1 + tol < y0:
+                share.append(0.0)
+                continue
             if loc_t[i] is None:
                 loc_t[i] = g.buffer(tol)
-            share.append(edge.intersection(loc_t[i]).length)
-        j = int(np.argmax(share))
+            share.append(overlay(edge, "intersection", clip(loc_t[i], x0, y0, x1, y1)).length)
+        j = int(np.argmax(share)) if max(share) > 0 else int(np.argmin([p.distance(g) for g in loc]))  # an island touches none
         piece = shapely.transform(p, lambda c: c / [k, 1.0])
         if not piece.is_valid:
             # the scale back to lon/lat can leave a vertex a hair across an edge (Kuantan, Chennai): the union
             # with its unit then fails with a GEOS TopologyException
-            fixed = make_valid(piece)
-            if fixed.geom_type == "GeometryCollection":  # its polygons may sit in a MultiPolygon member
-                fixed = union_all([q for x in shapely.get_parts(fixed) for q in shapely.get_parts(x) if q.geom_type == "Polygon"])
+            fixed = polygonal(piece)
             if abs(fixed.area - piece.area) > 1e-6 * max(piece.area, 1e-12):
                 print(f"  reclaimed: a piece at {p.centroid.x / k:.3f}, {p.centroid.y:.3f} made valid, area "
                       f"{piece.area * 111.32 * 110.57 * k:.4f} to {fixed.area * 111.32 * 110.57 * k:.4f} km2", flush=True)
             if fixed.is_empty:
                 continue
             piece = fixed
-        if foreign is not None and not foreign.is_empty and piece.intersects(foreign):
+        if foreign is not None and not foreign.is_empty and holds(piece, "intersects", foreign):
             # Natural Earth's 1:10m line is coarse and misses reclaimed land, so land it calls sea beside a foreign
             # coast is usually that coast's too (Monaco's Larvotto): a piece mostly abroad goes whole, else the
             # foreign part is cut off and the rest stays if still a piece worth having (RECLAIM_MIN_KM2)
-            if piece.intersection(foreign).area >= RECLAIM_FOREIGN * piece.area:
+            if overlay(piece, "intersection", foreign).area >= RECLAIM_FOREIGN * piece.area:
                 continue
-            rest = make_valid(piece.difference(foreign))
+            rest = overlay(piece, "difference", foreign)
             for q in shapely.get_parts(rest):
                 if q.geom_type == "Polygon" and km2(q, lat0) >= RECLAIM_MIN_KM2:
                     out.append((j, q))
@@ -529,12 +643,12 @@ def foreign_land(own, bounds):
     import world_plan as wp
     if not _NE_COUNTRIES:
         df = pyogrio.read_dataframe(f"zip://{wp.NE}!ne_10m_admin_0_countries.shp", columns=["ISO_A3_EH", "ADM0_A3"])
-        _NE_COUNTRIES.extend((wp.NE_FIX.get(adm, wp.NE_FIX.get(code, code)), make_valid(g)) for code, adm, g in
-                             zip(df["ISO_A3_EH"], df["ADM0_A3"], df.geometry))
+        _NE_COUNTRIES.extend(wp.ne_replace([(wp.NE_FIX.get(adm, wp.NE_FIX.get(code, code)), polygonal(g)) for code, adm, g in
+                                            zip(df["ISO_A3_EH"], df["ADM0_A3"], df.geometry)]))  # Macau's newer outline (T-4364)
     own = set(own) | {wp.NE_INSIDE[c][0] for c in own if c in wp.NE_INSIDE}  # Guadeloupe's land is France's there (T-3762)
     box = shapely.box(*bounds)
-    parts = [shapely.clip_by_rect(g, *bounds) for cc, g in _NE_COUNTRIES if cc not in own and g.intersects(box)]
-    return union_all(parts) if parts else shapely.Polygon()
+    parts = [clip(g, *bounds) for cc, g in _NE_COUNTRIES if cc not in own and holds(g, "intersects", box)]
+    return unite(parts) if parts else shapely.Polygon()
 
 
 _LINES = {}
@@ -551,15 +665,242 @@ def line_cut(row, whole, units):
         path, side = wp.LINES[iso]
         if path not in _LINES:
             gj = json.loads(path.read_text(encoding="utf-8"))
-            _LINES[path] = make_valid(union_all([make_valid(shape(f["geometry"])) for f in gj["features"] if f["geometry"]]))
+            _LINES[path] = unite([polygonal(shape(f["geometry"])) for f in gj["features"] if f["geometry"]])
         line = _LINES[path]
         if side == "out":
-            whole = make_valid(whole.difference(line))
+            whole = overlay(whole, "difference", line)
         else:
             own = [g for uid, _, g, _ in units if uid in set(row["units"][iso])]
-            whole = make_valid(union_all([whole] + own).intersection(line))
+            whole = overlay(unite([whole] + own), "intersection", line)
         print(f"  {row['id']}: kept {side}side {path.name} ({iso}, world_plan.LINES)", flush=True)
     return whole
+
+
+def other_units(row, sources, near):
+    """[(unit id, name, Mollweide geometry, [their row ids])] of the geoBoundaries units of the row's countries that
+    other plan rows hold (any status) and that meet near (Mollweide). Only geoBoundaries: a NUTS-3 or ITL3 line may not
+    ship."""
+    import plan_config
+    plan = plan_config.load()[0]
+    mine = {u for ids in row["units"].values() for u in ids}
+    out = []
+    for iso in row["units"]:
+        if sources[iso]["kind"] != "geoBoundaries":
+            continue
+        held = {}
+        for r in plan:
+            if r.get("id") != row["id"]:
+                for u in (r.get("units") or {}).get(iso, []):
+                    if u not in mine:
+                        held.setdefault(u, []).append(r["id"])
+        out += [(uid, name, g, held[uid]) for uid, name, g in gb_source(iso, sources) if uid in held and holds(g, "intersects", near)]
+    return out
+
+
+def _needs_fill(area_km2, unit_km2):
+    """Whether an uncovered or held piece of a plan unit is big enough for its own build to fill from
+    the plan polygon (and for another row's outline to leave out): at least REST_MIN of the unit, or
+    at least REST_MIN_KM2 on huge units where 10% exceeds hundreds of km2 (T-3033)."""
+    return unit_km2 > 0 and (area_km2 >= REST_MIN * unit_km2 or area_km2 >= REST_MIN_KM2)
+
+
+def stray_parts(unit):
+    """The parts of a plan unit (Mollweide) other than its biggest, each under ENCLOSED_KM2. The row that encloses one
+    (`host_of`) takes it in (`enclaves`) and the unit's own row leaves it out (`leave_enclosed`): both ask of the same
+    geoBoundaries unit, so the two builds agree (T-3033)."""
+    parts = sorted(poly_parts(unit), key=lambda p: -p.area)
+    return [p for p in parts[1:] if p.area / 1e6 < ENCLOSED_KM2]
+
+
+def row_gb_units(row, sources):
+    """[Mollweide geometry] of the row's own geoBoundaries units (`gb_source`)."""
+    return [g for iso, ids in row["units"].items() if sources[iso]["kind"] == "geoBoundaries"
+            for uid, _, g in gb_source(iso, sources) if uid in set(ids)]
+
+
+def row_shell(row, sources):
+    """The row's geoBoundaries units united, holes filled (Mollweide): all of them, so a ring of units the build's box
+    would cut is closed."""
+    shells = [shapely.Polygon(p.exterior) for p in poly_parts(unite(row_gb_units(row, sources)))]
+    return unite(shells) if shells else shapely.Polygon()
+
+
+def host_of(part, near, exclude, shell_of):
+    """The row the part (Mollweide) is enclosed by: of the rows whose units in `near` ([(id, name, Mollweide geometry,
+    row ids)]) meet it, less `exclude` (its own rows), the one whose shell (`shell_of(row id)`, a `row_shell`) is the
+    smallest holding it, since a row can lie in another's holes; None when none holds it. Owner and host builds both
+    ask it of the same unit's part, so they name the same row."""
+    rows = sorted({r for _, _, g, rids in near if holds(g, "intersects", part) for r in rids} - set(exclude))
+    inside = [(shell_of(r).area, r) for r in rows if holds(part, "within", shell_of(r))]
+    return min(inside)[1] if inside else None
+
+
+class Shells:
+    """Each plan row's `row_shell` by row id, worked out once: `host_of`'s shell_of. `row` (with its sources) stands
+    in for the plan's row of its id: the row being built."""
+    def __init__(self, row=None, sources=None):
+        import plan_config
+        rows, self.sources = plan_config.load()
+        self.row = {r["id"]: r for r in rows}
+        self._memo = {row["id"]: row_shell(row, sources)} if row else {}
+
+    def __call__(self, rid):
+        if rid not in self._memo:
+            self._memo[rid] = row_shell(self.row[rid], self.sources)
+        return self._memo[rid]
+
+
+def enclosed_strays(row, sources):
+    """{other row id: ([Mollweide parts], that row's land)}: the `stray_parts` of the row's own units that another row
+    encloses (`host_of`), with the land that row's build keeps there (its units and these parts), when the row (or the
+    row a test row stands for) is in ENCLOSED_ROWS."""
+    owner = row.get("test_of") or row["id"]
+    if owner not in ENCLOSED_ROWS:
+        return {}
+    small = [p for g in row_gb_units(row, sources) for p in stray_parts(g)]
+    if not small:
+        return {}
+    near, shells, got = other_units(row, sources, unite(small)), Shells(), {}
+    for p in small:
+        rid = host_of(p, near, {owner, row["id"]}, shells)
+        if rid:
+            got.setdefault(rid, []).append(p)
+    return {rid: (ps, unite(row_gb_units(shells.row[rid], shells.sources) + ps)) for rid, ps in sorted(got.items())}
+
+
+def leave_enclosed(cid, whole, strays, lat0):
+    """whole (lon/lat) less its parts, but the biggest, under ENCLOSED_KM2 that meet a row's `enclosed_strays` and lie
+    within the land that row keeps there, give or take ENCLOSED_SLACK_M (OSM's line and geoBoundaries' differ): that
+    row's build takes them in, and until then they are in no zone. A part reaching past that land stays, so none of it
+    is lost to both zones."""
+    if not strays:
+        return whole
+    import world_plan as wp
+    hosts = {rid: (unite(ps), land.buffer(ENCLOSED_SLACK_M)) for rid, (ps, land) in strays.items()}
+    parts = sorted(poly_parts(whole), key=lambda p: -p.area)
+    keep, left = parts[:1], {}
+    for p in parts[1:]:
+        rid = None
+        if km2(p, lat0) < ENCLOSED_KM2:
+            pm = polygonal(wp.to_moll(p))
+            rid = next((r for r, (s, land) in hosts.items() if holds(pm, "within", land) and holds(pm, "intersects", s)
+                        and overlay(pm, "intersection", s).area > 0), None)
+        if rid:
+            left.setdefault(rid, []).append(p)
+        else:
+            keep.append(p)
+    for rid, ps in left.items():
+        print(f"  {cid}: {len(ps)} enclosed pieces, {sum(km2(p, lat0) for p in ps):.1f} km2, "
+              f"{sum(_people_many(ps)):,.0f} people, left to {rid} (for its next build)", flush=True)
+    return unite(keep) if left else whole
+
+
+def fill_strips(candidates, filled):
+    """[(key, polygon)] of uncovered parts of a row's own units (each below `_needs_fill`) that touch land
+    the row already fills from its plan polygons, iterated so a chain of touching strips fills too (T-5060).
+    candidates: [(key, uncovered geometry)]; filled: union of the land already filled."""
+    if not candidates or filled.is_empty:
+        return []
+    rem = [(key, poly_parts(rest)) for key, rest in candidates]
+    taken = {key: [] for key, _ in rem}
+    grow = filled
+    while True:
+        added = []
+        shapely.prepare(grow)
+        for key, parts in rem:
+            keep = []
+            for p in parts:
+                if shapely.dwithin(p, grow, STRIP_TOUCH_DEG):
+                    taken[key].append(p)
+                    added.append(p)
+                else:
+                    keep.append(p)
+            parts[:] = keep
+        if not added:
+            break
+        grow = unite([grow] + added)
+    return [(key, unite(taken[key])) for key, _ in rem if taken[key]]
+
+
+def held_land(whole, others, own, lat0):
+    """(whole less the land it holds of other plan rows' units, [(unit name, km2 cut)]). others: [(name, lon/lat
+    polygon clipped to land[, row ids])]; own: the row's own units. A unit is cut where whole holds enough of it
+    outside own (`_needs_fill`: REST_MIN of the unit or REST_MIN_KM2 on huge units) that its row's own build fills
+    from the plan polygon (`build`), so the land stays in a zone and that row is not split by it (T-3033). A thinner
+    overlap along a shared border stays (OSM's line), unless it touches land already cut for the same row (which that
+    row's build fills too, `fill_strips`) or is left stranded off own by those cuts (T-5060)."""
+    cuts, names = [], []
+    cut_by_row, small = {}, []
+    shapely.prepare(whole)
+    for item in others:
+        name, g = item[0], item[1]
+        rids = item[2] if len(item) > 2 else ()
+        if isinstance(rids, str):
+            rids = (rids,)
+        if g.is_empty or not holds(whole, "intersects", g):
+            continue
+        piece = overlay(overlay(g, "intersection", whole), "difference", own)
+        a = km2(piece, lat0)
+        if a <= 0:
+            continue
+        if _needs_fill(a, km2(g, lat0)):
+            cuts.append(piece)
+            names.append((name, a))
+            for rid in rids:
+                cut_by_row.setdefault(rid, []).append(piece)
+        else:
+            small.append((name, rids, piece))
+    if not cuts:
+        return whole, []
+    extra = {i: [] for i in range(len(small))}
+    if small and cut_by_row:
+        rem = [(i, rids, poly_parts(piece)) for i, (_, rids, piece) in enumerate(small) if rids]
+        row_geom = {rid: unite(ps) for rid, ps in cut_by_row.items()}
+        while True:
+            added_by_row = {}
+            for rg in row_geom.values():
+                shapely.prepare(rg)
+            for i, rids, parts in rem:
+                rgs = [row_geom[r] for r in rids if r in row_geom]
+                if not rgs:
+                    continue
+                keep = []
+                for p in parts:
+                    if any(shapely.dwithin(p, rg, STRIP_TOUCH_DEG) for rg in rgs):
+                        extra[i].append(p)
+                        cuts.append(p)
+                        for r in rids:
+                            added_by_row.setdefault(r, []).append(p)
+                    else:
+                        keep.append(p)
+                parts[:] = keep
+            if not added_by_row:
+                break
+            for r, ps in added_by_row.items():
+                row_geom[r] = unite(([row_geom[r]] if r in row_geom else []) + ps)
+    cut_union = unite(cuts)
+    rest = overlay(whole, "difference", cut_union)
+    if not own.is_empty:
+        shapely.prepare(cut_union)
+        shapely.prepare(own)
+        stranded = [q for q in poly_parts(rest)
+                    if shapely.dwithin(q, cut_union, STRIP_TOUCH_DEG)
+                    and not (holds(own, "intersects", q) and overlay(q, "intersection", own).area > 1e-12)]
+        if stranded:
+            stranded_u = unite(stranded)
+            rest = overlay(rest, "difference", stranded_u)
+            shapely.prepare(stranded_u)
+            for i, (_, _, piece) in enumerate(small):
+                if holds(stranded_u, "intersects", piece):
+                    hit = overlay(piece, "intersection", stranded_u)
+                    if not hit.is_empty:
+                        extra[i].append(hit)
+    for i, (name, _, _) in enumerate(small):
+        if extra[i]:
+            a = km2(unite(extra[i]), lat0)
+            if a > 0:
+                names.append((name, a))
+    return rest, names
 
 
 def foreign(row, sources, units, admin, picks):
@@ -571,22 +912,13 @@ def foreign(row, sources, units, admin, picks):
     multi = sorted({i for idx, _ in picks if len(idx) > 1 for i in idx})
     if not multi:
         return picks
-    import plan_config
     import world_plan as wp
-    plan = plan_config.load()[0]
-    mine = {u for ids in row["units"].values() for u in ids}
-    rel = {i: make_valid(wp.to_moll(admin.geometry.iloc[i])) for i in multi}
-    box = union_all(list(rel.values())).envelope
+    rel = {i: polygonal(wp.to_moll(admin.geometry.iloc[i])) for i in multi}
     held = {}
-    for iso in row["units"]:
-        if sources[iso]["kind"] != "geoBoundaries":
-            continue
-        others = {u for r in plan if r.get("id") != row["id"] for u in (r.get("units") or {}).get(iso, [])} - mine
-        for uid, name, g in gb_source(iso, sources):
-            if uid in others and g.intersects(box):
-                for i, rg in rel.items():
-                    if g.area > 0 and make_valid(g).intersection(rg).area >= 0.5 * g.area:
-                        held.setdefault(i, []).append(name)
+    for uid, name, g, _ in other_units(row, sources, unite(list(rel.values())).envelope):
+        for i, rg in rel.items():
+            if g.area > 0 and overlay(g, "intersection", rg).area >= 0.5 * g.area:
+                held.setdefault(i, []).append(name)
     if not held:
         return picks
     out = []
@@ -605,27 +937,33 @@ def foreign(row, sources, units, admin, picks):
 
 def enclaves(row, sources, holes):
     """Of the outline's holes, what other plan rows' units cover (a city's districts ringed by the
-    counties of a zone built before them took them in: Hengyang inside Hengnan, T-897). Lon/lat."""
+    counties of a zone built before them took them in: Hengyang inside Hengnan, T-897), but for the `stray_parts` of
+    an ENCLOSED_ROWS row's unit that this row encloses (`host_of`), which it takes in. Lon/lat."""
     if holes.is_empty:
         return shapely.Polygon()
-    import plan_config
     import world_plan as wp
-    plan = plan_config.load()[0]
-    mine = {u for ids in row["units"].values() for u in ids}
-    hm = make_valid(wp.to_moll(holes))
-    out = []
-    for iso in row["units"]:
-        if sources[iso]["kind"] != "geoBoundaries":
-            continue
-        others = {u for r in plan if r.get("id") != row["id"] for u in (r.get("units") or {}).get(iso, [])} - mine
-        for uid, _, g in gb_source(iso, sources):
-            if uid in others and g.intersects(hm):
-                try:
-                    piece = make_valid(g).intersection(hm)
-                except shapely.errors.GEOSException:  # non-noded edges (T-3763: Sanandaj); polygons snapped to 1 m
-                    piece = wp.polygonal(make_valid(g)).intersection(wp.polygonal(hm), grid_size=1.0)
-                out.append(wp.polygonal(wp.to_ll(piece)))
-    got = union_all(out) if out else shapely.Polygon()
+    hm = polygonal(wp.to_moll(holes))
+    others = other_units(row, sources, hm)
+    small = {i: stray_parts(g) for i, (_, _, g, rids) in enumerate(others) if ENCLOSED_ROWS & set(rids)}
+    if any(small.values()):
+        # the units meeting each part, as the owner's build finds them (`enclosed_strays`), this row's own among them
+        near = other_units(row, sources, unite([p for ps in small.values() for p in ps])) + [
+            (row["id"], row.get("name", ""), unite(row_gb_units(row, sources)), (row["id"],))]
+        shells = Shells(row, sources)
+    out, taken = [], {}
+    for i, (_, _, g, rids) in enumerate(others):
+        if small.get(i):
+            stray = [p for p in small[i] if host_of(p, near, rids, shells) == row["id"]]
+            if stray:
+                for rid in ENCLOSED_ROWS & set(rids):
+                    taken[rid] = taken.get(rid, 0) + sum(1 for p in stray if overlay(p, "intersection", hm).area > 0)
+                g = overlay(g, "difference", unite(stray))
+        out.append(polygonal(wp.to_ll(overlay(g, "intersection", hm))))
+    taken = {r: n for r, n in sorted(taken.items()) if n}
+    if taken:
+        print(f"  {row['id']}: {sum(taken.values())} enclosed pieces of other rows' units taken in ("
+              + ", ".join(f"{r} {n}" for r, n in taken.items()) + ")", flush=True)
+    got = unite(out) if out else shapely.Polygon()
     if not got.is_empty:
         print(f"  {row['id']}: {km2(got, (row['bbox'][1] + row['bbox'][3]) / 2):,.0f} km2 of other rows' units "
               "inside its outline left out", flush=True)
@@ -663,26 +1001,28 @@ def pack_boxes(paths):
     return out
 
 
-def cut_packs(g, skip):
+def cut_packs(g, skip, boxes=None):
     """g less every existing pack's outline it meets (packs never overlap). Only outlines whose box
-    meets g's are read (T-963)."""
+    meets g's are read (T-963). Each shape is cut on its own through `overlay`, never unioned first, so
+    an invalid or not-noded neighbour (T-5606: Sharof Rashidov) can't stop a build."""
     import glob
+    if g.is_empty:
+        return g
     gb = g.bounds
-    paths = glob.glob(os.path.join(PACKS, "*.boundary.geojson"))
-    boxes = pack_boxes(paths)
-    cut = []
-    for path in paths:
+    if boxes is None:
+        boxes = pack_boxes(glob.glob(os.path.join(PACKS, "*.boundary.geojson")))
+    for path, (w, s, e, n) in boxes.items():
         if os.path.basename(path).split(".")[0] in skip:
             continue
-        w, s, e, n = boxes[path]
         if w > gb[2] or e < gb[0] or s > gb[3] or n < gb[1]:
             continue
         with open(path, encoding="utf-8") as f:
             fc = json.load(f)
-        q = union_all([make_valid(shape(ft["geometry"])) for ft in fc["features"]])
-        if q.intersects(g):
-            cut.append(q)
-    return make_valid(g.difference(union_all(cut))) if cut else g
+        for ft in fc["features"]:
+            q = polygonal(shape(ft["geometry"]))
+            if holds(q, "intersects", g):
+                g = overlay(g, "difference", q)
+    return g
 
 
 def boundary_file(cid, row, sources):
@@ -693,10 +1033,12 @@ def boundary_file(cid, row, sources):
 
 def latin_names(cid):
     """True when most of the units' OSM names are not in Latin script (places.py then shows
-    name:en and the like)."""
+    name:en and the like); None when no unit has an OSM name (places.py then reads the places')."""
     with open(os.path.join(b.WORK, f"{cid}.units.geojson"), encoding="utf-8") as f:
         names = [ft["properties"]["local"] for ft in json.load(f)["features"] if ft["properties"]["local"]]
-    return bool(names) and sum(not latin(x) for x in names) > len(names) / 2
+    if not names:
+        return None
+    return sum(not latin(x) for x in names) > len(names) / 2
 
 
 if __name__ == "__main__":

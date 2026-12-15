@@ -9,7 +9,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6184/';
 const sep = BASE.includes('?') ? '&' : '?';
@@ -78,7 +78,7 @@ try {
       localStorage.setItem('trainworld-ui', JSON.stringify(s));
     } catch { /* private window */ }
   });
-  await page.goto(`${BASE}${sep}debug=1&new=1&paused=1&v=${Date.now()}`);
+  await page.goto(`${BASE}${sep}debug=1&new=1&paused=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
 
   /** Build a straight blueprint segment between two lon, lat points at `level`; wait for its price
@@ -89,7 +89,7 @@ try {
     await new Promise((d) => setTimeout(d, 1500));
     const before = new Set(tw.world.value.edges.map((e) => e.id));
     const p = tw.lngLatToPack(a[0], a[1]), q = tw.lngLatToPack(b[0], b[1]);
-    const r = await c.edit({ op: 'route', from: { kind: 'free', x: p.x, y: p.y, level }, to: { kind: 'free', x: q.x, y: q.y, level }, pis: [], single: false });
+    const r = await c.edit({ op: 'route', from: { kind: 'free', x: p.x, y: p.y, level }, to: { kind: 'free', x: q.x, y: q.y, level }, pis: [], tracks: 2 });
     if (!r.ok) return { error: r.issues.join(', ') };
     const mine = () => tw.world.value.edges.filter((e) => !before.has(e.id));
     let last = -1;
@@ -103,7 +103,7 @@ try {
     const cost = es.reduce((s, e) => s + e.cost, 0) / 1e6, km = es.reduce((s, e) => s + e.lengthM, 0) / 1000;
     // the quote's rows, seven numbers each, asked as the Build tab asks (T-1171)
     const quoted = await tw.client.query({ what: 'blueprintQuote' }), rows = [];
-    for (let i = 0; i + 6 < quoted.length; i += 7) if (quoted[i] === 0 && quoted[i + 4] > 0) rows.push([quoted[i + 4], Math.round(quoted[i + 6])]);
+    for (let i = 1; i + 6 < quoted.length; i += 7) if (quoted[i] === 0 && quoted[i + 4] > 0) rows.push([quoted[i + 4], Math.round(quoted[i + 6])]);
     return { perKm: cost / km, km, quote: tw.world.value.money.blueprintCost / 1e6, rows };
   }, [a, b, level]);
 

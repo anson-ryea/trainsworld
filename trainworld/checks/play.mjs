@@ -1,9 +1,9 @@
 // T-3666: a game kept open for probes. `start` opens it once in a headless Chrome of its own (a background
-// process, one per Vite port, its cores claimed from the ledger); each later command runs in that open game and
+// process, one per Vite port, claiming its core from the ledger only while it works, T-5048); each later command runs in that open game and
 // answers with one line of JSON in a few seconds, waiting on conditions, never fixed times.
 //
 //   node trainworld/checks/play.mjs start <city|file.save> --port 6195 [--cores 3] [--mode sandbox] [--run]
-//        [--query 'opened=all&x=1'] [--size 1400x900] [--touch] [--via panel] [--idle 30] [--timeout 100] [--base trainworld] (default on :8800, the production build)
+//        [--query 'opened=all&x=1'] [--size 1400x900] [--touch] [--phone] [--via panel] [--idle 30] [--timeout 100] [--base trainworld] (default on :8800, the production build)
 //   node trainworld/checks/play.mjs do '<calls>' [--timeout 60] [--full]      or  do --file probe.js
 //   node trainworld/checks/play.mjs sim <read> ['<json arg>']                  or  sim '<page expression>'
 //   node trainworld/checks/play.mjs edits <file.json>
@@ -17,13 +17,26 @@
 // cores). Past `--timeout` it says still loading, and the next command waits for the load. `--timeout` is at most
 // 170 s (a tool call is moved to the background at 180 s): a wait that times out is simply asked again. The game
 // stops by itself after `--idle` minutes unused (30).
+// Banners seen through start or reload are listed as knownInvariants. Later banners fail probes
+// and appear in invariants until the next reload. The first new place found later adds a
+// banner even for a cause seen at opening. Further places for that cause only raise its count.
 //
 // `do` runs JS in the open game; a lone expression is its answer, else end with `return`. In scope:
 //   act, see, state      the harness (lib/play.mjs, lib/actions.mjs): act.camera(lngLat, zoom), act.click(name),
-//                        act.press(lngLat), act.key(k), act.tool(...), drawTrack, placeStation, newLine, see.panel(),
-//                        see.notes(), state.counts(), state.trips(), state.bubbles({ kind }), ...
+//                        act.press(p), act.hover(p), act.drag(a, b), act.key(k), act.tool(...) (1-16 tracks,
+//                        a point p is [lng, lat] or { edge, slot?, frac? }: the latter aimed by state.trackPoint on
+//                        the drawn track, clear of stations, the camera panned to it when off screen),
+//                        spacing, station kind/template/tracks, select/delete modes), drawTrack, drawCrossover,
+//                        placeStation, construct, newLine, pickTrack, pickSlot, addTrack, setDirection,
+//                        makeTracks, splitTrack, moveNode, editStops, setExactStops, addWaypoint, removeWaypoint,
+//                        addExactStop, platformEdge, stationUpgrade; see.panel(), see.blueprintBar(),
+//                        see.platformPicture(), see.upgrades(), see.exactStops(), see.tags(), see.feedback(),
+//                        see.notes(), state.counts(), state.edgesFrom(), state.lines(), state.snapTargets(),
+//                        state.trackPoint(), state.snapAt(), state.dragHandles(), state.bonks(), state.movePlan(),
+//                        state.picked(), state.trips(), state.bubbles({ kind }), ...
 //   wait.final()         the demand final, then state.trips(); after `edits` it waits for a solve newer than them
 //   wait.panel(text)     a panel shown (holding `text`);  wait.selection(kind)  a selection (of that kind)
+//   wait.blueprintBar()  the selection bar (.blueprint-bar) shown
 //   wait.bubbles({ kind, n })  demand bubbles drawn (each with its lngLat to press)
 //   wait.lines(n)        n lines or more;  wait.days(n)  the clock n game days on (it must run; ~90 s a day at speed 2)
 //   wait.until(get, ok)  any condition (`get` async, `ok` on its value)
@@ -50,6 +63,7 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pinSelf } from './cores.mjs';
 
 const ME = fileURLToPath(import.meta.url);
 const TREE = fileURLToPath(new URL('../../', import.meta.url)).replace(/[\\/]$/, '');
@@ -57,6 +71,9 @@ const DIR = join(tmpdir(), 'tw-play');
 const statePath = (port) => join(DIR, `${port}.json`);
 const logPath = (port) => join(DIR, `${port}.log`);
 const OUT_CAP = 3000;
+/** T-4375: `--phone`, an Android phone as the game sees one: its user agent (so `mobileDevice()` and the phone defaults
+ * apply), a pixel ratio of 3 and touch; the GPU stays this machine's */
+const PHONE = { deviceScaleFactor: 3, isMobile: true, userAgent: 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36' };
 const MAX_S = 170; // a tool call still running at 180 s is moved to the background
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
@@ -91,7 +108,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a.startsWith('--')) {
       const k = a.slice(2), next = argv[i + 1];
-      if (['run', 'touch', 'full', 'all'].includes(k)) opt[k] = true;
+      if (['run', 'touch', 'phone', 'full', 'all'].includes(k)) opt[k] = true;
       else { opt[k] = next; i++; }
     } else pos.push(a);
   }
@@ -162,7 +179,7 @@ async function start({ pos, opt }) {
   mkdirSync(DIR, { recursive: true });
   rmSync(statePath(port), { force: true });
   const fd = openSync(logPath(port), 'w');
-  const conf = { port, url, what, save, mode: opt.mode ?? null, run: !!opt.run, query: opt.query ?? '', size: opt.size ?? null, touch: !!opt.touch, via: opt.via ?? 'post', idle: Number(opt.idle ?? 30) };
+  const conf = { port, url, what, save, mode: opt.mode ?? null, run: !!opt.run, query: opt.query ?? '', size: opt.size ?? (opt.phone ? '412x915' : null), touch: !!opt.touch || !!opt.phone, phone: !!opt.phone, via: opt.via ?? 'post', idle: Number(opt.idle ?? 30) };
   const env = { ...process.env };
   if (opt.cores) env.TW_CORES_WANT = String(opt.cores);
   // cwd outside the tree, so the open game never holds a tree a landing wants to remove
@@ -172,12 +189,21 @@ async function start({ pos, opt }) {
   for (;;) {
     const s = readState(port);
     if (s?.phase === 'ready' || s?.phase === 'failed') {
-      if (s.phase === 'failed') { console.log(`failed: ${s.error}\n${tail(logPath(port))}`); process.exit(1); }
+      if (s.phase === 'failed') {
+        console.log(`failed: ${s.error}\n${tail(logPath(port))}`);
+        await call(s, 'stop', {}, 20);
+        process.exit(1);
+      }
       console.log(`ready: ${s.what} on :${port} in ${s.loadS} s; ${s.cores} cores, pid ${s.pid}, log ${s.log}`);
+      for (const text of s.knownInvariants) console.log(`known invariant: ${text}`);
       return;
     }
     if (!alive(child.pid)) { console.log(`failed: the game process ended\n${tail(logPath(port))}`); process.exit(1); }
-    if (Date.now() - t0 > limit) { console.log(`still loading after ${Math.round((Date.now() - t0) / 1000)} s (pid ${child.pid}); the next play command waits for it`); return; }
+    if (Date.now() - t0 > limit) {
+      const last = tail(logPath(port), 3).replace(/\s+/g, ' ').trim();
+      console.log(`still loading after ${Math.round((Date.now() - t0) / 1000)} s (pid ${child.pid}, phase ${s?.phase ?? 'starting'}${last ? `; log: ${last.slice(-180)}` : ''}); the next play command waits for it`);
+      return;
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
 }
@@ -244,6 +270,10 @@ async function serve(conf) {
   const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
   save({});
 
+  // T-5048: the core is claimed while a command runs, the clock runs or the demand is being calculated, and given back
+  // after 8 quiet seconds. Chrome stays pinned to its core either way; idle, it uses none.
+  const plan = corePlan({ lazy: true }), lease = plan?.lease ?? null;
+  let inFlight = 0, quietSince = 0, ticking = false;
   let gamesOf = null, g = null, lastErr = 0, lastUsed = Date.now(), busy = null, loaded, editedAfter = null;
   const ready = new Promise((r) => { loaded = r; });
   const [w, h] = (conf.size ?? '1400x900').split('x').map(Number);
@@ -251,20 +281,23 @@ async function serve(conf) {
   async function open(what, savePath) {
     const t0 = Date.now();
     const city = savePath ? null : what;
-    g = await gamesOf.open({ url: conf.url, city, save: savePath, saveVia: conf.via, mode: conf.mode, paused: !conf.run, query: conf.query });
+    g = await gamesOf.open({ url: conf.url, city, save: savePath, saveVia: conf.via, mode: conf.mode, paused: !conf.run, query: conf.query, failOnInvariant: false });
     lastErr = 0;
     g.page.on('crash', () => { log('page crashed'); shutdown(1); });
+    save({ what, knownInvariants: await g.checkInvariants() });
+    conf.save = savePath;
     const loadS = Math.round((Date.now() - t0) / 100) / 10;
     log(`opened ${what} in ${loadS} s`);
     return loadS;
   }
 
-  let stopping = false;
+  let stopping = false, closing;
+  const closeBrowser = () => closing ??= gamesOf?.close().catch((e) => log('close:', e.message));
   async function shutdown(code = 0) {
     if (stopping) return;
     stopping = true;
     log('stopping');
-    try { await gamesOf?.close(); } catch (e) { log('close:', e.message); }
+    await closeBrowser();
     rmSync(statePath(conf.port), { force: true });
     process.exit(code);
   }
@@ -283,6 +316,7 @@ async function serve(conf) {
       if (what === 'stop') { reply({ ok: true }); setTimeout(() => shutdown(0), 50); return; }
       const t0 = Date.now(), deadline = t0 + (body.timeout ?? 60) * 1000;
       try { await Promise.race([ready, timeoutAt(deadline, 'the game to load')]); } catch (e) { return reply({ ok: false, ms: Date.now() - t0, error: e.message }); }
+      if (state.phase === 'failed') return reply({ ok: false, ms: Date.now() - t0, error: state.error });
       // one call at a time: a later one waits for the earlier to end
       while (busy) {
         if (Date.now() > deadline) return reply({ ok: false, ms: Date.now() - t0, error: `busy: a ${busy.what} call started ${Math.round((Date.now() - busy.at) / 1000)} s ago is still running` });
@@ -293,18 +327,40 @@ async function serve(conf) {
       busy = mine;
       let out;
       try {
-        const run = handle(what, body, deadline);
+        const run = (async () => {
+          inFlight++;
+          try {
+            if (lease) await Promise.race([lease.take(), timeoutAt(deadline, 'a free core from the ledger')]);
+            return await handle(what, body, deadline);
+          } finally { inFlight--; }
+        })();
         // a body still running at its timeout keeps the game for 10 s more at most
         run.finally(() => { if (busy === mine) { busy = null; done(); } }).catch(() => {});
         setTimeout(() => { if (busy === mine) { log(`${what}: still running 10 s past its timeout; the next call goes ahead`); busy = null; done(); } }, deadline - Date.now() + 10000);
         out = { ok: true, ms: 0, result: await Promise.race([run, timeoutAt(deadline, `the ${what} call (its --timeout)`)]) };
       } catch (e) {
         out = { ok: false, ms: 0, error: String(e?.message ?? e).split('\n').slice(0, 3).join(' ') };
-        try { out.notes = (await g.see.notes()).map((n) => n.text); out.status = await g.see.status(); } catch {}
+        try {
+          out.notes = (await g.see.notes()).map((n) => n.text);
+          const tags = await g.see.tags();
+          if (tags.length) out.tags = tags.map((t) => (t.bad ? '[bad] ' : '') + t.text);
+          const lastSound = (await g.state.bonks()).last;
+          if (lastSound) out.lastSound = lastSound;
+          out.status = await g.see.status();
+        } catch {}
       }
       out.ms = Date.now() - t0;
       const errs = g?.pageErrors() ?? [];
       if (errs.length > lastErr) { out.pageErrors = errs.slice(lastErr).map((s) => s.slice(0, 300)); lastErr = errs.length; }
+      const { knownInvariants } = state;
+      if (knownInvariants.length) out.knownInvariants = knownInvariants;
+      // lib/play appends each distinct banner once, so the load snapshot stays a prefix.
+      const inv = what === 'reload' ? [] : (await g.checkInvariants()).slice(knownInvariants.length);
+      if (inv.length) {
+        const msg = `red invariant banner (${inv.length}): ${inv.join(' | ')}`;
+        const { ok: _ok, error: prevErr, ...rest } = out;
+        out = { ok: false, error: prevErr ? `${prevErr}; ${msg}` : msg, invariants: inv, ...rest };
+      }
       reply(out);
     });
   });
@@ -332,7 +388,6 @@ async function serve(conf) {
       const target = body.what ?? state.what, savePath = body.what ? body.save : conf.save;
       await g.close().catch(() => {});
       const loadS = await open(target, savePath);
-      conf.save = savePath; save({ what: target });
       return { reopened: target, loadS };
     }
     throw new Error(`unknown call ${what}`);
@@ -351,6 +406,7 @@ async function serve(conf) {
     const wait = {
       final: async (o = {}) => { const t = await g.waitDemand({ polling: 250, after: editedAfter, ...o, timeout: left(o.timeout) }).then(() => g.state.trips()); if (editedAfter !== null && t.version > editedAfter) editedAfter = null; return t; },
       panel: (text = null) => until(() => g.see.panel(), (p) => !!p?.text && (!text || p.text.includes(text)), { what: `a panel${text ? ` with "${text}"` : ''}` }),
+      blueprintBar: () => until(() => g.see.blueprintBar(), Boolean, { what: 'the selection bar' }),
       selection: (kind = null) => until(() => g.state.selection(), (s) => !!s && (!kind || s.kind === kind), { what: `a selection${kind ? ` of kind ${kind}` : ''}` }),
       lines: (n) => until(() => g.state.counts(), (c) => c.lines >= n, { what: `${n} lines` }),
       bubbles: (o = {}) => until(() => g.state.bubbles(o), (b) => b.length >= (o.n ?? 1), { what: 'demand bubbles drawn', every: 300 }),
@@ -376,27 +432,49 @@ async function serve(conf) {
   }
 
 
+  async function tick() {
+    if (ticking || stopping) return;
+    ticking = true;
+    try {
+      const working = inFlight > 0 || await g.page.evaluate(PAGE_BUSY).catch(() => true);
+      if (working) { quietSince = 0; if (!lease.held) lease.take().catch(() => {}); }
+      else if (lease.held) { quietSince ||= Date.now(); if (Date.now() - quietSince > 8000) { lease.drop(); quietSince = 0; } }
+    } finally { ticking = false; }
+  }
+
   // stop after `idle` minutes unused, so a forgotten game does not hold its cores
   setInterval(() => { if (Date.now() - lastUsed > conf.idle * 60000) { log(`unused for ${conf.idle} min`); shutdown(0); } }, 30000).unref();
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK']) process.on(sig, () => shutdown(0));
 
   try {
     const t0 = Date.now();
-    gamesOf = await launchGames({ prefix: `tw-play-${conf.port}-`, size: [w || 1400, h || 900], touch: conf.touch });
-    const plan = corePlan();
-    save({ profile: gamesOf.chrome.profile, cores: plan?.n ?? null });
+    save({ phase: 'waiting-core' });
+    await lease?.take();
+    save({ phase: 'launching' });
+    gamesOf = await launchGames({ prefix: `tw-play-${conf.port}-`, size: [w || 1400, h || 900], touch: conf.touch, ...(conf.phone ? PHONE : {}) });
+    save({ profile: gamesOf.chrome.profile, cores: plan?.n ?? null, phase: 'loading' });
     await open(conf.what, conf.save);
-    loaded();
     save({ phase: 'ready', loadS: Math.round((Date.now() - t0) / 100) / 10 });
+    loaded();
     lastUsed = Date.now();
+    if (lease) setInterval(tick, 2000).unref();
   } catch (e) {
     log('failed:', e.message);
-    for (const p of gamesOf?.chrome?.ctx?.pages?.() ?? []) log('page', p.url(), JSON.stringify(await p.evaluate(() => ({ tw: !!window.tw, world: !!window.tw?.world?.value, tools: !!window.tw?.tools, demand: !!window.twDemand?.client, lastLoad: window.tw?.client?.lastLoad ?? null, lines: window.tw?.world?.value?.save?.lines?.length })).catch((x) => x.message)));
+    // After start times out, the worker may only connect after the failure. Keep the control
+    // port available until stop or idle expiry, without holding Chrome or a core.
     save({ phase: 'failed', error: e.message.split('\n')[0] });
-    await gamesOf?.close().catch(() => {});
-    setTimeout(() => process.exit(1), 300);
+    loaded();
+    for (const p of gamesOf?.chrome?.ctx?.pages?.() ?? []) log('page', p.url(), JSON.stringify(await p.evaluate(() => ({ tw: !!window.tw, world: !!window.tw?.world?.value, tools: !!window.tw?.tools, demand: !!window.twDemand?.client, lastLoad: window.tw?.client?.lastLoad ?? null, lines: window.tw?.world?.value?.save?.lines?.length })).catch((x) => x.message)));
+    await closeBrowser();
+    lease?.drop();
   }
 }
+
+/** whether the page is working: the clock runs, or the demand is not final (the same test as demandFinal) */
+const PAGE_BUSY = () => {
+  const d = window.twDemand, v = d?.view?.();
+  return !v || !v.final || !!d.client?.waiting || !!window.tw?.clock?.running?.peek?.();
+};
 
 /** a page expression's value as JSON text: Maps as objects, Sets and typed arrays as arrays, long lists cut */
 const PAGE_EXPR = async (src) => {
@@ -437,8 +515,8 @@ const EDIT = async (item) => {
     // every step's refusal, named, so the first cause shows (a station on a crossing, then the line's path)
     const issues = [];
     const step = async (what, op) => { const a = await send(op); if (a?.ok === false) issues.push(`${what}: ${(a.issues ?? []).join(', ')}`); return a; };
-    await step('track 1', { op: 'route', from: free(pts[0]), to: free(pts[1]), pis: [], single: false });
-    for (let k = 2; k < pts.length; k++) await step(`track ${k}`, { op: 'route', from: { kind: 'node', node: mine(pts[k - 1]) }, to: free(pts[k]), pis: [], single: false });
+    await step('track 1', { op: 'route', from: free(pts[0]), to: free(pts[1]), pis: [], tracks: 2 });
+    for (let k = 2; k < pts.length; k++) await step(`track ${k}`, { op: 'route', from: { kind: 'node', node: mine(pts[k - 1]) }, to: free(pts[k]), pis: [], tracks: 2 });
     for (const [k, p] of pts.entries()) await step(`station ${k + 1}`, { op: 'addStation', at: { kind: 'node', node: mine(p) }, platform: 200, name: '' });
     await step('construct', { op: 'constructAll' });
     const r = await step('line', { op: 'addLine', stops: pts.map(mine), name: name ?? 'Check', colour: '#0a7d3b' });
@@ -454,7 +532,25 @@ const EDIT = async (item) => {
   throw new Error(`an edit wants "op", "line" or "across": ${JSON.stringify(item).slice(0, 100)}`);
 };
 
+/** Per-worker call cap: only when a worker run sets TW_PLAY_COUNT_FILE (gemini_agent/claude_agent --game), so manual runs and
+ * smoke.mjs are never counted. Counts the commands that use the open game (do, sim, edits, reload), before they wait on cores. */
+const SOFT_CAP = 3, HARD_CAP = 10;
+function capCheck(cmd, file) {
+  if (!file || !['do', 'sim', 'edits', 'reload'].includes(cmd)) return;
+  let n = 0;
+  try { n = parseInt(readFileSync(file, 'utf8'), 10) || 0; } catch {}
+  if (n >= HARD_CAP) {
+    console.log(JSON.stringify({ ok: false, error: `play.mjs cap reached (${HARD_CAP}/${HARD_CAP} calls in this worker run); stop probing and report` }));
+    process.exit(1);
+  }
+  n++;
+  writeFileSync(file, String(n));
+  if (n >= SOFT_CAP) console.error(`WARNING: play.mjs call ${n}/${HARD_CAP} in this worker run — stop looping probes; read code or use a unit test`);
+}
+
 const [cmd, ...rest] = process.argv.slice(2);
+capCheck(cmd, process.env.TW_PLAY_COUNT_FILE);
+if (cmd) pinSelf();
 if (cmd === 'serve') await serve(JSON.parse(rest[0]));
 else if (cmd === 'start') await start(parseArgs(rest));
 else if (['do', 'sim', 'edits', 'reload', 'status', 'stop'].includes(cmd)) await client(cmd, parseArgs(rest));

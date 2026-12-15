@@ -15,7 +15,7 @@
 //    the joint keeps both pieces at 300 or more.
 // Screenshots to artifacts/trainworld/t1898/. One PASS or FAIL line each.
 import { mkdir, readFile } from 'node:fs/promises';
-import { launchChrome, GL, ARTIFACTS, REAL_SAVE, importSave } from './lib.mjs';
+import { GAME_NAVIGATION, launchChrome, GL, ARTIFACTS, REAL_SAVE, importSave, dismissLoadDialogs } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6190/';
 const OUT = `${ARTIFACTS}t1898/`;
@@ -29,7 +29,7 @@ const report = (ok, what, detail = '') => {
 try {
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log('pageerror', e.message));
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.client, undefined, { timeout: 180000 });
   await page.waitForTimeout(1500);
   await importSave(page, await readFile(REAL_SAVE));
@@ -39,6 +39,7 @@ try {
   report(lines === 109, 'the real save is loaded', `${lines} lines`);
   // the loading card sits over the map's middle until the city is in
   await page.waitForFunction(() => ![...document.querySelectorAll('.loading-card')].some((e) => e.offsetParent), undefined, { timeout: 300000 }).catch(() => console.log('  (loading card still up)'));
+  await dismissLoadDialogs(page);
 
   const setTool = (t) => page.evaluate(async (t) => { (await import('/src/game/ui.ts')).tool.value = t; }, t);
   const jump = (lngLat, zoom) => page.evaluate(([c, z]) => window.tw.map.jumpTo({ center: c, zoom: z }), [lngLat, zoom]);
@@ -48,11 +49,11 @@ try {
   const packPerPx = () => page.evaluate(() => { const m = window.tw.map, c = m.getCenter(), a = m.project(c), b = m.unproject([a.x + 100, a.y]), p = window.tw.lngLatToPack(c.lng, c.lat), q = window.tw.lngLatToPack(b.lng, b.lat); return Math.hypot(q.x - p.x, q.y - p.y) / 100; });
   const notice = () => page.evaluate(async () => (await import('/src/game/world.ts')).notice.value?.text ?? '');
   const edgePis = (edge) => page.evaluate(async (edge) => Array.from(await (await import('/src/workers/clockClient.ts')).queryClock({ what: 'edgePis', edge })), edge);
-  // the slowest curve of an edge, km/h (edge_pis: flag, then x, y, set radius, level, radius used, km/h, middle x, y)
+  // the slowest curve of an edge, km/h (edge_pis: flag, then x, y, set radius, level, radius used, km/h, middle x, y, square x, y)
   const slowest = async (edge) => {
     const d = await edgePis(edge);
     let kmh = Infinity, r = 0, set = 0;
-    for (let k = 1; k + 8 <= d.length; k += 8) if (d[k + 4] > 0 && d[k + 5] < kmh) [kmh, r, set] = [d[k + 5], d[k + 4], d[k + 2]];
+    for (let k = 1; k + 10 <= d.length; k += 10) if (d[k + 4] > 0 && d[k + 5] < kmh) [kmh, r, set] = [d[k + 5], d[k + 4], d[k + 2]];
     return { kmh, r, set };
   };
   const drag = async (x, y, dx, dy, shot, release = true) => {
@@ -81,7 +82,7 @@ try {
       const o = tw.lngLatToPack(lng, lat);
       const pts = [0, 1, 2, 3].map((i) => ({ x: o.x + i * 500, y: o.y }));
       const before = ids();
-      let a = await c.edit({ op: 'route', from: { kind: 'free', ...pts[0], level: 0 }, to: { kind: 'free', ...pts[1], level: 0 }, pis: [], single: false });
+      let a = await c.edit({ op: 'route', from: { kind: 'free', ...pts[0], level: 0 }, to: { kind: 'free', ...pts[1], level: 0 }, pis: [], tracks: 2 });
       if (!a.ok) continue;
       const nodes = [];
       const e0 = tw.world.value.edges.find((e) => !before.has(e.id));
@@ -89,7 +90,7 @@ try {
       const run = [e0.id];
       for (const k of [2, 3]) {
         const b = ids();
-        a = await c.edit({ op: 'route', from: { kind: 'node', node: nodes.at(-1) }, to: { kind: 'free', ...pts[k], level: 0 }, pis: [], single: false });
+        a = await c.edit({ op: 'route', from: { kind: 'node', node: nodes.at(-1) }, to: { kind: 'free', ...pts[k], level: 0 }, pis: [], tracks: 2 });
         if (!a.ok) break;
         const e = tw.world.value.edges.find((x) => !b.has(x.id));
         run.push(e.id);
@@ -97,7 +98,7 @@ try {
       }
       if (run.length < 3) continue;
       const b = ids();
-      a = await c.edit({ op: 'route', from: { kind: 'free', x: o.x + 650, y: o.y + 200, level: 0 }, to: { kind: 'free', x: o.x + 850, y: o.y + 200, level: 0 }, pis: [], single: true });
+      a = await c.edit({ op: 'route', from: { kind: 'free', x: o.x + 650, y: o.y + 200, level: 0 }, to: { kind: 'free', x: o.x + 850, y: o.y + 200, level: 0 }, pis: [], tracks: 1 });
       if (!a.ok) continue;
       const single = newEdge(b);
       const se = tw.world.value.edges.find((e) => e.id === single);
@@ -193,12 +194,12 @@ try {
     const ids = () => new Set(tw.world.value.edges.map((e) => e.id));
     const q0 = { x: o.x - 2000, y: o.y - 2500 }, q1 = { x: o.x + 1000, y: o.y - 2500 };
     let b = ids();
-    let a = await c.edit({ op: 'route', from: { kind: 'free', ...q0, level: 0 }, to: { kind: 'free', ...q1, level: 0 }, pis: [], single: false, through: true, design: 320, hsr: true });
+    let a = await c.edit({ op: 'route', from: { kind: 'free', ...q0, level: 0 }, to: { kind: 'free', ...q1, level: 0 }, pis: [], tracks: 2, through: true, design: 320, hsr: true });
     if (!a.ok) return { err: 'straight ' + a.issues.join() };
     const straight = tw.world.value.edges.find((e) => !b.has(e.id)).id, joint = a.node;
     b = ids();
     const off = 15 * Math.PI / 180;
-    a = await c.edit({ op: 'route', from: { kind: 'node', node: joint }, to: { kind: 'free', x: q1.x + 5000 * Math.cos(off), y: q1.y - 5000 * Math.sin(off), level: 0 }, pis: [], single: false, through: true, design: 320, hsr: true });
+    a = await c.edit({ op: 'route', from: { kind: 'node', node: joint }, to: { kind: 'free', x: q1.x + 5000 * Math.cos(off), y: q1.y - 5000 * Math.sin(off), level: 0 }, pis: [], tracks: 2, through: true, design: 320, hsr: true });
     if (!a.ok) return { err: 'curve ' + a.issues.join() };
     const curve = tw.world.value.edges.find((e) => !b.has(e.id)).id;
     return { straight, curve, joint };
@@ -227,7 +228,8 @@ try {
     report(ok(s.kmh), `the curve's corner dragged ${px} px ${name}: ${px === 40 ? 'slows only as far as its legs need' : 'keeps the curve fast'}`, `${s.kmh.toFixed(0)} km/h, radius ${s.r.toFixed(0)} m (set ${s.set.toFixed(0)})`);
     await undo();
   }
-  await page.evaluate(async () => { (await import('/src/game/ui.ts')).selection.value = null; });
+  await page.evaluate(async (e) => { (await import('/src/game/ui.ts')).selection.value = { kind: 'track', edge: e }; }, hs.straight);
+  await page.waitForTimeout(800);
   {
     const j = await screenOf(await nodeAt(hs.joint));
     await drag(j.x, j.y, 0, 15, 'hsr-joint.png');

@@ -28,8 +28,14 @@ import time
 import unicodedata
 
 import requests
-from shapely import contains_xy, make_valid, prepare
+from shapely import contains_xy, get_parts, make_valid, prepare
+from shapely.errors import TopologicalError
 from shapely.geometry import shape
+from shapely.ops import polylabel
+
+import hangul
+import row_caches
+import shared_lock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW = os.path.join(ROOT, "data", "raw")
@@ -45,7 +51,15 @@ KINDS = ["city", "town", "borough", "suburb", "quarter", "village", "neighbourho
 OTHER_NAMES = ["alt_name", "short_name", "old_name", "official_name", "name:en"]
 DEDUP_M = 2000.0
 DROP = object()  # a twin meaning "another pack lists this place"
-LATIN_NAMES = ["name:en", "name:zh-Latn-pinyin", "name:zh_pinyin", "name:ja-Latn", "name:ko-Latn"]  # a city's "latin_names" (T-291)
+# A city's "latin_names" (T-291): the tags a Latin name is read from, each with the scripts a local name may have for it
+# to apply (T-4723: OSM puts a pinyin tag on a Hangul name, so Hamhung's districts showed Chinese readings). Han
+# alone is ambiguous between the three, so it keeps this order.
+HAN, HANGUL, KANA = re.compile("[㐀-䶿一-鿿]"), re.compile("[가-힣ᄀ-ᇿ]"), re.compile("[぀-ヿ]")
+LATIN_NAMES = {"name:en": lambda n: True,
+               "name:zh-Latn-pinyin": lambda n: HAN.search(n) and not (HANGUL.search(n) or KANA.search(n)),
+               "name:zh_pinyin": lambda n: HAN.search(n) and not (HANGUL.search(n) or KANA.search(n)),
+               "name:ja-Latn": lambda n: (HAN.search(n) or KANA.search(n)) and not HANGUL.search(n),
+               "name:ko-Latn": lambda n: HANGUL.search(n) or HAN.search(n)}
 KANA_NAMES = ["name:ja-Hira", "name:ja-Kana", "name:ja_kana"]  # readings for "kana_romaji" (T-420)
 
 
@@ -57,7 +71,7 @@ def query(bbox):
 
 
 def fetch(city, bbox):
-    path = os.path.join(RAW, f"osm_places_{city}.json")
+    path = os.path.join(RAW, row_caches.PLACES.format(city))
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
@@ -87,9 +101,27 @@ def fetch(city, bbox):
     raise SystemExit(f"{city}: Overpass failed")
 
 
+def area_centre(geom):
+    """An area's bounding box centre as Overpass's `out center` gives it, but a point inside the area when the box
+    centre falls outside it (a crescent or a coastal area: the box centre is in the sea or in another town; T-3661).
+    OSM outlines may be invalid (a ring crossing itself), which polylabel refuses, so they are repaired first."""
+    x0, y0, x1, y1 = geom.bounds
+    c = ((x0 + x1) / 2, (y0 + y1) / 2)
+    area = make_valid(geom)
+    if contains_xy(area, *c):
+        return c
+    # twice: make_valid can nest a MultiPolygon beside stray lines in a collection
+    part = max(get_parts(get_parts(area)), key=lambda g: g.area)
+    try:
+        p = polylabel(part, tolerance=0.0005)
+    except (TopologicalError, AttributeError):  # AttributeError: a ring with no area repairs to a line
+        p = part.representative_point()
+    return p.x, p.y
+
+
 def from_extract(extract, bbox):
     """The same elements from the Geofabrik extract's cached features (osm_features), an area at
-    its bounding box centre as Overpass's `out center` gives it."""
+    its bounding box centre as Overpass's `out center` gives it (`area_centre`)."""
     import osm_features
     s, w, n, e = bbox
     els = []
@@ -101,8 +133,8 @@ def from_extract(extract, bbox):
             if layer == "points":
                 els.append({"type": "node", "lon": r.geometry.x, "lat": r.geometry.y, "tags": tags})
             else:
-                x0, y0, x1, y1 = r.geometry.bounds
-                els.append({"type": "area", "center": {"lon": (x0 + x1) / 2, "lat": (y0 + y1) / 2}, "tags": tags,
+                lon, lat = area_centre(r.geometry)
+                els.append({"type": "area", "center": {"lon": lon, "lat": lat}, "tags": tags,
                             "geom": r.geometry})
     return {"elements": els}
 
@@ -179,14 +211,19 @@ def build(city, out_dir=None):
     import build_city
     cfg = build_city.CITIES.get(city, {})
     extract = None
-    if not os.path.exists(os.path.join(RAW, f"osm_places_{city}.json")):
+    if not os.path.exists(os.path.join(RAW, row_caches.PLACES.format(city))):
         extract = cfg.get("extract")
     latin = cfg.get("latin_names", False)
-    if callable(latin):  # a planned city decides from its units' OSM names (osm_units.latin_names, T-537)
+    undecided = callable(latin)
+    if undecided:  # a planned city decides from its units' OSM names (osm_units.latin_names, T-537)
         latin = latin()
     ja = __import__("japan") if cfg.get("kana_romaji") else None
     n_latin, name_src = 0, {}
     data = from_extract(extract, bbox) if extract else fetch(city, bbox)
+    if undecided and latin is None:  # T-4723: units without an OSM name (Sariwon's), so the places' own names decide
+        names = [(e.get("tags", {}).get("name") or "").strip() for e in data.get("elements", [])]
+        names = [n for n in names if n]
+        latin = sum(not all(not c.isalpha() or "LATIN" in unicodedata.name(c, "") for c in n) for n in names) > len(names) / 2
     source = f"OpenStreetMap contributors, ODbL (Geofabrik {__import__('osm_features').label(extract)})" if extract else "OpenStreetMap contributors, ODbL (Overpass)"
     rows, n_gap = [], 0
     # T-3623: an area holding a node of its own name is that node's place (Cairo's governorate-sized
@@ -221,8 +258,11 @@ def build(city, out_dir=None):
             pop = int(m.group(1).replace(",", ""))
         others = []
         if latin:  # T-291: a Latin name to show, the local one kept for search
-            src = next((k for k in LATIN_NAMES if (tags.get(k) or "").strip()), None)
+            src = next((k for k, fits in LATIN_NAMES.items() if (tags.get(k) or "").strip() and fits(name)), None)
             shown = tags[src].strip() if src else ""
+            if not shown and HANGUL.search(name):  # T-4723: Revised Romanization where OSM has no Latin name
+                shown = hangul.romanize(name)
+                src = "hangul" if shown else None
             if not shown and ja:  # T-420: romaji from the kana reading; T-426: else from a reading dictionary
                 src = next((k for k in KANA_NAMES if (tags.get(k) or "").strip()), None)
                 shown = (ja.kana_romaji(tags[src]) or "") if src else ""
@@ -290,7 +330,7 @@ def build(city, out_dir=None):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
-    os.replace(tmp, path)
+    shared_lock.replace_atomic(tmp, path)
     counts = {k: 0 for k in KINDS}
     for r in kept:
         counts[r["kind"]] += 1
@@ -307,7 +347,7 @@ def main():
     with open(REGISTRY, encoding="utf-8") as f:
         ids = [c["id"] for c in json.load(f)["cities"]]
     for i, city in enumerate(sys.argv[1:] or ids):
-        if i and not os.path.exists(os.path.join(RAW, f"osm_places_{city}.json")):
+        if i and not os.path.exists(os.path.join(RAW, row_caches.PLACES.format(city))):
             time.sleep(5)  # be gentle with the public Overpass between cities
         build(city)
 

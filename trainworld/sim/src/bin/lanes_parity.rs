@@ -7,7 +7,7 @@
 //!
 //! The track bytes are a save's network part (`checks/t3137-lanes-parity.mjs` cuts them out of
 //! the real save). `game` builds a small network of its own (flat and flying junctions, a
-//! flyover, single track two-way and one-way, quad with a crossover, a circle line, a flat
+//! flyover, single track two-way and one-way, quad, a circle line, a flat
 //! crossing, stations on single track) with
 //! right-hand running, `game-left` the same with left-hand. T-3297: `mirror-right` is that game
 //! without its quad track, `mirror-left` its mirror image with left-hand running, which must
@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 use trainworld_sim::track::capacity::junction_crosses;
 use trainworld_sim::track::wasm::TrackApi;
+use trainworld_sim::track::net::app_path;
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
@@ -50,7 +51,7 @@ fn end_at(a: &TrackApi, x: f64, y: f64) -> u32 {
 fn station_near(a: &TrackApi, x: f64, y: f64) -> u32 {
     let n = &a.world().net;
     (0..n.node_count() as u32)
-        .filter(|&k| n.node_ok(k) && n.node_platform[k as usize] > 0)
+        .filter(|&k| n.node_ok(k) && n.platform_len(k) > 0)
         .min_by(|&p, &q| {
             let d = |k: u32| (n.node_x[k as usize] - x).hypot(n.node_y[k as usize] - y);
             d(p).total_cmp(&d(q))
@@ -105,8 +106,7 @@ fn game(right_hand: bool, sx: f64, quad: bool) -> TrackApi {
             .unwrap();
         ok!(a, a.set_flying(fly, true), "flying");
     }
-    // quad track (its express pair swings out and back in) with a crossover between the pairs, and
-    // double track on from each end
+    // quad track (its express pair swings out and back in), and double track on from each end
     let mut express = None;
     if quad {
         ok!(a, a.add_route(&ends(free(x(0.0), -6000.0), free(x(6000.0), -6000.0)), &[], 4, false), "quad");
@@ -121,8 +121,6 @@ fn game(right_hand: bool, sx: f64, quad: bool) -> TrackApi {
             let n = &a.world().net;
             (0..n.node_count() as u32).find(|&k| n.node_ok(k) && (n.node_x[k as usize] - x(3000.0)).abs() < 1.0 && (n.node_y[k as usize] + 6000.0).abs() > 1.0 && (n.node_y[k as usize] + 6000.0).abs() < 30.0).unwrap()
         });
-        let r = a.add_crossover(edge_at(&a, x(2200.0), -6000.0), x(2200.0), -6000.0);
-        ok!(a, r, "crossover");
     }
     // a loop: a straight, then a route from its east end round to its west end
     ok!(a, a.add_route(&ends(free(x(0.0), -10000.0), free(x(4000.0), -10000.0)), &[], 2, false), "loop straight");
@@ -207,16 +205,20 @@ fn fingerprint(a: &mut TrackApi) -> (String, Vec<(String, f64)>) {
 
     s += "## paths\n";
     for &l in &lines {
-        writeln!(s, "{l} stops {:?} path {:?} back {:?} broken {}", net.line_stops(l), net.line_path(l), a.line_back_path(l), net.line_broken[l as usize]).unwrap();
+        writeln!(s, "{l} stops {:?} path {:?} back {:?} broken {}", net.line_stops(l), app_path(net.line_path(l)), a.line_back_path(l), net.line_broken[l as usize]).unwrap();
     }
     s += "## reroute\n";
     let t = Instant::now();
     for &l in &rail {
-        writeln!(s, "{l} {:?}", net.route(net.line_stops(l), net.line_ones(l))).unwrap();
+        let routed = net
+            .line_data(l)
+            .and_then(|d| trainworld_sim::track::net::CycleInput::route(net, l, &d))
+            .map(|[p, _]| app_path(&p));
+        writeln!(s, "{l} {routed:?}").unwrap();
     }
     times.push(("reroute every rail line".into(), ms(t)));
     s += "## pairs\n";
-    let stations: Vec<u32> = (0..net.node_count() as u32).filter(|&n| net.node_ok(n) && net.node_platform[n as usize] > 0).collect();
+    let stations: Vec<u32> = (0..net.node_count() as u32).filter(|&n| net.node_ok(n) && net.platform_len(n) > 0).collect();
     let t = Instant::now();
     let pairs = stations.len().min(600);
     for i in 0..pairs {
@@ -224,10 +226,10 @@ fn fingerprint(a: &mut TrackApi) -> (String, Vec<(String, f64)>) {
         if p == q {
             continue;
         }
-        let arrived = [None, Some(0u8), Some(1u8)][i % 3];
-        writeln!(s, "{p} {q} {arrived:?} {:?}", net.find_path(p, q, arrived)).unwrap();
+        let path = net.plain_cycle([&[p, q], &[q, p]], None, &[]).map(|cy| app_path(&cy.runs[0]));
+        writeln!(s, "{p} {q} {path:?}").unwrap();
     }
-    times.push((format!("find_path for {pairs} station pairs"), ms(t)));
+    times.push((format!("plain_cycle for {pairs} station pairs"), ms(t)));
     s += "## badges\n";
     let t = Instant::now();
     let badges: Vec<u32> = (0..net.node_count() as u32).filter(|&n| net.node_ok(n) && junction_crosses(net, n)).collect();
@@ -266,7 +268,26 @@ fn fingerprint(a: &mut TrackApi) -> (String, Vec<(String, f64)>) {
     for &l in &rail {
         writeln!(s, "{l} {:?}", a.passed_stations(l)).unwrap();
     }
+    // T-4032: the run tables trains are drawn and timed from (path entries as pieces, offsets, nodes, limits, each
+    // slot's profile), to the bit
+    s += "## runs\n";
+    let bits = |v: &mut dyn Iterator<Item = f64>| v.map(|x| format!("{:x}", x.to_bits())).collect::<Vec<_>>().join(",");
+    for &l in &rail {
+        let ls = &w.svc.lines[l as usize];
+        for (r, run) in ls.runs.iter().enumerate() {
+            writeln!(s, "{l} {r} segs {:?} nodes {:?} stops {:?} turn {:?} pass {:?} ends {:?}", run_entries(net, run), run.nodes, run.stop_idx, run.turn, run.pass, run.ends).unwrap();
+            writeln!(s, "  off {} node_s {} len {:x} limits {}", bits(&mut run.seg_off.iter().copied()), bits(&mut run.node_s.iter().copied()), run.len.to_bits(), bits(&mut run.limits.iter().flatten().copied())).unwrap();
+            for p in &run.prof {
+                writeln!(s, "  dur {:x} arr {} dep {}", p.duration.to_bits(), bits(&mut p.arr.iter().copied()), bits(&mut p.dep.iter().copied())).unwrap();
+            }
+        }
+    }
     (s, times)
+}
+
+/// A run's path entries as pieces (`edge << 1 | dir`), one per entry.
+fn run_entries(net: &trainworld_sim::track::net::Network, run: &trainworld_sim::track::service::Run) -> Vec<u32> {
+    app_path(&run.piece_path(net))
 }
 
 /// Median of `reps` timings of an edit and its undo: (edit ms, undo ms).
@@ -310,10 +331,28 @@ fn main() {
             a
         }
     };
+    // T-3953: `--resave <file>` saves what loaded (TWT7), writes those bytes to the file and fingerprints them loaded
+    // again, so a save converted from the old model is checked to decide everything as it did
+    if let Some(i) = args.iter().position(|x| x == "--resave") {
+        let bytes = a.save();
+        std::fs::write(&args[i + 1], &bytes).expect("write the save");
+        let mut b = TrackApi::new(-73.985, 40.758, true);
+        assert!(b.load(&bytes), "the save does not load again");
+        if !["game", "game-left", "mirror-right", "mirror-left"].contains(&src.as_str()) {
+            b.set_unlimited(true);
+        }
+        assert_eq!(b.save(), bytes, "the save writes back to other bytes");
+        a = b;
+    }
     let load = ms(t);
     let (fp, times) = fingerprint(&mut a);
     std::fs::write(out, &fp).expect("write fingerprint");
     eprintln!("load or build {load:.1} ms");
+    // T-3954: the lines keeping a routed return run (`Network::line_back`)
+    let net = &a.world().net;
+    let kept = net.line_back.iter().filter(|b| b.is_some()).count();
+    let running = (0..net.line_count() as u32).filter(|&l| net.line_back[l as usize].is_some() && net.check_line(l).is_ok()).count();
+    eprintln!("kept returns {kept}, {running} running");
     for (what, t) in times {
         eprintln!("{what} {t:.1} ms");
     }
@@ -327,9 +366,31 @@ fn main() {
         if let Some((d, u)) = time_edit(&mut a, 5, &|a| a.add_station(2, e, x, y, 100, "Timing".into())) {
             eprintln!("station split into edge {e}: edit {d:.1} ms, undo {u:.1} ms");
         }
+        // T-4035 (08 R8): the same station as an anchor, its platforms on the piece's tracks, the piece left whole
+        let anchor = |a: &mut TrackApi| {
+            use trainworld_sim::track::net::{NodeData, PlatformAt, StationData, Where};
+            use trainworld_sim::track::world::Op;
+            let net = &a.world().net;
+            let (m, s) = (net.node_count() as u32, net.edge_len[e as usize] / 2.0);
+            let keys: Vec<u8> = net.edge_recs[e as usize].recs().iter().map(|r| r.key).take(2).collect();
+            let at: Vec<PlatformAt> = keys.iter().map(|&key| PlatformAt::On { piece: e, key, along: Where::Mid(s), face: 0 }).collect();
+            let one = if keys.len() == 1 { 1 } else { 0 };
+            let st = StationData { platform: 100, name: "Timing".into(), named: false, built: false, off: false, upgrades: 0, berth: None, day: 0, one, fare: 0, own: String::new(), road: None, at: at.into(), id: None };
+            a.run_op(Op::Batch(vec![Op::Node { id: m, data: Some(NodeData { x, y, level: net.node_level[net.edge_a[e as usize] as usize], flying: false }) }, Op::Station { node: m, data: Some(st) }]))
+        };
+        if let Some((d, u)) = time_edit(&mut a, 5, &anchor) {
+            eprintln!("anchor station on edge {e}: edit {d:.1} ms, undo {u:.1} ms");
+        }
         if let Some((d, u)) = time_edit(&mut a, 5, &|a| a.add_route(&ends([2.0, e as f64, x, y, 0.0], free(bx, by)), &[], 2, false)) {
             eprintln!("double branch off edge {e}: edit {d:.1} ms, undo {u:.1} ms");
         }
+    }
+    // T-4032: those edits each undone leave every figure as it was
+    let (again, _) = fingerprint(&mut a);
+    let moved = fp.lines().zip(again.lines()).filter(|(x, y)| x != y).count() + fp.lines().count().abs_diff(again.lines().count());
+    eprintln!("after the timed edits and undos: {}", if moved == 0 { "fingerprint identical".to_string() } else { format!("{moved} lines differ") });
+    if moved != 0 {
+        std::fs::write(format!("{out}.undo"), &again).expect("write fingerprint");
     }
     // T-3948: a stop click (the line tool's `add_stop`) on the rail line with the most stops, at its middle stop taken
     // out first, so the click puts back a station the line passes

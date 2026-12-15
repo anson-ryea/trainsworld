@@ -9,7 +9,7 @@
 // SAVE=<file> CENTER=lng,lat ZOOM=z TAG=name: a save instead, the trains in that view counted.
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ARTIFACTS, launchChrome, collectErrors, importSave } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, launchChrome, collectErrors, importSave } from './lib.mjs';
 
 const OUT = join(ARTIFACTS, 't1965');
 await mkdir(OUT, { recursive: true });
@@ -29,7 +29,7 @@ try {
   const page = await chrome.ctx.newPage();
   await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', v: 2 })); } catch {} });
   collectErrors(page, errors);
-  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`);
+  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.client, undefined, { timeout: 180000 });
   if (SAVE) {
     await importSave(page, await readFile(SAVE));
@@ -41,8 +41,8 @@ try {
     const pause = (ms) => new Promise((d) => setTimeout(d, ms));
     const xy = PTS.map(([lng, lat]) => { const p = tw.lngLatToPack(lng, lat); return [p.x, p.y]; });
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p[0], n.y - p[1]); if (d < bd) { bd = d; best = n.id; } } return best; };
-    await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: -1 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: -1 }, pis: [], single: false });
-    for (let k = 2; k < xy.length; k++) { await pause(250); await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: -1 }, pis: [], single: false }); }
+    await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: -1 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: -1 }, pis: [], tracks: 2 });
+    for (let k = 2; k < xy.length; k++) { await pause(250); await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: -1 }, pis: [], tracks: 2 }); }
     await pause(400);
     for (const p of xy) { await c.edit({ op: 'addStation', at: { kind: 'node', node: near(p) }, platform: 200, name: '' }); await pause(150); }
     await c.edit({ op: 'constructAll' });
@@ -163,7 +163,7 @@ try {
       const at = tw.tripAt(n, r.trips[i * 2], r.trips[i * 2 + 1] + r.tripsEpoch + r.tripLag(i), t, r.tripEnds ? r.tripEnds[i] + r.tripsEpoch : -Infinity);
       if (!at) continue;
       n2++;
-      worst = Math.max(worst, Math.hypot(pos[i * 2] - at.x, pos[i * 2 + 1] - at.y));
+      worst = Math.max(worst, Math.hypot(pos[i * 2] - at.row[0], pos[i * 2 + 1] - at.row[1]));
     }
     return { n: n2, worst };
   });

@@ -14,6 +14,7 @@
 //! unscaled frames `g` is exactly 1 and every result is bit-identical to before.
 
 use super::frame::merc_k;
+pub use super::lv::Lv;
 use super::params::*;
 use std::f64::consts::PI;
 
@@ -48,11 +49,11 @@ pub struct Pi {
     pub x: f64,
     pub y: f64,
     pub radius: f64,
-    pub level: i8,
+    pub level: Lv,
 }
 
 impl Pi {
-    pub fn new(x: f64, y: f64, radius: f64, level: i8) -> Pi {
+    pub fn new(x: f64, y: f64, radius: f64, level: Lv) -> Pi {
         Pi { x, y, radius, level }
     }
     /// The same PI on the placement grid.
@@ -81,6 +82,11 @@ pub struct Piece {
     pub lat0: f64,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static POSITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Piece {
     /// Plane distance for a ground offset `ds` into the piece.
     #[inline]
@@ -107,6 +113,8 @@ impl Piece {
     /// Position and heading `ds` ground metres into the piece.
     #[inline]
     pub fn at(&self, ds: f64) -> (f64, f64, f64) {
+        #[cfg(test)]
+        POSITIONS.set(POSITIONS.get() + 1);
         self.at_plane(self.plane_d(ds))
     }
     /// Position and heading `d` plane metres into the piece.
@@ -130,13 +138,17 @@ impl Piece {
             1.0 / self.k.abs()
         }
     }
-    /// Radius on the ground (speed, display, saving).
+    /// Mean ground radius for speed and display.
     pub fn ground_radius(&self) -> f64 {
         if self.g == 1.0 {
             self.radius()
         } else {
             self.radius() / self.g
         }
+    }
+    /// A stored radius must use the scale at the cut arc's middle, where fit_capped reads it.
+    pub fn scale_mid(&self, ds0: f64, ds1: f64, scaled: bool) -> f64 {
+        if scaled { merc_k(self.at((ds0 + ds1) / 2.0).1) } else { 1.0 }
     }
     /// How far an arc turns the track, rad (0 on a straight).
     pub fn turn(&self) -> f64 {
@@ -195,6 +207,23 @@ pub fn curve_speed(radius: f64) -> f64 {
     (A_LAT * radius).sqrt().min(V_TOP)
 }
 
+/// T-3974, T-3976: the radius of an S of two equal curves moving a track `d` m sideways over `l` m: (l^2 + d^2) / 4d.
+pub fn s_radius(l: f64, d: f64) -> f64 {
+    (l * l + d * d) / (4.0 * d)
+}
+
+/// T-3976: the length of the S `s_radius` describes that moving a track `d` m sideways allows `v` m/s.
+pub fn s_len(d: f64, v: f64) -> f64 {
+    let r = v * v / A_LAT;
+    (4.0 * d * r - d * d).max(0.0).sqrt()
+}
+
+/// T-4940: the speed an S `l` m long moving a track `d` m sideways allows, m/s: `s_len` the other way round (not capped
+/// at the top speed, as `curve_speed` is).
+pub fn s_speed(l: f64, d: f64) -> f64 {
+    (A_LAT * s_radius(l, d)).sqrt()
+}
+
 /// Wrap an angle to (-pi, pi].
 pub fn wrap(a: f64) -> f64 {
     let mut a = a % (2.0 * PI);
@@ -214,8 +243,8 @@ pub enum GeomIssue {
     Reversal(usize),
     /// The arc at this vertex is under the minimum radius.
     RadiusTooSmall(usize),
-    /// The ramp on this leg is longer than the leg.
-    RampTooShort(usize),
+    /// The ramp on this leg is longer than the leg (leg index, shortest ramp per level in m).
+    RampTooShort(usize, u16),
     /// A vertex level outside -3..+3.
     LevelRange(usize),
 }
@@ -266,7 +295,7 @@ pub fn fit_capped(v: &[Pi], scaled: bool, cap: f64) -> Fit {
         return f;
     }
     for (i, p) in v.iter().enumerate() {
-        if p.level < MIN_LEVEL || p.level > MAX_LEVEL {
+        if p.level < Lv::MIN || p.level > Lv::MAX {
             f.issues.push(GeomIssue::LevelRange(i));
         }
     }
@@ -285,6 +314,12 @@ pub fn fit_capped(v: &[Pi], scaled: bool, cap: f64) -> Fit {
     let mut delta = vec![0.0; n];
     // Plane radius at each vertex (f.radius holds the ground one).
     let mut rp = vec![0.0; n];
+    // The arc midpoint lies inside the corner along the bisector, even when a leg limits the radius.
+    let mid_dy = |i: usize, d: f64| {
+        let (bx, by) = (leg_th[i].cos() - leg_th[i - 1].cos(), leg_th[i].sin() - leg_th[i - 1].sin());
+        let ey = by / bx.hypot(by);
+        (1.0 / (d.abs() / 2.0).cos() - 1.0) * ey
+    };
     // the scale each vertex's radius was taken at
     let mut ks = vec![1.0; n];
     if !zero {
@@ -306,11 +341,9 @@ pub fn fit_capped(v: &[Pi], scaled: bool, cap: f64) -> Fit {
                 // The scale where the arc is, not at the PI: its middle lies `r (sec(d/2) - 1)`
                 // inside the corner, a kilometre or more on a wide turn (0.02% of k per km at
                 // London). Two rounds settle it.
-                let (bx, by) = (leg_th[i].cos() - leg_th[i - 1].cos(), leg_th[i].sin() - leg_th[i - 1].sin());
-                let ey = by / bx.hypot(by);
+                let dy = mid_dy(i, d);
                 for _ in 0..2 {
-                    let e = pick(k) * (1.0 / (d.abs() / 2.0).cos() - 1.0);
-                    k = merc_k(v[i].y + e * ey);
+                    k = merc_k(v[i].y + pick(k) * dy);
                 }
             }
             let r = pick(k);
@@ -340,7 +373,10 @@ pub fn fit_capped(v: &[Pi], scaled: bool, cap: f64) -> Fit {
         for j in 1..n - 1 {
             if f.tangent[j] < t0[j] {
                 rp[j] = f.tangent[j] / (delta[j].abs() / 2.0).tan();
-                f.radius[j] = if scaled { rp[j] / ks[j] } else { rp[j] };
+                if scaled {
+                    ks[j] = merc_k(v[j].y + rp[j] * mid_dy(j, delta[j]));
+                }
+                f.radius[j] = rp[j] / ks[j];
                 f.clamped.push(j);
             }
             if delta[j] != 0.0 && rp[j] < (MIN_RADIUS - 1e-6) * ks[j] {
@@ -601,6 +637,37 @@ pub fn limits(pieces: &[Piece], vert: &[[f64; 2]], old: bool, cap: f64) -> Vec<L
     out
 }
 
+/// T-4940: `lims` held to the speed of each stretch `(from, to, m/s)` of `slow` where it is lower: the limits of one
+/// track of a piece whose station's S run on it (`Network::track_limits`). A limit no stretch lowers is kept as it is.
+pub fn cap_limits(lims: &[Limit], slow: &[(f64, f64, f64)]) -> Vec<Limit> {
+    let mut out = Vec::with_capacity(lims.len() + 2 * slow.len());
+    for l in lims {
+        let mut cuts = vec![l.s0, l.s1];
+        for &(a, b, v) in slow {
+            if v < l.v && b > l.s0 && a < l.s1 {
+                cuts.extend([a.max(l.s0), b.min(l.s1)]);
+            }
+        }
+        if cuts.len() == 2 {
+            out.push(*l);
+            continue;
+        }
+        cuts.sort_by(f64::total_cmp);
+        let first = out.len();
+        for w in cuts.windows(2).filter(|w| w[1] - w[0] > 1e-9) {
+            let m = (w[0] + w[1]) / 2.0;
+            let v = slow.iter().filter(|x| x.0 <= m && m < x.1).map(|x| x.2).fold(l.v, f64::min);
+            let ramp = l.ramp && v >= l.v;
+            if out.len() > first && out.last().is_some_and(|p| p.v == v && p.ramp == ramp) {
+                out.last_mut().unwrap().s1 = w[1];
+            } else {
+                out.push(Limit { s0: w[0], s1: w[1], v, ramp, piece: l.piece });
+            }
+        }
+    }
+    out
+}
+
 /// The time to run an alignment at its limits (`limits`), s: piece by piece as before T-3027,
 /// plus what its slower ramps add, so track with none is timed to the bit as it was.
 pub fn run_time(pieces: &[Piece], vert: &[[f64; 2]], old: bool, cap: f64) -> f64 {
@@ -622,7 +689,7 @@ pub fn run_time(pieces: &[Piece], vert: &[[f64; 2]], old: bool, cap: f64) -> f64
 /// have, down to the floor (T-3027: steeper and slower); shorter still is `RampTooShort`.
 fn vertical(v: &[Pi], vs: &[f64], issues: &mut Vec<GeomIssue>) -> Vec<[f64; 2]> {
     let n = v.len();
-    let z = |i: usize| v[i].level as f64 * LEVEL_H;
+    let z = |i: usize| v[i].level.m();
     let mut pts = vec![[0.0, z(0)]];
     let mut prev_end = vs[0];
     let rs = ramps();
@@ -630,7 +697,7 @@ fn vertical(v: &[Pi], vs: &[f64], issues: &mut Vec<GeomIssue>) -> Vec<[f64; 2]> 
         if v[k].level == v[k + 1].level {
             continue;
         }
-        let dl = (v[k + 1].level as f64 - v[k].level as f64).abs();
+        let dl = v[k + 1].level.diff(v[k].level);
         let r = rs.per_level * dl;
         let c = (vs[k] + vs[k + 1]) / 2.0;
         let (mut a, mut b) = (c - r / 2.0, c + r / 2.0);
@@ -644,7 +711,7 @@ fn vertical(v: &[Pi], vs: &[f64], issues: &mut Vec<GeomIssue>) -> Vec<[f64; 2]> 
             } else if w1 - w0 >= rs.floor * dl - 1e-6 {
                 (a, b) = (w0, w1);
             } else {
-                issues.push(GeomIssue::RampTooShort(k));
+                issues.push(GeomIssue::RampTooShort(k, rs.floor.round() as u16));
                 a = a.max(vs[k]);
                 b = b.min(vs[k + 1]).max(a);
             }
@@ -694,6 +761,27 @@ pub fn same_profile(a: &[[f64; 2]], b: &[[f64; 2]], tol: f64) -> bool {
         && ra.iter().zip(&rb).all(|(p, q)| (p[0] - q[0]).abs() < tol && (p[1] - q[1]).abs() < tol && (p[2] - q[2]).abs() < 1e-6 && (p[3] - q[3]).abs() < 1e-6)
 }
 
+/// T-4754: track too near the ground over water at chainage `s`: under half a level anywhere (a ramp's lower half),
+/// under a whole level where flat, so a flat 0.4 or 0.6 is refused as level 0 always was.
+pub fn low_over_water(vert: &[[f64; 2]], s: f64) -> bool {
+    let h = height_at(vert, s).abs();
+    h < LEVEL_H / 2.0 || h < LEVEL_H - 0.01 && !on_ramp(vert, s, s)
+}
+
+/// First chainage in `wet` where `vert` is too near the ground over water, in steps of `WATER_STEP / 2.0`.
+pub fn low_wet(vert: &[[f64; 2]], wet: &[[f64; 2]]) -> Option<f64> {
+    for w in wet {
+        let mut s = w[0];
+        while s <= w[1] {
+            if low_over_water(vert, s) {
+                return Some(s);
+            }
+            s += WATER_STEP / 2.0;
+        }
+    }
+    None
+}
+
 /// True if any part of `[s0, s1]` is on a ramp.
 pub fn on_ramp(vert: &[[f64; 2]], s0: f64, s1: f64) -> bool {
     vert.windows(2).any(|w| w[0][1] != w[1][1] && w[1][0] > s0 + 1e-6 && w[0][0] < s1 - 1e-6)
@@ -702,6 +790,28 @@ pub fn on_ramp(vert: &[[f64; 2]], s0: f64, s1: f64) -> bool {
 /// Index of the piece holding chainage `s`.
 pub fn piece_at(pieces: &[Piece], s: f64) -> usize {
     pieces.partition_point(|p| p.s0 <= s).saturating_sub(1).min(pieces.len().saturating_sub(1))
+}
+
+/// Points along an alignment for drawing: x, y, height triples; arcs within 5 cm, straights
+/// every 100 m (so ramps show), ramp ends included.
+pub(super) fn render_chainages(pieces: &[Piece], vert: &[[f64; 2]]) -> Vec<f64> {
+    let mut ss: Vec<f64> = vec![];
+    for p in pieces {
+        let step = if p.k == 0.0 { 100.0 } else { 50.0f64.min((8.0 * p.radius() * 0.05).sqrt()) };
+        let n = (p.len / step).ceil().max(1.0) as usize;
+        for j in 0..n {
+            ss.push(p.s0 + p.len * j as f64 / n as f64);
+        }
+    }
+    if let Some(p) = pieces.last() {
+        ss.push(p.s0 + p.len);
+    }
+    for v in vert {
+        ss.push(v[0]);
+    }
+    ss.sort_by(|a, b| a.total_cmp(b));
+    ss.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    ss
 }
 
 /// Position and heading at chainage `s` (clamped to the alignment).
@@ -760,12 +870,28 @@ pub fn sample(pieces: &[Piece], max_step: f64, chord_tol: f64, lateral: f64, out
     }
 }
 
+/// How far off the straight between its neighbours a joint may be and still be dropped when two pieces are joined
+/// under a platform, m (`unjoin_near`, and the old-save converter's `station_merge`).
+pub const JOINT_KINK_M: f64 = 1.0;
+
+/// Whether `j` lies between `p` and `q` within `JOINT_KINK_M` of the straight from one to the other.
+pub fn near_straight(p: Pi, j: Pi, q: Pi) -> bool {
+    let (dx, dy) = (q.x - p.x, q.y - p.y);
+    let l = dx.hypot(dy);
+    if l < 1.0 {
+        return false;
+    }
+    let (jx, jy) = (j.x - p.x, j.y - p.y);
+    let t = (jx * dx + jy * dy) / (l * l);
+    t > 0.0 && t < 1.0 && (jx * dy - jy * dx).abs() / l < JOINT_KINK_M
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn pi(x: f64, y: f64) -> Pi {
-        Pi::new(x, y, 0.0, 0)
+        Pi::new(x, y, 0.0, Lv::of(0))
     }
 
     #[test]
@@ -868,7 +994,7 @@ mod tests {
     #[test]
     fn ramps_are_centred_and_must_fit() {
         // 0 -> -2 over a 1000 m leg: a 400 m ramp from 300 to 700.
-        let v = [Pi::new(0.0, 0.0, 0.0, 0), Pi::new(1000.0, 0.0, 0.0, -2)];
+        let v = [Pi::new(0.0, 0.0, 0.0, Lv::of(0)), Pi::new(1000.0, 0.0, 0.0, Lv::of(-2))];
         let f = fit(&v);
         assert!(f.issues.is_empty());
         assert_eq!(height_at(&f.vert, 299.0), 0.0);
@@ -879,11 +1005,11 @@ mod tests {
         let r = fit(&[v[1], v[0]]);
         assert!((height_at(&r.vert, 1000.0 - 500.0) + 8.0).abs() < 1e-9);
         // 0 -> +3 needs 600 m.
-        let f = fit(&[Pi::new(0.0, 0.0, 0.0, 0), Pi::new(500.0, 0.0, 0.0, 3)]);
-        assert!(f.issues.contains(&GeomIssue::RampTooShort(0)));
+        let f = fit(&[Pi::new(0.0, 0.0, 0.0, Lv::of(0)), Pi::new(500.0, 0.0, 0.0, Lv::of(3))]);
+        assert!(f.issues.contains(&GeomIssue::RampTooShort(0, RAMP_PER_LEVEL as u16)));
         // T-1895: a 100 m leg from 0 to +1 between legs at those levels: the ramp spreads into them
         // about the leg's middle (450 to 650 m)
-        let p = |x: f64, l: i8| Pi::new(x, 0.0, 0.0, l);
+        let p = |x: f64, l: i8| Pi::new(x, 0.0, 0.0, Lv::of(l));
         let f = fit(&[p(0.0, 0), p(500.0, 0), p(600.0, 1), p(1200.0, 1)]);
         assert!(f.issues.is_empty(), "{:?}", f.issues);
         assert_eq!((height_at(&f.vert, 449.0), height_at(&f.vert, 651.0)), (0.0, 8.0));
@@ -894,7 +1020,7 @@ mod tests {
         assert_eq!((height_at(&f.vert, 0.0), height_at(&f.vert, 200.0)), (0.0, 8.0));
         // runs too short either side together are still too short
         let f = fit(&[p(0.0, 0), p(40.0, 0), p(140.0, 1), p(180.0, 1)]);
-        assert!(f.issues.contains(&GeomIssue::RampTooShort(1)));
+        assert!(f.issues.contains(&GeomIssue::RampTooShort(1, RAMP_PER_LEVEL as u16)));
     }
 
     /// T-3027: a ramp's length per level sets its speed (200 m 160 km/h, 400 m 320); where its legs
@@ -902,7 +1028,7 @@ mod tests {
     /// no limit.
     #[test]
     fn ramps_take_the_room_they_have_and_set_their_speed() {
-        let p = |x: f64, l: i8| Pi::new(x, 0.0, 0.0, l);
+        let p = |x: f64, l: i8| Pi::new(x, 0.0, 0.0, Lv::of(l));
         let kmh = |f: &Fit, old: bool, cap: f64| limits(&f.pieces, &f.vert, old, cap / 3.6).iter().map(|l| l.v * 3.6).fold(f64::INFINITY, f64::min);
         let hsr = Ramps::of(400, TrackKind::HighSpeed);
         // room for 400 m: 300 to 700, 320 km/h
@@ -916,14 +1042,17 @@ mod tests {
         assert!((kmh(&f, false, 320.0) - 200.0).abs() < 1e-9);
         let lims = limits(&f.pieces, &f.vert, false, 320.0 / 3.6);
         assert!(lims.len() == 1 && lims[0].ramp);
-        // 130 m is under rail's 160 m floor; tram track's 100 m floor takes it at 104 km/h, capped at its 80
-        let f = with_ramps(hsr, || fit(&[p(0.0, 0), p(130.0, 1)]));
-        assert!(f.issues.contains(&GeomIssue::RampTooShort(0)));
-        let f = with_ramps(Ramps::of(100, TrackKind::Tram), || fit(&[p(0.0, 0), p(130.0, 1)]));
+        // 119 m is under rail's 120 m floor; 120 m fits at 96 km/h; tram track's 80 m floor takes 80 m at 64 km/h and refuses 79 m
+        let f = with_ramps(hsr, || fit(&[p(0.0, 0), p(RAMP_FLOOR - 1.0, 1)]));
+        assert!(f.issues.contains(&GeomIssue::RampTooShort(0, RAMP_FLOOR as u16)));
+        let f = with_ramps(hsr, || fit(&[p(0.0, 0), p(RAMP_FLOOR, 1)]));
         assert!(f.issues.is_empty());
-        assert!((kmh(&f, false, 80.0) - 80.0).abs() < 1e-9);
-        let f = with_ramps(Ramps::of(100, TrackKind::Tram), || fit(&[p(0.0, 0), p(99.0, 1)]));
-        assert!(f.issues.contains(&GeomIssue::RampTooShort(0)));
+        assert!((kmh(&f, false, 320.0) - RAMP_FLOOR * RAMP_KMH_PER_M).abs() < 1e-9);
+        let f = with_ramps(Ramps::of(TRAM_RAMP_FLOOR as u16, TrackKind::Tram), || fit(&[p(0.0, 0), p(TRAM_RAMP_FLOOR, 1)]));
+        assert!(f.issues.is_empty());
+        assert!((kmh(&f, false, 75.0) - TRAM_RAMP_FLOOR * RAMP_KMH_PER_M).abs() < 1e-9);
+        let f = with_ramps(Ramps::of(TRAM_RAMP_FLOOR as u16, TrackKind::Tram), || fit(&[p(0.0, 0), p(TRAM_RAMP_FLOOR - 1.0, 1)]));
+        assert!(f.issues.contains(&GeomIssue::RampTooShort(0, TRAM_RAMP_FLOOR as u16)));
         // a 200 m ramp holds trains at 160 on new track and not at all on old
         let f = fit(&[p(0.0, 0), p(1000.0, 1)]);
         assert!((kmh(&f, false, 320.0) - 160.0).abs() < 1e-9);
@@ -942,10 +1071,10 @@ mod tests {
         assert_eq!(lims.iter().map(|l| (l.s0, l.s1, l.ramp)).collect::<Vec<_>>(), vec![(0.0, 400.0, false), (400.0, 600.0, true), (600.0, 1000.0, false)]);
         let t = run_time(&f.pieces, &f.vert, false, 320.0 / 3.6);
         assert!((t - (800.0 / (320.0 / 3.6) + 200.0 / (160.0 / 3.6))).abs() < 1e-9);
-        assert_eq!(ramp_for(320.0, RAMP_FLOOR), 400);
-        assert_eq!(ramp_for(160.0, RAMP_FLOOR), 200);
-        assert_eq!(ramp_for(120.0, RAMP_FLOOR), 160);
-        assert_eq!(ramp_for(80.0, TRAM_RAMP_FLOOR), 100);
+        assert_eq!(ramp_for(320.0, RAMP_AIM_FLOOR), 400);
+        assert_eq!(ramp_for(160.0, RAMP_AIM_FLOOR), 200);
+        assert_eq!(ramp_for(120.0, RAMP_AIM_FLOOR), RAMP_AIM_FLOOR as u16);
+        assert_eq!(ramp_for(75.0, TRAM_RAMP_AIM_FLOOR), TRAM_RAMP_AIM_FLOOR as u16);
     }
 
     /// T-4349: a ramp is the limit only where it is the lowest. Under a tighter curve it holds no
@@ -953,7 +1082,7 @@ mod tests {
     /// rest; on a gentler curve it holds all of itself, as one stretch across the curve's end.
     #[test]
     fn a_ramp_holds_only_where_it_is_the_lowest_limit() {
-        let p = |x: f64, y: f64, r: f64, l: i8| Pi::new(x, y, r, l);
+        let p = |x: f64, y: f64, r: f64, l: i8| Pi::new(x, y, r, Lv::of(l));
         let stretches = |f: &Fit| ramp_stretches(&limits(&f.pieces, &f.vert, false, 320.0 / 3.6));
         // 200 m (160 km/h) centred on a 1000 m leg, 400 to 600 m along it
         let corner = |r: f64| with_ramps(Ramps::exact(200.0), || fit(&[p(0.0, 0.0, 0.0, 0), p(1000.0, 0.0, r, 0), p(1000.0, 1000.0, 0.0, 1)]));

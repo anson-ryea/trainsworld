@@ -6,10 +6,6 @@ pub(super) const ST_W: usize = 18;
 pub(super) const SITE_M: f32 = 600.;
 #[cfg(test)]
 pub(super) const MARKETS: usize = 3;
-/// The bytes of every destination's strategy past which a market's pass searches each destination
-/// as its window needs it (`IntercityApi::pass_searched`, T-761, T-1545) instead of on the table
-/// it shares with the cities.
-pub(super) const MARKET_STRATEGY_BYTES: usize = 256 << 20;
 /// T-780: the trips a day each way a sampled zone pair carries (`solved_pairs`).
 pub(super) const MARKET_CHUNK: f64 = 1.;
 /// T-2641: the chunk grows by this distance's multiples (`solved_pairs`), to `FAR_CHUNK_MAX` times
@@ -19,6 +15,7 @@ pub(super) const FAR_CHUNK_MAX: f64 = 16.;
 pub(super) const FAR_DEAL_KM: f64 = 250.;
 /// A destination's strategy for `IntercityApi::assigned`: a table's, or searched for it alone.
 pub(super) enum Held<'a> {
+    #[allow(dead_code)]
     Ref(Strategy<'a>),
     Own(DestStrategy),
 }
@@ -40,7 +37,7 @@ impl Held<'_> {
 pub(super) struct Pass {
     pub(super) loads: Loads,
     pub(super) c_loads: Loads,
-    pub(super) r_loads: Option<Loads>,
+    pub(super) r_loads: [Option<Loads>; 2],
     pub(super) rail: f64,
     pub(super) c_rail: f64,
     pub(super) c_frac: Vec<f32>,
@@ -104,6 +101,27 @@ pub(super) fn car_min(d: f32, park: f32) -> f32 {
 /// cost each person's, shared by two.
 pub(super) fn routed_car(d: f32, park: f32, rt: f32, rk: f32, usd_km: f32) -> Cost {
     Cost { min: drive_min(d) * rt + park / LONG_OCCUPANCY, usd: d * ROAD_DETOUR * rk * usd_km / LONG_OCCUPANCY }
+}
+/// T-4721: a commute's or everyday outing's drive across a zone line between zones `km` apart whose
+/// ends' streets are `a` and `b` (`Streets`): the local car's (`Params::drive_min_f`) on a road
+/// `ROAD_DETOUR` times the zone pair's routed road km ratio `rk` (`Market::zone_ratios`) times the
+/// straight line. Real minutes and road km. The routed minutes ratio stays the longer trips': it holds
+/// the routed drive's fitted 24 minutes at the ends against the rule's 15 (pipeline/market_drives.py),
+/// which the ends' street speeds stand for here.
+pub(super) fn local_drive(p: &Params, km: f32, rk: f32, a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let f = ROAD_DETOUR * rk;
+    (p.drive_min_f(km * 1000., f, a, b), km * f)
+}
+/// T-4721: a commute's walk across a zone line, as the local layer's (`Params::walk_no_rail_all`): the weight
+/// `exp(uw)` of walking the whole way against the car costing `car` perceived minutes, `km` between the zones'
+/// centres, and whether the walk is past `Params::tier_cost`. (0, false) past `WALK_REACH_KM`.
+pub(super) fn walk_odds(p: &Params, km: f32, car: f32) -> (f32, bool) {
+    let cw = p.walk_trip_cost(km);
+    if cw >= NO_WALK {
+        return (0., false);
+    }
+    let uw = p.mode_beta(car) * (car - cw) + p.asc_walk();
+    ((uw.clamp(-80., 80.) as f64).exp() as f32, p.tier_at(cw) > 0.)
 }
 /// A car carried over water by a shuttle or ferry where the landmass's fixed link takes no cars
 /// at its own price (T-712): the fare per car in dollars and the minutes beyond the straight drive.

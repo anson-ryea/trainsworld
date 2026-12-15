@@ -4,6 +4,7 @@
 //!       [--cut-km 150] [--tol 1e-8] [--threads 3] [--dry] [--check] [--report data/work/joint_report.json]
 //!       [--dump factors.json] [--anderson 12] [--max-iters 500]
 //!       [--admin1 F]  (F in place of borders.json's admin-1 default, for fitting it)
+//!       [--taper-km L]  (near-line domestic commute taper decay length in km, 0 disables; US off)
 //!       [--no-seamless]  (borders.json's `seamless` pairs take the ordinary factor, for comparing)
 //!       [--fixed c,d [--init F] [--hold-report F [--new a,b]]]
 //!
@@ -31,8 +32,8 @@
 //! - A pair across packs uses the straight-line distance between the two zones' squares in the
 //!   world frame (a conformal conic, true to 0.4% within 5 degrees of latitude of New York), the home
 //!   pack's curve, cut at `--cut-km`, and a border factor per region pair (`pipeline/borders.json`):
-//!   the factor of the pack holding both regions, else a `seamless` pair's (a line through one
-//!   continuous city, T-1192), else the country's admin-1 default, and a national factor across a
+//!   a hand-listed pair of the two regions' packs (`pipeline/border_pairs.json`, T-2984), else the factor of the pack holding both regions, else a `seamless` pair's (a line through one
+//!   continuous city, T-1192), else the country's line factor, and a national factor across a
 //!   national border.
 //!
 //! Writes each pack's gravity (new balancing factors, `zone_home` and `zone_work`: the trips each
@@ -43,9 +44,8 @@
 //! `LONG_SHARE` of every zone's workers (`--long-share`) commute to jobs `LONG_KM` away outside the
 //! balance, listed with the cross-pack commutes, their own pack's included.
 //!
-//! T-1091: every solved pack's curve is held flat inside `kernel::flat_near_km` of it (none on the
-//! US curve; `--flat-km D` for trials, 0 none), written to its gravity block; a fixed pack keeps its
-//! own. So rerunning a join applies the rule to the packs it solves.
+//! A listed country's solved packs take its commute reach with power one and no flat near end.
+//! Other solved packs take `kernel::flat_near_km` or the trial `--flat-km`. Fixed packs keep their curves.
 //!
 //! The balance (T-297) runs per group of packs joined by any pair within the cut, each to `--tol`
 //! on every column (rows exact), with Anderson mixing; `--check` re-measures both after the solve,
@@ -53,18 +53,23 @@
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use trainworld_sim::demand::{clock::now_ms, kernel, pack};
-use trainworld_sim::track::frame::Frame;
+use trainworld_sim::demand::{border_slice, clock::now_ms, cross, kernel, pack};
+use trainworld_sim::shared::frame::Frame;
 
 /// T-1000 (docs/zones.md 4): the share of every zone's workers who commute to jobs between
 /// `LONG_KM` km from home, shared by jobs times the home pack's curve and not balanced
 /// (`--long-share` replaces it; 0 leaves it out). The balanced layer keeps the rest.
 const LONG_SHARE: f64 = 0.01;
 const LONG_KM: [f64; 2] = [50.0, 150.0];
+/// Default decay length (km) for the smooth near-line domestic commute taper
+/// `base + (1 - base) * exp(-(d_g + d_h) / L)` across domestic pack lines (0 disables; US off).
+const DEFAULT_TAPER_KM: f64 = 0.0;
 
 struct Pk {
     id: String,
+    country: String,
     header: String,
     bin: Vec<u8>,
     city: pack::City,
@@ -85,7 +90,10 @@ struct Pk {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    solve(std::env::args().skip(1).collect());
+}
+
+fn solve(args: Vec<String>) {
     let get = |k: &str| args.iter().position(|a| a == k).map(|i| args[i + 1].clone());
     let has = |k: &str| args.iter().any(|a| a == k);
     let root = get("--root").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string());
@@ -108,6 +116,9 @@ fn main() {
     let n = os.len() as f64;
     let world = Frame::lcc(os.iter().map(|o| o["lon"].as_f64().unwrap()).sum::<f64>() / n, os.iter().map(|o| o["lat"].as_f64().unwrap()).sum::<f64>() / n);
     let borders: Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/pipeline/borders.json")).unwrap()).unwrap();
+    let pairs: Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/pipeline/border_pairs.json")).unwrap()).unwrap();
+    let net_path = get("--net-commuting").unwrap_or_else(|| format!("{root}/pipeline/net_commuting.json"));
+    let net_commuting = border_slice::load_net_commuting(&net_path);
 
     // ---- the packs and their zones
     let mut packs: Vec<Pk> = vec![];
@@ -123,14 +134,19 @@ fn main() {
         let city = pack::parse(&header, &bin).unwrap_or_else(|e| panic!("{id}: {e}"));
         let pg = city.gravity.clone().unwrap_or_else(|| panic!("{id} has no gravity"));
         let z = kernel::zones_from_pack(&city, &pg);
-        // T-1091: a solved pack takes today's flat near end for its curve (`--flat-km` for
-        // trials); a fixed one keeps its own, which its factors were solved with
-        let flat_km = if fixed { pg.flat_km } else { get("--flat-km").map_or_else(|| kernel::flat_near_km(pg.decay_km, pg.decay_pow), |v| v.parse().unwrap()) };
-        let curve = kernel::Curve { flat_km, ..pg.curve() };
-        let (ftab, dtab) = kernel::decay_tables(&z, curve);
         let hv: Value = serde_json::from_str(&header).unwrap();
         // packs built before headers carried a country (tor, lon, par, sao) take the registry's (T-590)
         let country = hv["country"].as_str().or(c["country"].as_str()).unwrap_or("US").to_uppercase();
+        let curve = if fixed {
+            pg.curve()
+        } else if let Some(km) = cross::commute_reach(&borders, &country) {
+            eprintln!("{id} ({country}): commute reach {km} km, power 1, no flat near end");
+            kernel::Curve { pow: 1.0, km, flat_km: 0.0 }
+        } else {
+            let flat_km = get("--flat-km").map_or_else(|| kernel::flat_near_km(pg.decay_km, pg.decay_pow, &country), |v| v.parse().unwrap());
+            kernel::Curve { flat_km, ..pg.curve() }
+        };
+        let (ftab, dtab) = kernel::decay_tables(&z, curve);
         let ids: Vec<String> = hv["regions"]["ids"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()).unwrap_or_else(|| vec!["".into()]);
         // a tier 0 pack's one region ("00") is its own, not every other tier 0 pack's
         let single = ids.len() == 1 && ids[0] == "00";
@@ -145,7 +161,7 @@ fn main() {
             })
             .collect();
         let n = z.n;
-        packs.push(Pk { id, header, bin, pk: kernel::PairKey::of(&z), border: pg.border_factor, curve, zone_m: pg.zone_m, city, z, ftab, dtab, regions, off, fixed });
+        packs.push(Pk { id, country, header, bin, pk: kernel::PairKey::of(&z), border: pg.border_factor, curve, zone_m: pg.zone_m, city, z, ftab, dtab, regions, off, fixed });
         off += n;
     }
     let nz = off;
@@ -200,23 +216,39 @@ fn main() {
         }
     }
     // T-1192: a line through one continuous city (borders.json `seamless`, by pipeline/seams.py)
-    // takes its own factor; each listed pack is tier 0, so its one region is its own
-    let mut seamless: HashMap<(usize, usize), f32> = HashMap::new();
-    if !has("--no-seamless") {
-        let at = |id: &str| region_key.iter().position(|k| k.1 == format!("pack {id}"));
-        for s in borders["seamless"].as_array().into_iter().flatten() {
-            if let (Some(a), Some(b)) = (at(s["a"].as_str().unwrap_or("")), at(s["b"].as_str().unwrap_or(""))) {
-                if region_key[a].0 == region_key[b].0 {
-                    let f = s["factor"].as_f64().unwrap() as f32;
-                    seamless.insert((a, b), f);
-                    seamless.insert((b, a), f);
+    // takes its own factor; T-4692: record the exact f64 factors read into each solved pack's `joint` block
+    let (seamless, seam_read) = if has("--no-seamless") {
+        (HashMap::new(), vec![])
+    } else {
+        let out = load_seamless(&borders, &region_key);
+        if !out.0.is_empty() {
+            eprintln!("{} seamless pack pairs (T-1192)", out.0.len() / 2);
+        }
+        out
+    };
+    // T-2984: the hand list's pairs of named packs (pipeline/border_pairs.json) cover every region pair
+    // between the two packs, over all the above; a pack outside this solve leaves its pairs unused
+    let mut named: HashMap<(usize, usize), f32> = HashMap::new();
+    for (pi, p) in packs.iter().enumerate() {
+        for q in &packs[pi + 1..] {
+            if let Some(f) = cross::named_pair(&pairs, &p.id, &q.id) {
+                eprintln!("border pair {}-{}: {f} (T-2984)", p.id, q.id);
+                for &ra in &p.regions {
+                    for &rb in &q.regions {
+                        if ra != rb {
+                            named.insert((ra, rb), f as f32);
+                            named.insert((rb, ra), f as f32);
+                        }
+                    }
                 }
             }
         }
-        if !seamless.is_empty() {
-            eprintln!("{} seamless pack pairs (T-1192)", seamless.len() / 2);
-        }
     }
+    let taper_km: f64 = get("--taper-km")
+        .map(|v| v.parse().unwrap())
+        .or(borders["domestic_taper_km"].as_f64())
+        .unwrap_or(DEFAULT_TAPER_KM);
+    let mut taper_eligible = vec![false; nr * nr];
     let mut table = vec![];
     for a in 0..nr {
         for b in 0..nr {
@@ -224,22 +256,26 @@ fn main() {
             let (ca, cb) = (&region_key[a].0, &region_key[b].0);
             kf[i] = if a == b {
                 1.0
+            } else if let Some(&f) = named.get(&(a, b)) {
+                f
             } else if kn[i] > 0 {
                 kf[i] / kn[i] as f32
             } else if let Some(&f) = seamless.get(&(a, b)) {
                 f
             } else if ca == cb {
-                // `--admin1 F` overrides the country's default, for fitting it; a country without one
-                // takes `pack_line_default` (T-584, T-1163: 0.5), not 1
-                get("--admin1")
-                    .map(|v| v.parse().unwrap())
-                    .or(borders["admin1_default"][ca.as_str()].as_f64())
-                    .or(borders["pack_line_default"].as_f64())
-                    .unwrap_or(1.0) as f32
+                get("--admin1").map_or_else(|| cross::line_factor(&borders, ca), |v| v.parse().unwrap()) as f32
             } else {
-                let key = if ca < cb { format!("{ca}|{cb}") } else { format!("{cb}|{ca}") };
-                borders["national"][key.as_str()].as_f64().or(borders["national_default"].as_f64()).unwrap_or(1.0) as f32
+                cross::border(&borders, ca, cb) as f32
             };
+            // Taper applies to domestic pack-line pairs (admin1 default or partial seamless),
+            // never to named overrides, intra-pack region pairs, international borders, or
+            // countries with taper disabled (US).
+            taper_eligible[i] = a != b
+                && !named.contains_key(&(a, b))
+                && kn[i] == 0
+                && ca == cb
+                && kf[i] < 1.0
+                && taper_enabled(&borders, ca, taper_km);
             if a < b {
                 table.push(json!([format!("{}-{}", region_key[a].0, region_key[a].1), format!("{}-{}", region_key[b].0, region_key[b].1), kf[i]]));
             }
@@ -303,14 +339,23 @@ fn main() {
         })
         .collect();
     let cut2 = (cut_km * 1000.0).powi(2);
+    let pack_ranges: Vec<(usize, usize)> = packs.iter().map(|p| (p.off, p.z.n)).collect();
+    let pack_regions: Vec<&[usize]> = packs.iter().map(|p| p.regions.as_slice()).collect();
+    let taper = TaperTable::build(&pack_ranges, &pack_regions, &grids, &taper_eligible, nr, &px, &py, bucket_m, reach, cut2, taper_km, threads);
+    if taper.pairs > 0 {
+        eprintln!("domestic commute taper: L={taper_km} km on {} pack pairs, {:.0} ms", taper.pairs, now_ms() - t0);
+    }
     // for zone g, every cross-pack zone h within the cut, with w = f(d) x k (the home pack's curve
     // when `g_home`, else h's)
     let cross = |g: usize, g_home: bool, f: &mut dyn FnMut(usize, f64)| {
         let (bx, by) = bucket(g);
+        let p = zp[g] as usize;
         for (q, grid) in grids.iter().enumerate() {
-            if q == zp[g] as usize || bx < grid.x0 - reach || bx > grid.x1 + reach || by < grid.y0 - reach || by > grid.y1 + reach {
+            if q == p || bx < grid.x0 - reach || bx > grid.x1 + reach || by < grid.y0 - reach || by > grid.y1 + reach {
                 continue;
             }
+            let eg = taper.get(g, p, q);
+            let h_slot = taper.slot(q, p);
             for y in (by - reach).max(grid.y0)..=(by + reach).min(grid.y1) {
                 // buckets whose nearest point can be within the cut
                 let m = ((y - by).abs() - 1).max(0) as f64;
@@ -321,8 +366,15 @@ fn main() {
                     if d2 > cut2 {
                         continue;
                     }
-                    let tab = &cross_tab[if g_home { zp[g] } else { zp[h] } as usize];
-                    let w = tab[(d2.sqrt() / 1000.0 / step) as usize] * kf[zr[g] as usize * nr + zr[h] as usize];
+                    let tab = &cross_tab[if g_home { p } else { q }];
+                    let ki = zr[g] as usize * nr + zr[h] as usize;
+                    let base = kf[ki];
+                    let k = if taper_eligible[ki] {
+                        taper_factor(base, eg, taper.at_slot(h, h_slot))
+                    } else {
+                        base
+                    };
+                    let w = tab[(d2.sqrt() / 1000.0 / step) as usize] * k;
                     f(h, w as f64);
                 }
             }
@@ -346,41 +398,16 @@ fn main() {
     // one half step over the zones `zs`: for each zone g, sum_h v_h w(g, h) over its pack and across.
     // Threads take blocks of zones as they free up: a New York zone costs ten of a small pack's.
     let sums = |v: &[f64], rows: bool, zs: &[usize]| -> Vec<f64> {
-        const BLOCK: usize = 16;
-        let next = AtomicUsize::new(0);
-        let parts: Vec<Vec<(usize, Vec<f64>)>> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..threads)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut mine = vec![];
-                        loop {
-                            let lo = next.fetch_add(1, Ordering::Relaxed) * BLOCK;
-                            if lo >= zs.len() {
-                                break;
-                            }
-                            let vals: Vec<f64> = zs[lo..(lo + BLOCK).min(zs.len())]
-                                .iter()
-                                .map(|&g| {
-                                    let p = &packs[zp[g] as usize];
-                                    // the decay is symmetric within a pack; across packs the home end's curve
-                                    let mut acc = within(p, g - p.off, v);
-                                    cross(g, rows, &mut |h, w| acc += v[h] * w);
-                                    acc
-                                })
-                                .collect();
-                            mine.push((lo, vals));
-                        }
-                        mine
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        let vals = par_map(zs, threads, &|g| {
+            let p = &packs[zp[g] as usize];
+            // the decay is symmetric within a pack; across packs the home end's curve
+            let mut acc = within(p, g - p.off, v);
+            cross(g, rows, &mut |h, w| acc += v[h] * w);
+            acc
         });
         let mut out = vec![0f64; nz];
-        for (lo, vals) in parts.into_iter().flatten() {
-            for (k, x) in vals.into_iter().enumerate() {
-                out[zs[lo + k]] = x;
-            }
+        for (&g, x) in zs.iter().zip(vals) {
+            out[g] = x;
         }
         out
     };
@@ -479,6 +506,80 @@ fn main() {
             if !fixed_zone(g) {
                 ob[g] = o[g] * (1.0 - long_share);
             }
+        }
+    }
+    // market zones: the cell's 6 km square in its own pack's frame (the square pipeline/market_zones.py's
+    // own sites fall in), listed in `group_zones`; built before balancing so border-slice min-trips
+    // filtering can return dropped 6 km home squares' workers to `ob` before `kappa` and Furness.
+    let mut group_zones: Vec<(usize, i32, i32)> = vec![];
+    let mut group_index: HashMap<(usize, i32, i32), u32> = HashMap::new();
+    let mut hsplit: Vec<Vec<(u32, f64)>> = vec![vec![]; nz];
+    let mut wsplit: Vec<Vec<(u32, f64)>> = vec![vec![]; nz];
+    for (pi, p) in packs.iter().enumerate() {
+        let mut acc: Vec<HashMap<u32, (f64, f64)>> = vec![HashMap::new(); p.z.n];
+        for c in 0..p.city.len() {
+            let key = (pi, (p.city.x[c] as f64 / 6000.0).floor() as i32, (p.city.y[c] as f64 / 6000.0).floor() as i32);
+            let mz = *group_index.entry(key).or_insert_with(|| {
+                group_zones.push(key);
+                (group_zones.len() - 1) as u32
+            });
+            let e = acc[p.z.cell_zone[c] as usize].entry(mz).or_default();
+            e.0 += p.city.pop[c] as f64;
+            e.1 += p.city.jobs[c] as f64;
+        }
+        for (i, m) in acc.into_iter().enumerate() {
+            let (th, tw): (f64, f64) = m.values().fold((0., 0.), |a, v| (a.0 + v.0, a.1 + v.1));
+            for (mz, (h, w)) in m {
+                if th > 0.0 && h > 0.0 {
+                    hsplit[p.off + i].push((mz, h / th));
+                }
+                if tw > 0.0 && w > 0.0 {
+                    wsplit[p.off + i].push((mz, w / tw));
+                }
+            }
+        }
+    }
+    let min: f64 = get("--min").map_or(1.0, |v| v.parse().unwrap());
+    let pack_ids: Vec<String> = packs.iter().map(|p| p.id.clone()).collect();
+    let pack_countries: Vec<String> = packs.iter().map(|p| p.country.clone()).collect();
+    let pack_fixed: Vec<bool> = packs.iter().map(|p| p.fixed).collect();
+    let mz_pack: Vec<usize> = group_zones.iter().map(|x| x.0).collect();
+    let slice = if net_commuting.rows.is_empty() {
+        border_slice::SliceResult::empty(nz, np)
+    } else {
+        let inp = border_slice::SliceInput {
+            pack_ids: &pack_ids, pack_countries: &pack_countries, pack_ranges: &pack_ranges,
+            pack_fixed: &pack_fixed, px: &px, py: &py, o: &o, ob_avail: &ob, jobs: &jobs,
+            cross_tab: &cross_tab, step, cut_km, hsplit: &hsplit, wsplit: &wsplit,
+            mz_pack: &mz_pack, min_trips: min,
+        };
+        border_slice::place_border_slices(&net_commuting, &inp, &|g, hp, row_cut_km, f| {
+            let grid = &grids[hp];
+            let (bx, by) = bucket(g);
+            let rf = row_cut_km * 1000.0 / bucket_m;
+            let r_buck = rf.ceil() as i32;
+            if bx < grid.x0 - r_buck || bx > grid.x1 + r_buck || by < grid.y0 - r_buck || by > grid.y1 + r_buck {
+                return;
+            }
+            for y in (by - r_buck).max(grid.y0)..=(by + r_buck).min(grid.y1) {
+                let m = ((y - by).abs() - 1).max(0) as f64;
+                let dxr = 1 + (rf * rf - m * m).max(0.0).sqrt().floor() as i32;
+                for &h in grid.row(y, bx - dxr, bx + dxr) {
+                    let h = h as usize;
+                    let d2 = (px[h] - px[g]).powi(2) + (py[h] - py[g]).powi(2);
+                    f(h, d2);
+                }
+            }
+        })
+    };
+    if !slice.is_empty() {
+        for g in 0..nz {
+            if !fixed_zone(g) && slice.slice_out[g] > 0.0 {
+                ob[g] = (ob[g] - slice.slice_out[g]).max(0.0);
+            }
+        }
+        for r in &slice.reports {
+            eprintln!("border slice {}: placed {:.0}/{:.0} (kept {:.0}, {}/{} zones capped)", r.key, r.placed, r.target, r.kept, r.capped_zones, r.active_zones);
         }
     }
     let mut kappa = vec![1f64; np];
@@ -649,45 +750,12 @@ fn main() {
         });
         std::fs::write(&p, serde_json::to_string(&d).unwrap()).unwrap();
     }
-    // market zones: the cell's 6 km square in its own pack's frame (the square pipeline/market_zones.py's
-    // own sites fall in), listed in `group_zones`
-    let mut group_zones: Vec<(usize, i32, i32)> = vec![];
-    let mut group_index: HashMap<(usize, i32, i32), u32> = HashMap::new();
-    // per global zone: (market zone, share) of its homes and of its jobs
-    let mut hsplit: Vec<Vec<(u32, f64)>> = vec![vec![]; nz];
-    let mut wsplit: Vec<Vec<(u32, f64)>> = vec![vec![]; nz];
-    for (pi, p) in packs.iter().enumerate() {
-        let mut acc: Vec<HashMap<u32, (f64, f64)>> = vec![HashMap::new(); p.z.n];
-        for c in 0..p.city.len() {
-            let key = (pi, (p.city.x[c] as f64 / 6000.0).floor() as i32, (p.city.y[c] as f64 / 6000.0).floor() as i32);
-            let mz = *group_index.entry(key).or_insert_with(|| {
-                group_zones.push(key);
-                (group_zones.len() - 1) as u32
-            });
-            let e = acc[p.z.cell_zone[c] as usize].entry(mz).or_default();
-            e.0 += p.city.pop[c] as f64;
-            e.1 += p.city.jobs[c] as f64;
-        }
-        for (i, m) in acc.into_iter().enumerate() {
-            let (th, tw): (f64, f64) = m.values().fold((0., 0.), |a, v| (a.0 + v.0, a.1 + v.1));
-            for (mz, (h, w)) in m {
-                if th > 0.0 && h > 0.0 {
-                    hsplit[p.off + i].push((mz, h / th));
-                }
-                if tw > 0.0 && w > 0.0 {
-                    wsplit[p.off + i].push((mz, w / tw));
-                }
-            }
-        }
-    }
-    let mut flows: HashMap<(u32, u32), f64> = HashMap::new();
-    let mut by_pack = vec![0f64; np * np];
-    let mut cross_km = (0f64, 0f64);
-    for g in 0..nz {
-        if row[g] == 0.0 {
-            continue;
-        }
+    // the market zones' commutes, summed per (home, work) pair on the threads (`par_flows`)
+    let nmz = group_zones.len();
+    let km = np * np;
+    let (acc, flows) = par_flows(&(0..nz).filter(|&g| row[g] != 0.0).collect::<Vec<_>>(), threads, nmz, km + 2, &hsplit, &|scr, g| {
         let gf = fixed_zone(g);
+        let a = zp[g] as usize;
         cross(g, true, &mut |h, w| {
             // a fixed pack's commutes into the solved packs are listed too (the newest solve covering a pair
             // gives it, T-786); between two fixed packs, nowhere
@@ -698,29 +766,24 @@ fn main() {
             if t <= 0.0 {
                 return;
             }
-            by_pack[zp[g] as usize * np + zp[h] as usize] += t;
+            scr.acc.add(a * np + zp[h] as usize, t);
             if !gf {
-                cross_km.0 += t;
-                cross_km.1 += t * ((px[h] - px[g]).powi(2) + (py[h] - py[g]).powi(2)).sqrt() / 1000.0;
+                scr.acc.add(km, t);
+                scr.acc.add(km + 1, t * ((px[h] - px[g]).powi(2) + (py[h] - py[g]).powi(2)).sqrt() / 1000.0);
             }
-            for &(mh, sh) in &hsplit[g] {
-                for &(mw, sw) in &wsplit[h] {
-                    *flows.entry((mh, mw)).or_default() += t * sh * sw;
-                }
+            for &(mw, sw) in &wsplit[h] {
+                scr.work.add(mw as usize, t * sw);
             }
         });
-    }
+    });
+    let mut by_pack = acc[..km].to_vec();
+    let cross_km = (acc[km], acc[km + 1]);
     eprintln!("flows between packs, {:.0} s", (now_ms() - t0) / 1000.0);
     // T-1000: the add-back's pairs, a pack's own included; pooled by market zone of work per home
     // zone before the market zones of home
-    let nmz = group_zones.len();
-    let mut long_flows: HashMap<(u32, u32), f64> = HashMap::new();
-    let mut by_work = vec![0f64; nmz];
-    let mut touched: Vec<u32> = vec![];
-    let mut long_out = vec![0f64; np];
-    let mut long_km = (0f64, 0f64, 0f64);
-    for g in (0..nz).filter(|&g| long_w[g] > 0.0) {
+    let (acc, long_flows) = par_flows(&(0..nz).filter(|&g| long_w[g] > 0.0).collect::<Vec<_>>(), threads, nmz, km + np + 3, &hsplit, &|scr, g| {
         let gf = fixed_zone(g);
+        let a = zp[g] as usize;
         ring(g, &mut |h, w, d| {
             if gf && fixed_zone(h) {
                 return;
@@ -729,31 +792,38 @@ fn main() {
             if t <= 0.0 {
                 return;
             }
-            let (a, b) = (zp[g] as usize, zp[h] as usize);
-            by_pack[a * np + b] += t;
-            long_out[a] += t;
+            let b = zp[h] as usize;
+            scr.acc.add(a * np + b, t);
+            scr.acc.add(km + a, t);
             if !gf {
-                long_km.0 += t;
-                long_km.1 += t * d;
+                scr.acc.add(km + np, t);
+                scr.acc.add(km + np + 1, t * d);
                 if a == b {
-                    long_km.2 += t;
+                    scr.acc.add(km + np + 2, t);
                 }
             }
             for &(mw, sw) in &wsplit[h] {
-                if by_work[mw as usize] == 0.0 {
-                    touched.push(mw);
-                }
-                by_work[mw as usize] += t * sw;
+                scr.work.add(mw as usize, t * sw);
             }
         });
-        for &mw in &touched {
-            for &(mh, sh) in &hsplit[g] {
-                *long_flows.entry((mh, mw)).or_default() += by_work[mw as usize] * sh;
-            }
-            by_work[mw as usize] = 0.0;
-        }
-        touched.clear();
+    });
+    for (b, x) in by_pack.iter_mut().zip(&acc[..km]) {
+        *b += x;
     }
+    let slice_named = if slice.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        let named_map = border_slice::slice_named_factors(&pack_ids, &pack_countries, &by_pack, &slice.by_pack, &|a, b| {
+            cross::named_pair(&pairs, &packs[a].id, &packs[b].id).unwrap_or_else(|| cross::border(&borders, &packs[a].country, &packs[b].country))
+        });
+        for (b, x) in by_pack.iter_mut().zip(&slice.by_pack) {
+            *b += x;
+        }
+        named_map
+    };
+    let long_out = acc[km..km + np].to_vec();
+    let long_km = (acc[km + np], acc[km + np + 1], acc[km + np + 2]);
+    eprintln!("add-back flows, {:.0} s", (now_ms() - t0) / 1000.0);
     let total_within: f64 = home.iter().sum();
     let total_cross: f64 = (0..np * np).filter(|k| k / np != k % np).map(|k| by_pack[k]).sum();
     println!(
@@ -781,48 +851,84 @@ fn main() {
     // the commute list: pairs under `--min` commuters a day are dropped and their commuters given
     // to the home zone's kept pairs in proportion, so every zone keeps its commuters; the add-back
     // apart, so its dropped commuters stay in its own distances
-    let min: f64 = get("--min").map_or(1.0, |v| v.parse().unwrap());
-    let listed: f64 = flows.values().chain(long_flows.values()).sum();
+    let all = || flows.iter().chain(&long_flows).flat_map(|m| m.values());
+    let listed: f64 = all().sum();
     for m in [0.02, 0.1, 0.2, 0.5, 1.0, 2.0] {
-        let (n, t) = flows.values().chain(long_flows.values()).filter(|t| **t >= m).fold((0, 0.0), |a, t| (a.0 + 1, a.1 + t));
+        let (n, t) = all().filter(|t| **t >= m).fold((0, 0.0), |a, t| (a.0 + 1, a.1 + t));
         println!("  pairs of at least {m} a day: {n}, {:.1}% of the commuters", 100.0 * t / listed.max(1e-9));
     }
-    let mut merged: HashMap<(u32, u32), f64> = HashMap::new();
-    for (name, part) in [("balanced", flows), ("add-back", long_flows)] {
-        let (before, mut after): (f64, f64) = (part.values().sum(), 0.0);
-        for (k, t) in keep_pairs(part, min) {
-            *merged.entry(k).or_default() += t;
-            after += t;
-        }
+    // each thread's home zones are its own in both maps, so they are kept and merged alone
+    let kept_parts: Vec<(Vec<((u32, u32), f64)>, [(f64, f64); 2])> = std::thread::scope(|s| {
+        let hs: Vec<_> = flows
+            .into_iter()
+            .zip(long_flows)
+            .map(|(a, b)| {
+                s.spawn(move || {
+                    let mut merged: HashMap<(u32, u32), f64> = HashMap::new();
+                    let mut sums = [(0f64, 0f64); 2];
+                    for (i, part) in [a, b].into_iter().enumerate() {
+                        sums[i].0 = part.values().sum();
+                        for (k, t) in keep_pairs(part, min) {
+                            *merged.entry(k).or_default() += t;
+                            sums[i].1 += t;
+                        }
+                    }
+                    (merged.into_iter().collect(), sums)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (i, name) in ["balanced", "add-back"].into_iter().enumerate() {
+        let (before, after): (f64, f64) = kept_parts.iter().fold((0., 0.), |a, p| (a.0 + p.1[i].0, a.1 + p.1[i].1));
         println!("  {name} pairs: {after:.0} of {before:.0} commuters kept");
     }
-    let mut list: Vec<((u32, u32), f64)> = merged.into_iter().collect();
+    let mut list: Vec<((u32, u32), f64)> = kept_parts.into_iter().flat_map(|p| p.0).collect();
+    if !slice.market_pairs.is_empty() {
+        let mut merged: HashMap<(u32, u32), f64> = list.into_iter().collect();
+        for &(k, t) in &slice.market_pairs {
+            *merged.entry(k).or_default() += t;
+        }
+        list = merged.into_iter().collect();
+    }
     list.sort_by(|a, b| a.0.cmp(&b.0));
     let kept: f64 = list.iter().map(|x| x.1).sum();
     println!("market zone pairs: {} kept (at least {min} a day), {:.0} commuters after giving the dropped ones to each home zone's kept pairs ({:.2}% of those listed; home zones with no kept pair lose theirs)", list.len(), kept, 100.0 * kept / listed.max(1e-9));
 
     let solved: Vec<String> = packs.iter().filter(|p| !p.fixed).map(|p| p.id.clone()).collect();
-    let report = json!({
+    let mut report = json!({
         "packs": packs.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),
         "solved": solved,
+        "curves": packs.iter().map(|p| (p.id.clone(), json!([p.curve.pow, p.curve.km, p.curve.flat_km]))).collect::<serde_json::Map<_, _>>(),
         "by_pack": by_pack,
         "commuters": tj, "within": total_within, "cross": total_cross,
-        "border_pairs": table, "iterations": iters, "max_error": err, "cut_km": cut_km,
+        "border_pairs": table, "taper_km": taper_km, "iterations": iters, "max_error": err, "cut_km": cut_km,
         "pull_cap": if cap.is_finite() { json!(cap) } else { Value::Null },
         "held": packs.iter().enumerate().filter(|(_, p)| !p.fixed).map(|(pi, p)| (p.id.clone(), json!(held[pi]))).collect::<serde_json::Map<_, _>>(),
         "long": {"share": long_share, "km": [r0, r1], "commuters": long_km.0, "mean_km": long_km.1 / long_km.0.max(1e-9), "within_pack": long_km.2},
     });
+    if !slice.is_empty() {
+        report["border_slice"] = json!(slice.reports.iter().map(|r| json!({
+            "key": r.key, "target": r.target, "placed": r.placed, "kept": r.kept,
+            "capped_zones": r.capped_zones, "active_zones": r.active_zones,
+        })).collect::<Vec<_>>());
+        if !slice_named.is_empty() {
+            report["slice_named"] = json!(slice_named);
+        }
+    }
     if let Some(p) = get("--report") {
         std::fs::write(&p, serde_json::to_string_pretty(&report).unwrap()).unwrap();
     }
     if has("--dry") {
-        eprintln!("--dry: nothing written");
+        eprintln!("--dry: nothing written, {:.0} s", (now_ms() - t0) / 1000.0);
         return;
     }
     // ---- write the packs
     for p in packs.iter().filter(|p| !p.fixed) {
         let mut pg = p.city.gravity.clone().unwrap();
         pg.flat_km = p.curve.flat_km;
+        pg.decay_km = p.curve.km;
+        pg.decay_pow = p.curve.pow;
         let r = p.off..p.off + p.z.n;
         pg.row = row[r.clone()].to_vec();
         pg.col = col[r.clone()].to_vec();
@@ -836,17 +942,32 @@ fn main() {
         let into: f64 = (0..np).filter(|&a| a != pi).map(|a| by_pack[a * np + pi]).sum();
         // T-1000: the band and fill in `col / jobs`, as the pack's own solve writes them
         pg.pull = cap.is_finite().then(|| json!({"cap": cap, "band": [band[pi].0 * kappa[pi], band[pi].1 * kappa[pi]], "fill": fill[pi] * kappa[pi], "held": held[pi]}));
-        pg.joint = Some(json!({
+        let mut joint_meta = json!({
             "packs": packs.iter().map(|q| q.id.clone()).collect::<Vec<_>>(),
             "solved": solved,
             "cut_km": cut_km,
             "commuters_out": out,
             "commuters_in": into,
-            "border_pairs": "pipeline/borders.json and each pack's own factor for the regions it holds",
+            "border_pairs": "pipeline/border_pairs.json, pipeline/borders.json and each pack's own factor for the regions it holds",
             "long_share": long_share,
             "long_km": [r0, r1],
             "long_out": long_out[pi],
-        }));
+            "taper_km": taper_km,
+            // T-4692: the seamless factors this solve read for this pack, by the other pack's id (both were loaded)
+            "seamless": seam_read.iter().filter_map(|(a, b, f)| match (a == &p.id, b == &p.id) {
+                (true, _) => Some((b.clone(), json!(f))),
+                (_, true) => Some((a.clone(), json!(f))),
+                _ => None,
+            }).collect::<serde_json::Map<_, _>>(),
+        });
+        if !slice.pack_rows[pi].is_empty() {
+            let s_out: f64 = (0..np).filter(|&b| b != pi).map(|b| slice.by_pack[pi * np + b]).sum();
+            let s_in: f64 = (0..np).filter(|&a| a != pi).map(|a| slice.by_pack[a * np + pi]).sum();
+            joint_meta["net_commuting"] = json!(slice.pack_rows[pi].iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>());
+            joint_meta["slice_out"] = json!(s_out);
+            joint_meta["slice_in"] = json!(s_in);
+        }
+        pg.joint = Some(joint_meta);
         let (h2, b2) = pack::with_gravity(&p.header, &p.bin, &pg).unwrap_or_else(|e| panic!("{}: {e}", p.id));
         let back = pack::parse(&h2, &b2).unwrap();
         assert_eq!(back.gravity.as_ref().unwrap().home.len(), p.z.n);
@@ -861,7 +982,7 @@ fn main() {
     {
         let out = get("--out").expect("--packs needs --out");
         let zk = |m: u32| group_zones[m as usize];
-        let g = json!({
+        let mut g = json!({
             "task": "T-463", "packs": packs.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), "zone_m": 6000,
             // the packs solved; a pair of packs with an end among them is this file's until a newer one covers it (T-786)
             "solved": solved,
@@ -874,6 +995,9 @@ fn main() {
             "work_zone": list.iter().map(|x| [zk(x.0 .1).1, zk(x.0 .1).2]).collect::<Vec<_>>(),
             "trips": list.iter().map(|x| (x.1 * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
         });
+        if !slice_named.is_empty() {
+            g["slice_named"] = json!(slice_named);
+        }
         let text = serde_json::to_string(&g).unwrap();
         std::fs::write(format!("{out}.part"), &text).unwrap();
         std::fs::rename(format!("{out}.part"), &out).unwrap();
@@ -938,22 +1062,22 @@ struct Balanced {
     edge: Vec<bool>,
 }
 
-/// `f` over `zs`, on `threads` threads taking blocks of zones as they free up.
-fn par_map(zs: &[usize], threads: usize, f: &(dyn Fn(usize) -> f64 + Sync)) -> Vec<f64> {
-    const BLOCK: usize = 16;
+/// `f` over blocks of `block` items out of `len`, on `threads` threads taking blocks as they free up; each
+/// thread makes one `init` state for all its blocks. The results come back in block order.
+fn par_blocks<S, R: Send>(len: usize, block: usize, threads: usize, init: &(dyn Fn() -> S + Sync), f: &(dyn Fn(&mut S, Range<usize>) -> R + Sync)) -> Vec<R> {
     let next = AtomicUsize::new(0);
-    let mut out = vec![0f64; zs.len()];
-    let parts: Vec<Vec<(usize, Vec<f64>)>> = std::thread::scope(|s| {
+    let parts: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads.max(1))
             .map(|_| {
                 s.spawn(|| {
+                    let mut state = init();
                     let mut mine = vec![];
                     loop {
-                        let lo = next.fetch_add(1, Ordering::Relaxed) * BLOCK;
-                        if lo >= zs.len() {
+                        let b = next.fetch_add(1, Ordering::Relaxed);
+                        if b * block >= len {
                             break;
                         }
-                        mine.push((lo, zs[lo..(lo + BLOCK).min(zs.len())].iter().map(|&g| f(g)).collect()));
+                        mine.push((b, f(&mut state, b * block..((b + 1) * block).min(len))));
                     }
                     mine
                 })
@@ -961,10 +1085,91 @@ fn par_map(zs: &[usize], threads: usize, f: &(dyn Fn(usize) -> f64 + Sync)) -> V
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    for (lo, vals) in parts.into_iter().flatten() {
-        out[lo..lo + vals.len()].copy_from_slice(&vals);
+    let mut out: Vec<(usize, R)> = parts.into_iter().flatten().collect();
+    out.sort_unstable_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// `f` over `zs`, on `threads` threads taking blocks of zones as they free up.
+fn par_map(zs: &[usize], threads: usize, f: &(dyn Fn(usize) -> f64 + Sync)) -> Vec<f64> {
+    par_blocks(zs.len(), 16, threads, &|| (), &|_, r| zs[r].iter().map(|&g| f(g)).collect::<Vec<f64>>()).into_iter().flatten().collect()
+}
+
+/// A running sum over `width` slots that is cleared by what was touched, not by its width. Only positive
+/// amounts are added.
+struct Sparse {
+    v: Vec<f64>,
+    hit: Vec<u32>,
+}
+
+impl Sparse {
+    fn new(width: usize) -> Sparse {
+        Sparse { v: vec![0.0; width], hit: vec![] }
     }
-    out
+    fn add(&mut self, i: usize, x: f64) {
+        if self.v[i] == 0.0 {
+            self.hit.push(i as u32);
+        }
+        self.v[i] += x;
+    }
+    /// The slots touched, in the order they were first, with their sums; all cleared.
+    fn drain(&mut self) -> Vec<(u32, f64)> {
+        let out = self.hit.iter().map(|&i| (i, std::mem::take(&mut self.v[i as usize]))).collect();
+        self.hit.clear();
+        out
+    }
+}
+
+/// One thread's sums for the zone in hand: its commuters by market zone of work, and any totals.
+struct Scratch {
+    work: Sparse,
+    acc: Sparse,
+}
+
+/// Commuters summed per (home market zone, work market zone) over `zs` on `threads` threads. `f` adds one
+/// zone's commuters by work zone to `scr.work` (and its totals, `width` slots, to `scr.acc`); they go to
+/// the zone's home market zones by `hsplit`. Blocks of zones run together, then their pairs are added
+/// to one map per thread, split by home zone, in zone order: a run's sums do not depend on the threads'
+/// timing. Returns the totals and the maps.
+fn par_flows(zs: &[usize], threads: usize, nmz: usize, width: usize, hsplit: &[Vec<(u32, f64)>], f: &(dyn Fn(&mut Scratch, usize) + Sync)) -> (Vec<f64>, Vec<HashMap<(u32, u32), f64>>) {
+    const BLOCK: usize = 32;
+    let threads = threads.max(1);
+    let mut total = vec![0f64; width];
+    let mut maps: Vec<HashMap<(u32, u32), f64>> = vec![HashMap::new(); threads];
+    for batch in zs.chunks(BLOCK * threads * 8) {
+        let parts = par_blocks(batch.len(), BLOCK, threads, &|| Scratch { work: Sparse::new(nmz), acc: Sparse::new(width) }, &|scr, r| {
+            let mut pairs: Vec<(u32, u32, f64)> = vec![];
+            for &g in &batch[r] {
+                f(scr, g);
+                for (mw, v) in scr.work.drain() {
+                    for &(mh, sh) in &hsplit[g] {
+                        pairs.push((mh, mw, v * sh));
+                    }
+                }
+            }
+            (pairs, scr.acc.drain())
+        });
+        for (_, acc) in &parts {
+            for &(i, v) in acc {
+                total[i as usize] += v;
+            }
+        }
+        std::thread::scope(|s| {
+            for (k, m) in maps.iter_mut().enumerate() {
+                let parts = &parts;
+                s.spawn(move || {
+                    for (pairs, _) in parts {
+                        for &(mh, mw, v) in pairs {
+                            if mh as usize % threads == k {
+                                *m.entry((mh, mw)).or_default() += v;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+    (total, maps)
 }
 
 /// Pairs of at least `min` a day; the dropped ones' commuters go to their home zone's kept pairs in
@@ -1145,6 +1350,45 @@ fn least_squares(hist: &VecDeque<(Vec<f64>, Vec<f64>)>, f: &[f64]) -> Option<Vec
 mod tests {
     use super::*;
 
+    #[test]
+    fn listed_commute_reach_sets_pair_and_written_curves() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("joint-reach-{}", std::process::id()));
+        for dir in ["pipeline", "app/src/game", "data/packs"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let write = |file: &str, data: Value| fs::write(root.join(file), data.to_string()).unwrap();
+        write("pipeline/borders.json", json!({"commute_reach_km": {"FR": 16}, "pack_line_default": 0.5}));
+        write("pipeline/border_pairs.json", json!({"pairs": []}));
+        let mut cities = vec![];
+        for (id, x) in [("a", 0.0), ("b", 6000.0)] {
+            let mut city = pack::City {
+                name: id.into(), h3: vec![1], x: vec![x], y: vec![0.0], pop: vec![100.0], jobs: vec![100.0], region: vec![], gravity: None,
+            };
+            let params = kernel::Params { decay_pow: 1.3, decay_km: 20.0, decay_flat_km: 2.0, ..Default::default() };
+            let (z, g, _) = kernel::city_gravity(&city, &params);
+            city.gravity = Some(kernel::to_pack_gravity(&z, &g, &params));
+            let (header, bin) = pack::write(&city);
+            let mut h: Value = serde_json::from_str(&header).unwrap();
+            h["regions"] = json!({"ids": ["00"]});
+            cities.push(json!({"id": id, "country": "FR", "origin": h["origin"]}));
+            write(&format!("data/packs/{id}.json"), h);
+            fs::write(root.join(format!("data/packs/{id}.bin")), bin).unwrap();
+        }
+        write("app/src/game/registry.json", json!({"cities": cities}));
+        let dir = root.to_str().unwrap();
+        solve(["--root", dir, "--packs", "a,b", "--threads", "1", "--report", &format!("{dir}/report.json"), "--out", &format!("{dir}/market.json")].map(String::from).into());
+        let report: Value = serde_json::from_slice(&fs::read(root.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["border_pairs"], json!([["FR-pack a", "FR-pack b", 1.0]]));
+        for id in ["a", "b"] {
+            assert_eq!(report["curves"][id], json!([1.0, 16.0, 0.0]));
+            let (h, b) = pack::load_raw(&format!("{dir}/data/packs/{id}.json")).unwrap();
+            let pg = pack::parse(&h, &b).unwrap().gravity.unwrap();
+            assert_eq!((pg.decay_pow, pg.decay_km, pg.flat_km), (1.0, 16.0, 0.0));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Two blocks of 40 zones joined weakly, as packs are: Anderson reaches what plain Furness reaches
     /// after thousands of steps, in a small fraction of them.
     #[test]
@@ -1237,4 +1481,465 @@ mod tests {
         let total: f64 = (0..n).map(|g| b.col[g] * sc[g]).sum();
         assert!((total / sd - 1.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn seamless_accepts_pack_and_region_keys() {
+        let region_key = vec![
+            ("CN".into(), "pack fos".into()),
+            ("CN".into(), "pack gua".into()),
+            ("US".into(), "36".into()),
+            ("US".into(), "10".into()),
+            ("JP".into(), "13".into()),
+            ("JP".into(), "pack shg".into()),
+            ("MX".into(), "13".into()),
+        ];
+        // pack-id keys (existing borders.json format)
+        assert_eq!(region_index(&region_key, "fos"), Some(0));
+        assert_eq!(region_index(&region_key, "gua"), Some(1));
+        // country-qualified region keys distinguish countries sharing a region code ("13")
+        assert_eq!(region_index(&region_key, "JP:13"), Some(4));
+        assert_eq!(region_index(&region_key, "MX:13"), Some(6));
+        assert_eq!(region_index(&region_key, "US:36"), Some(2));
+        // bare region key still resolves
+        assert_eq!(region_index(&region_key, "10"), Some(3));
+        assert_eq!(region_index(&region_key, ""), None);
+        assert_eq!(region_index(&region_key, "zzz"), None);
+
+        let borders = json!({
+            "seamless": [
+                {"a": "fos", "b": "gua", "factor": 1.0},
+                {"a": "US:36", "b": "US:10", "factor": 0.75},
+                {"a": "JP:13", "b": "shg", "factor": 0.85},
+                {"a": "JP:13", "b": "MX:13", "factor": 0.9},
+            ]
+        });
+        let (map, read) = load_seamless(&borders, &region_key);
+        assert_eq!(map.get(&(0, 1)), Some(&1.0f32));
+        assert_eq!(map.get(&(1, 0)), Some(&1.0f32));
+        assert_eq!(map.get(&(2, 3)), Some(&0.75f32));
+        assert_eq!(map.get(&(4, 5)), Some(&0.85f32));
+        // cross-country pair must not be inserted
+        assert_eq!(map.get(&(4, 6)), None);
+        assert_eq!(read.len(), 3);
+    }
+
+    #[test]
+    fn seamless_preserves_f64_precision() {
+        let region_key = vec![
+            ("CN".into(), "pack feg".into()),
+            ("CN".into(), "pack tag".into()),
+            ("CN".into(), "pack nne".into()),
+            ("CN".into(), "pack sgs".into()),
+        ];
+        let borders = json!({
+            "seamless": [
+                {"a": "feg", "b": "tag", "factor": 0.943},
+                {"a": "nne", "b": "sgs", "factor": 0.983},
+            ]
+        });
+        let (map, read) = load_seamless(&borders, &region_key);
+        assert_eq!(map.get(&(0, 1)), Some(&0.943f32));
+        assert_eq!(read[0], ("feg".into(), "tag".into(), 0.943f64));
+        assert_eq!(read[1], ("nne".into(), "sgs".into(), 0.983f64));
+        // confirm it did NOT round-trip through f32
+        assert_ne!(read[0].2, 0.943f32 as f64);
+    }
+
+    #[test]
+    fn taper_distance_zero_approaches_one() {
+        let base = 0.5f32;
+        let l = 8.0f64;
+        assert_eq!(taper_factor(base, 1.0, 1.0), 1.0);
+        let e = (-0.001 / l).exp() as f32;
+        let f = taper_factor(base, e, e);
+        assert!((f - 1.0).abs() < 1e-3, "expected near 1.0 at tiny distance, got {f}");
+    }
+
+    #[test]
+    fn taper_large_distance_approaches_base() {
+        let base = 0.5f32;
+        let l = 8.0f64;
+        assert_eq!(taper_factor(base, 0.0, 0.0), base);
+        let e = (-100.0 / l).exp() as f32;
+        let f = taper_factor(base, e, e);
+        assert!((f - base).abs() < 1e-6, "expected near {base} at 100+100 km, got {f}");
+    }
+
+    #[test]
+    fn taper_us_stays_at_exact_base() {
+        let default_borders = json!({"admin1_default": {"US": 0.23, "JP": 0.5}, "pack_line_default": 0.5});
+        assert!(!taper_enabled(&default_borders, "US", 8.0));
+        assert!(taper_enabled(&default_borders, "JP", 8.0));
+        assert!(taper_enabled(&default_borders, "DE", 8.0));
+        assert!(taper_enabled(&default_borders, "CN", 8.0));
+        assert!(!taper_enabled(&default_borders, "DE", 0.0));
+
+        // Explicit borders.json override without US still keeps US off
+        let custom_borders = json!({"domestic_taper_off": ["CA"]});
+        assert!(!taper_enabled(&custom_borders, "US", 8.0));
+        assert!(!taper_enabled(&custom_borders, "CA", 8.0));
+        assert!(taper_enabled(&custom_borders, "DE", 8.0));
+
+        // Two adjacent US packs: taper_eligible is false, so TaperTable builds 0 pairs and factor stays exact 0.23
+        let px = vec![0.0, 2000.0];
+        let py = vec![0.0, 0.0];
+        let grids = vec![Grid::new(vec![(0, (0, 0))]), Grid::new(vec![(1, (0, 0))])];
+        let eligible = vec![false; 4];
+        let table = TaperTable::build(&[(0, 1), (1, 1)], &[&[0], &[1]], &grids, &eligible, 2, &px, &py, 10_000.0, 15, 150_000.0f64.powi(2), 8.0, 1);
+        assert_eq!(table.pairs, 0);
+        let base = 0.23f32;
+        let k = if eligible[1] { taper_factor(base, table.get(0, 0, 1), table.get(1, 1, 0)) } else { base };
+        assert_eq!(k.to_bits(), base.to_bits());
+    }
+
+    #[test]
+    fn taper_default_zero_leaves_all_pairs_at_exact_base() {
+        assert_eq!(DEFAULT_TAPER_KM, 0.0);
+        let borders = json!({"admin1_default": {"US": 0.23, "JP": 0.5}, "pack_line_default": 0.5});
+        for cc in ["US", "JP", "DE", "CN", "FR"] {
+            assert!(!taper_enabled(&borders, cc, DEFAULT_TAPER_KM), "{cc} should be off at default taper_km=0");
+        }
+        let px: Vec<f64> = vec![0.0, 2000.0];
+        let py: Vec<f64> = vec![0.0, 0.0];
+        let grids = vec![Grid::new(vec![(0, (0, 0))]), Grid::new(vec![(1, (0, 0))])];
+        // Even if eligible were passed as true, taper_km=0.0 builds 0 pairs and returns exact base
+        let eligible = vec![false, true, true, false];
+        let table = TaperTable::build(&[(0, 1), (1, 1)], &[&[0], &[1]], &grids, &eligible, 2, &px, &py, 10_000.0, 15, 150_000.0f64.powi(2), DEFAULT_TAPER_KM, 1);
+        assert_eq!(table.pairs, 0);
+        let base = 0.5f32;
+        let k = taper_factor(base, table.get(0, 0, 1), table.get(1, 1, 0));
+        assert_eq!(k.to_bits(), base.to_bits());
+    }
+
+    #[test]
+    fn taper_monotonic_smooth_decay() {
+        let base = 0.5f32;
+        let l = 8.0f64;
+        let dists = [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+        let mut prev = f32::INFINITY;
+        for &d in &dists {
+            let e = (-d / l).exp() as f32;
+            let got = taper_factor(base, e, e);
+            let want = (base as f64 + (1.0 - base as f64) * (-2.0 * d / l).exp()) as f32;
+            assert!((got - want).abs() < 1e-6, "d={d}: got {got}, want {want}");
+            assert!(got <= 1.0 && got >= base, "d={d}: out of range {got}");
+            assert!(got < prev, "d={d}: not strictly decreasing ({got} vs {prev})");
+            prev = got;
+        }
+    }
+
+    #[test]
+    fn taper_table_nearest_distance_matches_brute_force() {
+        // Pack 0: zones at x = -22km, -12km, -2km; Pack 1: zones at x = 0km, 8km, 25km (y spread across buckets)
+        let px: Vec<f64> = vec![-22_000.0, -12_000.0, -2_000.0, 0.0, 8_000.0, 25_000.0];
+        let py: Vec<f64> = vec![0.0, 15_000.0, 0.0, 0.0, 15_000.0, -12_000.0];
+        let bucket_m: f64 = 10_000.0;
+        let b = |g: usize| ((px[g] / bucket_m).floor() as i32, (py[g] / bucket_m).floor() as i32);
+        let grids = vec![
+            Grid::new((0..3).map(|g| (g as u32, b(g))).collect()),
+            Grid::new((3..6).map(|g| (g as u32, b(g))).collect()),
+        ];
+        let eligible = vec![false, true, true, false];
+        let l: f64 = 8.0;
+        let cut_km: f64 = 150.0;
+        let table = TaperTable::build(
+            &[(0, 3), (3, 3)],
+            &[&[0], &[1]],
+            &grids,
+            &eligible,
+            2,
+            &px,
+            &py,
+            bucket_m,
+            (cut_km * 1000.0 / bucket_m).ceil() as i32,
+            (cut_km * 1000.0).powi(2),
+            l,
+            2,
+        );
+        assert_eq!(table.pairs, 1);
+        for g in 0..3 {
+            let min_m = (3..6).map(|h| ((px[h] - px[g]).powi(2) + (py[h] - py[g]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
+            let want = (-min_m / (l * 1000.0)).exp() as f32;
+            let got = table.get(g, 0, 1);
+            assert!((got - want).abs() < 1e-6, "g={g}: got {got}, want {want}");
+        }
+        for h in 3..6 {
+            let min_m = (0..3).map(|g| ((px[h] - px[g]).powi(2) + (py[h] - py[g]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
+            let want = (-min_m / (l * 1000.0)).exp() as f32;
+            let got = table.get(h, 1, 0);
+            assert!((got - want).abs() < 1e-6, "h={h}: got {got}, want {want}");
+        }
+        // Symmetry of combined taper factor between (g, h) and (h, g)
+        let f_gh = taper_factor(0.5, table.get(2, 0, 1), table.get(3, 1, 0));
+        let f_hg = taper_factor(0.5, table.get(3, 1, 0), table.get(2, 0, 1));
+        assert_eq!(f_gh, f_hg);
+    }
+
+    #[test]
+    fn border_slice_balances_square_and_empty_is_bit_identical() {
+        let pack_ids = vec!["mol".into(), "lum".into()];
+        let pack_countries = vec!["FR".into(), "LU".into()];
+        let pack_ranges = vec![(0, 2), (2, 2)];
+        let pack_fixed = vec![false, false];
+        let px: Vec<f64> = vec![0.0, 5_000.0, 20_000.0, 25_000.0];
+        let py: Vec<f64> = vec![0.0; 4];
+        let o = vec![30_000.0, 20_000.0, 25_000.0, 25_000.0];
+        let jobs = o.clone();
+        let tab: Vec<f32> = (0..16000).map(|k| (-(k as f64 * 0.01) / 20.0).exp() as f32).collect();
+        let tabs = vec![tab.clone(), tab];
+        let hsplit: Vec<Vec<(u32, f64)>> = (0..4).map(|g| vec![(g as u32, 1.0)]).collect();
+        let wsplit = hsplit.clone();
+        let mz_pack = vec![0, 0, 1, 1];
+        let w: Vec<f64> = (0..16).map(|k| {
+            let (i, j) = (k / 4, k % 4);
+            let bf = if (i < 2) == (j < 2) { 1.0 } else { 0.05 };
+            bf * (-((px[i] - px[j]).abs() / 1000.0) / 20.0).exp()
+        }).collect();
+        let sums = |v: &[f64], rows: bool| -> Vec<f64> {
+            (0..4).map(|g| (0..4).map(|h| v[h] * if rows { w[g * 4 + h] } else { w[h * 4 + g] }).sum()).collect()
+        };
+        let zs = vec![0, 1, 2, 3];
+        let z0 = vec![0.0; 4];
+        let part = vec![0u16, 0, 1, 1];
+        let base = balance(&o, &jobs, &jobs, &z0, &z0, &zs, &part, 2, f64::INFINITY, &sums, 1e-10, 500, 8, &mut |_, _, _| {});
+
+        let empty_net = border_slice::parse_net_commuting(&json!({"rows": []}));
+        let inp = border_slice::SliceInput {
+            pack_ids: &pack_ids, pack_countries: &pack_countries, pack_ranges: &pack_ranges,
+            pack_fixed: &pack_fixed, px: &px, py: &py, o: &o, ob_avail: &o, jobs: &jobs,
+            cross_tab: &tabs, step: 0.01, cut_km: 150.0, hsplit: &hsplit, wsplit: &wsplit,
+            mz_pack: &mz_pack, min_trips: 1.0,
+        };
+        let s0 = border_slice::place_border_slices(&empty_net, &inp, &|_, _, _, _| {});
+        let mut ob0 = o.clone();
+        for g in 0..4 {
+            ob0[g] -= s0.slice_out[g];
+        }
+        let b0 = balance(&ob0, &jobs, &jobs, &z0, &z0, &zs, &part, 2, f64::INFINITY, &sums, 1e-10, 500, 8, &mut |_, _, _| {});
+        for g in 0..4 {
+            assert_eq!(b0.row[g].to_bits(), base.row[g].to_bits());
+            assert_eq!(b0.col[g].to_bits(), base.col[g].to_bits());
+        }
+
+        let active_net = border_slice::parse_net_commuting(&json!({
+            "max_feeder_share": 0.5,
+            "rows": [{"hubs": ["lum"], "from_country": "FR", "to_country": "LU", "workers": 10_000.0}]
+        }));
+        let s1 = border_slice::place_border_slices(&active_net, &inp, &|g, hp, _, f| {
+            let (off, n) = pack_ranges[hp];
+            for h in off..off + n {
+                f(h, (px[h] - px[g]).powi(2) + (py[h] - py[g]).powi(2));
+            }
+        });
+        let mut ob1 = o.clone();
+        for g in 0..4 {
+            ob1[g] -= s1.slice_out[g];
+        }
+        let mut db1 = jobs.clone();
+        for &(off, n) in &pack_ranges {
+            let so: f64 = ob1[off..off + n].iter().sum();
+            let sj: f64 = jobs[off..off + n].iter().sum();
+            for g in off..off + n {
+                db1[g] = jobs[g] * (so / sj);
+            }
+        }
+        let b1 = balance(&ob1, &db1, &db1, &z0, &z0, &zs, &part, 2, f64::INFINITY, &sums, 1e-10, 500, 8, &mut |_, _, _| {});
+        assert!(b1.err < 1e-9);
+        // Feeder balanced jobs shrank by exact 10,000; hub balanced jobs stayed at 50,000 + 10,000 slice on top.
+        assert!((db1[0] + db1[1] - 40_000.0).abs() < 1e-6);
+        assert!((db1[2] + db1[3] - 50_000.0).abs() < 1e-6);
+        assert!((s1.by_pack[0 * 2 + 1] - 10_000.0).abs() < 1e-6);
+    }
+}
+
+/// Whether the near-line domestic commute taper applies to country `cc` (always off for US so
+/// state lines and NYC figures stay untouched, plus any country listed in `domestic_taper_off`).
+fn taper_enabled(borders: &Value, cc: &str, taper_km: f64) -> bool {
+    if taper_km <= 0.0 || cc == "US" {
+        return false;
+    }
+    match borders["domestic_taper_off"].as_array() {
+        Some(list) => !list.iter().any(|v| v.as_str() == Some(cc)),
+        None => true,
+    }
+}
+
+/// Smooth near-line domestic commute factor `base + (1 - base) * exp(-(d_g + d_h) / L)`,
+/// given precomputed `eg = exp(-d_g / L)` and `eh = exp(-d_h / L)`.
+#[inline]
+fn taper_factor(base: f32, eg: f32, eh: f32) -> f32 {
+    base + (1.0 - base) * (eg * eh)
+}
+
+/// Exact Euclidean distance (m) from `(gx, gy)` to the nearest zone in `grid` within `cut2` (m^2),
+/// scanning expanding bucket rows so close zones stop after a few rows.
+fn nearest_in_grid(gx: f64, gy: f64, grid: &Grid, px: &[f64], py: &[f64], bucket_m: f64, reach: i32, cut2: f64) -> Option<f64> {
+    let bx = (gx / bucket_m).floor() as i32;
+    let by = (gy / bucket_m).floor() as i32;
+    let mut best2 = cut2;
+    let mut found = false;
+    for dy in 0..=reach {
+        let min_dy = (dy - 1).max(0) as f64 * bucket_m;
+        if found && min_dy * min_dy >= best2 {
+            break;
+        }
+        let ys = if dy == 0 { [by, i32::MIN] } else { [by - dy, by + dy] };
+        for y in ys {
+            if y < grid.y0 || y > grid.y1 || (found && min_dy * min_dy >= best2) {
+                continue;
+            }
+            let r_f = best2.sqrt() / bucket_m;
+            let m = ((y - by).abs() - 1).max(0) as f64;
+            let dxr = 1 + (r_f * r_f - m * m).max(0.0).sqrt().floor() as i32;
+            for &h in grid.row(y, bx - dxr, bx + dxr) {
+                let h = h as usize;
+                let d2 = (px[h] - gx).powi(2) + (py[h] - gy).powi(2);
+                if d2 <= best2 {
+                    best2 = d2;
+                    found = true;
+                }
+            }
+        }
+    }
+    found.then(|| best2.sqrt())
+}
+
+/// Precomputed `exp(-d(g, q) / L)` per zone `g` and each taper-eligible domestic neighbour pack `q`
+/// within `cut_km`. Packs with no eligible neighbours store nothing.
+struct TaperTable {
+    slot: Vec<u16>,
+    np: usize,
+    zone_off: Vec<usize>,
+    exp_val: Vec<f32>,
+    pairs: usize,
+}
+
+impl TaperTable {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        pack_ranges: &[(usize, usize)],
+        pack_regions: &[&[usize]],
+        grids: &[Grid],
+        taper_eligible: &[bool],
+        nr: usize,
+        px: &[f64],
+        py: &[f64],
+        bucket_m: f64,
+        reach: i32,
+        cut2: f64,
+        taper_km: f64,
+        threads: usize,
+    ) -> TaperTable {
+        let np = pack_ranges.len();
+        let nz = px.len();
+        let mut slot = vec![u16::MAX; np * np];
+        if taper_km <= 0.0 || np < 2 {
+            return TaperTable { slot, np, zone_off: vec![0; nz], exp_val: vec![], pairs: 0 };
+        }
+        let mut nbrs: Vec<Vec<usize>> = vec![vec![]; np];
+        for p in 0..np {
+            for q in 0..np {
+                if p == q {
+                    continue;
+                }
+                let near = grids[p].x0 - reach <= grids[q].x1
+                    && grids[q].x0 - reach <= grids[p].x1
+                    && grids[p].y0 - reach <= grids[q].y1
+                    && grids[q].y0 - reach <= grids[p].y1;
+                if !near {
+                    continue;
+                }
+                let elig = pack_regions[p].iter().any(|&ra| pack_regions[q].iter().any(|&rb| taper_eligible[ra * nr + rb]));
+                if elig {
+                    slot[p * np + q] = nbrs[p].len() as u16;
+                    nbrs[p].push(q);
+                }
+            }
+        }
+        let pairs = nbrs.iter().map(|v| v.len()).sum::<usize>() / 2;
+        if pairs == 0 {
+            return TaperTable { slot, np, zone_off: vec![0; nz], exp_val: vec![], pairs: 0 };
+        }
+        let mut zone_off = vec![0usize; nz];
+        let mut active: Vec<(usize, usize)> = vec![];
+        let mut cursor = 0usize;
+        for (p, &(off, n)) in pack_ranges.iter().enumerate() {
+            let deg = nbrs[p].len();
+            if deg == 0 {
+                continue;
+            }
+            for g in off..off + n {
+                zone_off[g] = cursor;
+                cursor += deg;
+                active.push((g, p));
+            }
+        }
+        let taper_m = taper_km * 1000.0;
+        let parts = par_blocks(active.len(), 32, threads, &|| (), &|_, r| {
+            let mut out = Vec::new();
+            for &(g, p) in &active[r] {
+                for &q in &nbrs[p] {
+                    let e = nearest_in_grid(px[g], py[g], &grids[q], px, py, bucket_m, reach, cut2)
+                        .map_or(0.0, |d| (-d / taper_m).exp() as f32);
+                    out.push(e);
+                }
+            }
+            out
+        });
+        let exp_val: Vec<f32> = parts.into_iter().flatten().collect();
+        debug_assert_eq!(exp_val.len(), cursor);
+        TaperTable { slot, np, zone_off, exp_val, pairs }
+    }
+
+    #[inline]
+    fn slot(&self, p: usize, q: usize) -> u16 {
+        self.slot[p * self.np + q]
+    }
+
+    #[inline]
+    fn at_slot(&self, g: usize, s: u16) -> f32 {
+        if s == u16::MAX { 0.0 } else { self.exp_val[self.zone_off[g] + s as usize] }
+    }
+
+    #[inline]
+    fn get(&self, g: usize, p: usize, q: usize) -> f32 {
+        self.at_slot(g, self.slot(p, q))
+    }
+}
+
+/// Match a `borders.json` seamless key against `region_key` `(country, region_id)`:
+/// accepts tier-0 pack ids (`"fos"` -> `"pack fos"`), country-qualified region keys (`"US:36"`),
+/// and bare region ids (`"36"`).
+fn region_index(region_key: &[(String, String)], id: &str) -> Option<usize> {
+    if id.is_empty() {
+        return None;
+    }
+    let pack = format!("pack {id}");
+    if let Some(i) = region_key.iter().position(|k| k.1 == pack) {
+        return Some(i);
+    }
+    if let Some((cc, r)) = id.split_once(':') {
+        return region_key.iter().position(|k| k.0 == cc && k.1 == r);
+    }
+    region_key.iter().position(|k| k.1 == id)
+}
+
+/// Load `borders.json` `seamless` pairs into the `f32` solver lookup and the exact `f64` record
+/// written back into solved packs' `gravity.joint.seamless` (T-4692).
+fn load_seamless(borders: &Value, region_key: &[(String, String)]) -> (HashMap<(usize, usize), f32>, Vec<(String, String, f64)>) {
+    let mut seamless: HashMap<(usize, usize), f32> = HashMap::new();
+    let mut seam_read: Vec<(String, String, f64)> = vec![];
+    for s in borders["seamless"].as_array().into_iter().flatten() {
+        let (sa, sb) = (s["a"].as_str().unwrap_or(""), s["b"].as_str().unwrap_or(""));
+        if let (Some(a), Some(b)) = (region_index(region_key, sa), region_index(region_key, sb)) {
+            if region_key[a].0 == region_key[b].0 {
+                let f64_val = s["factor"].as_f64().unwrap();
+                let f = f64_val as f32;
+                seamless.insert((a, b), f);
+                seamless.insert((b, a), f);
+                seam_read.push((sa.to_string(), sb.to_string(), f64_val));
+            }
+        }
+    }
+    (seamless, seam_read)
 }

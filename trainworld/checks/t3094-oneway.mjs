@@ -5,7 +5,7 @@
 // light and dark, and of the inspector, in artifacts/trainworld/t3094-*.png.
 // From the maps root, on a Vite of your own (node trainworld/checks/dev-nowatch.mjs 6178):
 //   node trainworld/checks/t3094-oneway.mjs [dev url]
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 import { join } from 'node:path';
 
 const BASE = process.argv.slice(2).find((a) => /^https?:/.test(a)) ?? 'http://localhost:6178/';
@@ -24,7 +24,7 @@ const line = (num) => page.evaluate((num) => { const w = window.tw.world.value, 
 const flag = (id) => page.evaluate((id) => window.tw.world.value.edges.find((e) => e.id === id)?.oneWay ?? 0, id);
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
 
   const ring = await page.evaluate(async ([c, h]) => {
@@ -35,15 +35,15 @@ try {
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p.x, n.y - p.y); if (d < bd) { bd = d; best = n.id; } } return best; };
     const pi = (p) => [{ x: p.x, y: p.y, level: -1 }];
     const res = [], nodes = [];
-    res.push(await cl.edit({ op: 'route', from: { kind: 'free', x: mids[0].x, y: mids[0].y, level: -1 }, to: { kind: 'free', x: mids[1].x, y: mids[1].y, level: -1 }, pis: pi(corners[0]), single: true }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'free', x: mids[0].x, y: mids[0].y, level: -1 }, to: { kind: 'free', x: mids[1].x, y: mids[1].y, level: -1 }, pis: pi(corners[0]), tracks: 1 }));
     await pause(300);
     nodes.push(near(mids[0]), near(mids[1]));
     for (const k of [2, 3]) {
-      res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[k - 1] }, to: { kind: 'free', x: mids[k].x, y: mids[k].y, level: -1 }, pis: pi(corners[k - 1]), single: true }));
+      res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[k - 1] }, to: { kind: 'free', x: mids[k].x, y: mids[k].y, level: -1 }, pis: pi(corners[k - 1]), tracks: 1 }));
       await pause(300);
       nodes.push(near(mids[k]));
     }
-    res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[3] }, to: { kind: 'node', node: nodes[0] }, pis: pi(corners[3]), single: true }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[3] }, to: { kind: 'node', node: nodes[0] }, pis: pi(corners[3]), tracks: 1 }));
     await pause(500);
     for (const n of nodes) { res.push(await cl.edit({ op: 'addStation', at: { kind: 'node', node: n }, platform: 200, name: '' })); await pause(200); }
     res.push(await cl.edit({ op: 'constructAll' }));
@@ -94,7 +94,14 @@ try {
     await page.screenshot({ path: join(ARTIFACTS, name) });
   };
   await shot('t3094-arrows-light.png');
-  const n1 = await page.evaluate(() => window.tw.renderer.oneWayTrack?.size ?? -1);
+  const n1 = await page.evaluate(async () => {
+    const { CHEVRON_STRIDE, CHEVRON_LOOK } = await import('/src/map/oneWayMarks.ts');
+    const buf = window.tw.renderer.net?.oneWayTrack;
+    if (!buf) return -1;
+    let c = 0;
+    for (let i = 0; i + CHEVRON_STRIDE <= buf.length; i += CHEVRON_STRIDE) if ((Math.round(buf[i + CHEVRON_LOOK]) & 3) !== 3) c++;
+    return c;
+  });
   check(n1 > 0, 'chevrons are laid on the one-way piece', `${n1}`);
   await page.evaluate(() => { window.tw.shade.value = 'dark'; });
   await page.waitForTimeout(1000);
@@ -115,8 +122,9 @@ try {
   const f2 = await flag(ring.e01);
   check(f2 === 3 - f1, 'reversing flips the way', `${f1} -> ${f2}`);
   const A2 = await line(A.num), B2 = await line(B.num);
-  // against the new way A must leave the piece; B is on the long way already and stays there
-  check(A2.path.length === 3 && B2.path.length === 3, 'the line that now ran against it takes the long way', `A ${A2.path} B ${B2.path}`);
+  // the ring has no junction, so the way set on one piece went all round it (T-3957): reversed, A runs against the
+  // piece and takes the long way, B gets the short way back
+  check(A2.path.length === 3 && B2.path.length === 1, 'the line that now ran against it takes the long way', `A ${A2.path} B ${B2.path}`);
 
   // one undo each
   await edit({ op: 'undo' });

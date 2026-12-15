@@ -1,15 +1,18 @@
-// T-3166. High-speed track and tram track double up into quad, and tram quad is drawn.
-//  A  a high-speed double doubled up (the inspector's Double up, `doubleUp`): every new piece is high speed, it is
-//     priced as a second high-speed double, a station goes on each pair, a line runs on each pair.
-//  B  the track bar with Tram picked: Quad can be picked, Single is not offered, quad turns Snap to streets off and
-//     turning that on picks Double again; the ghost asks tram + quad and costs twice the double; built, it is four
-//     tram tracks (two tram doubles) and a station goes on each pair.
-//  C  a tram double doubled up: the pair is tram track, priced as a second off-street double.
+// T-3166, T-4024. High-speed and tram track take more tracks (Add a track), and tram quad is drawn.
+//  A  a high-speed double given a track twice (the Select bar's Add a track, `addTrack`): the same pieces, high speed,
+//     3 then 4 tracks, each add 0.4 times the double's price; a line on it between two stations keeps its stops and status.
+//  B  the track bar with Tram picked: Quad can be picked, quad turns Snap to streets off and
+//     turning that on picks Double again; the ghost asks tram + quad and costs 1.8 times the double; built, it is four
+//     tram tracks on one piece.
+//  C  an off-street tram double with a line given a track: 3 tram tracks, 0.4 of an off-street double more, the line kept.
+//  D  stations and a line on the drawn tram quad.
+//  E  (T-4085) a built double with a line given a track: built pieces, the new track blueprint beside the built ones,
+//     the line kept; undo takes it out, Construct builds it.
 // Pictures in artifacts/trainworld/t3166-*.png.
 // From the maps root, on a Vite of your own (node trainworld/checks/dev-nowatch.mjs 6120):
 //   node trainworld/checks/t3166-quad.mjs [dev url]
 import { join } from 'node:path';
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 
 const BASE = process.argv.slice(2).find((a) => /^https?:/.test(a)) ?? 'http://localhost:6120/';
 const SHADES = process.argv.includes('--dark') ? ['dark'] : ['light', 'dark'];
@@ -33,7 +36,7 @@ const edges = () => page.evaluate(() => window.tw.world.value.edges.map((e) => (
 const ui = (fn) => page.evaluate(fn);
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
   await page.evaluate(async () => { window.__m = await import('/src/game/ui.ts'); });
   await page.evaluate(([c]) => {
@@ -43,31 +46,75 @@ try {
     window.__t = { P, ll };
   }, [RC]);
   const jump = async (p, zoom) => { await page.evaluate(([p, z]) => window.tw.map.jumpTo({ center: window.__t.ll(window.__t.P(p[0], p[1])), zoom: z }), [p, zoom]); await settle(); };
-  const route = (from, to, extra) => page.evaluate(([from, to, extra]) => { const { P } = window.__t; return window.tw.client.edit({ op: 'route', from: { kind: 'free', ...P(...from), level: 0 }, to: { kind: 'free', ...P(...to), level: 0 }, pis: [], single: false, ramp: false, ...extra }); }, [from, to, extra]);
+  const route = (from, to, extra) => page.evaluate(([from, to, extra]) => { const { P } = window.__t; return window.tw.client.edit({ op: 'route', from: { kind: 'free', ...P(...from), level: 0 }, to: { kind: 'free', ...P(...to), level: 0 }, pis: [], tracks: 2, ramp: false, ...extra }); }, [from, to, extra]);
 
-  // ---- A: high-speed double doubled up
+  // stations at a quarter and three quarters along piece `id` (as first drawn) and a line between them; the line's
+  // id. A station splits its piece, so each goes on the piece of that kind nearest its point now.
+  const stationsAndLine = async (name, id) => {
+    const ids = [];
+    for (const f of [0.25, 0.75]) {
+      const r = await page.evaluate(async ([id, f]) => {
+        const w = window.tw.world.value, ed0 = w.edges.find((x) => x.id === id);
+        const tram = ed0.kind === 3;
+        window.__ends ??= {};
+        const ends = (window.__ends[id] ??= [w.nodes.get(ed0.a), w.nodes.get(ed0.b)].map((n) => [n.x, n.y]));
+        const x = ends[0][0] + f * (ends[1][0] - ends[0][0]), y = ends[0][1] + f * (ends[1][1] - ends[0][1]);
+        const dist = (e) => { const a = w.nodes.get(e.a), b = w.nodes.get(e.b); const t = Math.max(0, Math.min(1, ((x - a.x) * (b.x - a.x) + (y - a.y) * (b.y - a.y)) / ((b.x - a.x) ** 2 + (b.y - a.y) ** 2))); return Math.hypot(a.x + t * (b.x - a.x) - x, a.y + t * (b.y - a.y) - y); };
+        const cur = w.edges.filter((e) => e.hsr === ed0.hsr && e.kind === ed0.kind).sort((p, q) => dist(p) - dist(q))[0];
+        const ids0 = new Set([...w.nodes.values()].filter((n) => n.platform > 0).map((n) => n.id));
+        const a = await window.tw.client.edit({ op: 'addStation', at: { kind: 'edge', edge: cur.id, x, y }, platform: tram ? 40 : 160, name: 'S' });
+        const n = [...window.tw.world.value.nodes.values()].filter((n) => n.platform > 0 && !ids0.has(n.id));
+        return { ok: a.ok, issues: a.issues, node: n[0]?.id };
+      }, [id, f]);
+      check(r.ok && r.node !== undefined, `${name}: a station at ${f} along piece ${id}`, JSON.stringify(r));
+      if (r.node !== undefined) ids.push(r.node);
+    }
+    if (ids.length !== 2) return null;
+    const l = await edit({ op: 'addLine', stops: ids, name: `L${id}`, colour: '#c33' });
+    check(l.ok, `${name}: a line on piece ${id}`, JSON.stringify(l));
+    await wait(500);
+    return l.ok ? l.line : null;
+  };
+  const lineState = (id) => page.evaluate((id) => { const w = window.tw.world.value, l = w.save.lines.find((x) => x.id === String(id) || x.num === id); return l ? { stops: l.stops.map(Number), status: w.lineStats[l.id]?.status ?? null } : null; }, id);
+
+  // T-4024: Add a track on every piece of a double, `addTrack` and its preview (price US$M, segments taking a
+  // track, segments picked). Edge costs are US$.
+  const sum = (es) => es.reduce((s, e) => s + e.cost, 0) / 1e6;
+  const near = (a, b) => Math.abs(a - b) < 0.005 * Math.max(Math.abs(b), 1e-9);
+  const addTrack = async (name, ids, double0) => {
+    const q = await page.evaluate((ids) => window.tw.client.query({ what: 'addTrack', edges: ids, side: 0 }).then((a) => a && [...a]), ids);
+    check(q && q[0] > 0 && q[1] === 1 && q[2] === 1 && q.length === 3, `${name}: Add a track is offered on one segment`, JSON.stringify(q));
+    // (double0 null: on street grid, where adding track adds no road crossing charge)
+    if (double0 !== null) check(q && near(q[0], 0.4 * double0), `${name}: its price is 0.4 times the double's`, `${q?.[0]} vs ${0.4 * double0}`);
+    const r = await edit({ op: 'addTrack', edges: ids, side: 0 });
+    check(r.ok, `${name}: Add a track works`, JSON.stringify(r));
+    await wait(800);
+    const out = (await edges()).filter((e) => ids.includes(e.id));
+    out.price = q?.[0];
+    return out;
+  };
+
+  // ---- A: a high-speed double with two stations and a line, made 3 tracks, then 4; the line kept
   let r = await route([-1200, -1500], [1200, -1500], { hsr: true, design: 320 });
   check(r.ok, 'A: a high-speed double is drawn', JSON.stringify(r));
   await wait(600);
   const a0 = await edges();
-  const hs = a0.filter((e) => e.hsr);
-  check(hs.length >= 1 && hs.every((e) => e.tracks === 2), 'A: one high-speed double', JSON.stringify(a0));
-  const q = await page.evaluate((id) => window.tw.client.query({ what: 'doubleUp', edge: id }), hs[0].id);
-  check(q && q[0] > 0, 'A: Double up is offered on high-speed track with a price', JSON.stringify(q));
-  const cost0 = await page.evaluate(() => window.tw.world.value.blueprintCost ?? null);
-  r = await edit({ op: 'doubleUp', edge: hs[0].id });
-  check(r.ok, 'A: Double up works on the high-speed double', JSON.stringify(r));
-  await wait(800);
-  const a1 = await edges();
-  const hs1 = a1.filter((e) => e.hsr);
-  check(hs1.length === 2 * hs.length && a1.length === 2 * a0.length, 'A: a high-speed pair for each piece', `${hs1.length} of ${a1.length}`);
-  check(hs1.every((e) => e.tracks === 2 && !e.built), 'A: the pair is blueprint high-speed double');
-  const costs = a1.map((e) => e.cost).filter((c) => typeof c === 'number');
-  if (costs.length === a1.length) check(Math.abs(a1.filter((e) => !hs.some((h) => h.id === e.id)).reduce((s, e) => s + e.cost, 0) - hs.reduce((s, e) => s + e.cost, 0)) < 0.03 * hs.reduce((s, e) => s + e.cost, 0), 'A: the pair costs about what the first double does (the pair swings out at the ends)');
-  r = await edit({ op: 'doubleUp', edge: hs[0].id });
-  check(!r.ok, 'A: a second Double up is refused', JSON.stringify(r));
+  check(a0.filter((e) => e.hsr).length >= 1 && a0.every((e) => !e.hsr || e.tracks === 2), 'A: one high-speed double', JSON.stringify(a0));
+  const lineA = await stationsAndLine('A', a0.find((e) => e.hsr).id);
+  const hs = (await edges()).filter((e) => e.hsr);
+  const hsIds = hs.map((e) => e.id);
+  const lineA0 = await lineState(lineA);
+  const a3 = await addTrack('A', hsIds, sum(hs));
+  check(a3.length === hs.length && (await edges()).length === a0.length + 2, 'A: the same pieces, no new ones', `${a3.length} of ${hs.length}`);
+  check(a3.every((e) => e.hsr && e.tracks === 3 && !e.built), 'A: each piece is 3 blueprint high-speed tracks', JSON.stringify(a3));
+  check(near(sum(a3), 1.4 * sum(hs)), 'A: 3 tracks cost 1.4 doubles', `${sum(a3)} vs ${sum(hs)}`);
+  const a4 = await addTrack('A again', hsIds, sum(hs));
+  check(a4.every((e) => e.hsr && e.tracks === 4), 'A: a second add makes 4 high-speed tracks', JSON.stringify(a4));
+  check(near(sum(a4), 1.8 * sum(hs)), 'A: 4 tracks cost 1.8 doubles', `${sum(a4)} vs ${sum(hs)}`);
+  const lineA1 = await lineState(lineA);
+  check(lineA0 && JSON.stringify(lineA1) === JSON.stringify(lineA0), 'A: the line keeps its stops and status', `${JSON.stringify(lineA0)} -> ${JSON.stringify(lineA1)}`);
   await jump([0, -1500], 14);
-  await shot('hsr-doubled-up-blueprint');
+  await shot('hsr-added-blueprint');
 
   // ---- B: tram quad in the track bar
   const B = await ui(() => {
@@ -86,7 +133,8 @@ try {
   await ui(() => { const m = window.__m; m.tool.value = 'track'; m.setQuadTrack(true); m.buildLevel.value = 0; });
   await wait(400);
   const bar = await page.evaluate(() => [...document.querySelectorAll('.track-bar .tb-count button')].map((b) => b.getAttribute('aria-label')));
-  check(bar.length === 2, 'B: Tram shows two count buttons, Double and Quad', JSON.stringify(bar));
+  // (single tram track is offered since T-3563: trams path as trains)
+  check(bar.length === 3, 'B: Tram shows the three count buttons, Quad among them', JSON.stringify(bar));
   await page.evaluate(() => document.querySelector('.track-bar .tb-streets')?.click());
   await wait(200);
   const afterStreets = await ui(() => ({ quad: window.__m.quadTrack.value, streets: window.__m.snapStreets.value }));
@@ -125,7 +173,7 @@ try {
   await page.mouse.move(ex - 30, ey, { steps: 2 });
   await page.mouse.move(ex, ey, { steps: 3 });
   const gd = await ghostCost();
-  check(gd?.ok && gq?.cost > 1.8 * gd.cost && gq.cost < 2.2 * gd.cost, 'B: the tram quad costs about twice the tram double', `${gq?.cost} vs ${gd?.cost}`);
+  check(gd?.ok && Math.abs(gq?.cost / gd.cost - 1.8) < 0.05, 'B: the tram quad costs about 1.8 times the tram double', `${gq?.cost} vs ${gd?.cost}`);
   await ui(() => window.__m.setQuadTrack(true));
   await page.mouse.move(ex - 30, ey, { steps: 2 });
   await page.mouse.move(ex, ey, { steps: 3 });
@@ -136,68 +184,64 @@ try {
   await wait(2000);
   await ui(() => { window.__m.tool.value = 'select'; });
   const made = (await edges()).filter((e) => !before.includes(e.id));
-  check(made.length >= 2 && made.every((e) => e.kind === 3 && e.tracks === 2), 'B: building it makes tram double pieces, two side by side', JSON.stringify(made));
+  check(made.length === 1 && made.every((e) => e.kind === 3 && e.tracks === 4), 'B: building it makes one four-track tram piece', JSON.stringify(made));
 
-  // ---- C: a tram double doubled up
+  // ---- C: an off-street tram double with two stations and a line, made 3 tracks; the line kept
   r = await route([-1200, 1500], [1200, 1500], { tram: true });
   check(r.ok, 'C: a tram double is drawn', JSON.stringify(r));
   await wait(600);
-  const c0 = await edges();
-  const tr = c0.filter((e) => e.kind === 3 && !before.includes(e.id) && !made.some((m) => m.id === e.id));
-  const qc = await page.evaluate((id) => window.tw.client.query({ what: 'doubleUp', edge: id }), tr[0].id);
-  check(qc && qc[0] > 0, 'C: Double up is offered on tram track with a price', JSON.stringify(qc));
-  r = await edit({ op: 'doubleUp', edge: tr[0].id });
-  check(r.ok, 'C: Double up works on the tram double', JSON.stringify(r));
-  await wait(800);
-  const c1 = await edges();
-  const tr1 = c1.filter((e) => e.kind === 3);
-  check(tr1.length === c0.filter((e) => e.kind === 3).length + tr.length && c1.every((e) => !e.hsr || true), 'C: a tram pair for each piece', `${tr1.length}`);
+  const c0 = (await edges()).filter((e) => e.kind === 3 && !before.includes(e.id) && !made.some((m) => m.id === e.id));
+  check(c0.length >= 1 && c0.every((e) => e.tracks === 2), 'C: one off-street tram double', JSON.stringify(c0));
+  const lineC = await stationsAndLine('C', c0[0].id);
+  const tr = (await edges()).filter((e) => e.kind === 3 && !before.includes(e.id) && !made.some((m) => m.id === e.id));
+  const lineC0 = await lineState(lineC);
+  const c3 = await addTrack('C', tr.map((e) => e.id), sum(tr));
+  check(c3.length === tr.length && c3.every((e) => e.kind === 3 && e.tracks === 3), 'C: each piece is 3 tram tracks', JSON.stringify(c3));
+  check(near(sum(c3), 1.4 * sum(tr)), 'C: 3 tram tracks cost 1.4 off-street doubles', `${sum(c3)} vs ${sum(tr)}`);
+  const lineC1 = await lineState(lineC);
+  check(lineC0 && JSON.stringify(lineC1) === JSON.stringify(lineC0), 'C: the line keeps its stops and status', `${JSON.stringify(lineC0)} -> ${JSON.stringify(lineC1)}`);
 
-  // ---- D: a station on each pair and a line on each pair, on all three quads
-  const all = await edges();
-  const groups = {
-    'high-speed doubled up': all.filter((e) => e.hsr),
-    'tram quad drawn': made,
-    'tram doubled up': all.filter((e) => e.kind === 3 && !made.some((m) => m.id === e.id) && e.id >= tr[0].id),
-  };
-  for (const [name, es] of Object.entries(groups)) {
-    check(es.length === 2, `D: ${name}: two double pieces`, JSON.stringify(es.map((e) => e.id)));
-    const lines = [];
-    for (const e of es) {
-      const ids = [];
-      for (const f of [0.25, 0.75]) {
-        const r = await page.evaluate(async ([id, f, tram]) => {
-          const w = window.tw.world.value, ed0 = w.edges.find((x) => x.id === id);
-          window.__ends ??= {};
-          const ends = (window.__ends[id] ??= [w.nodes.get(ed0.a), w.nodes.get(ed0.b)].map((n) => [n.x, n.y]));
-          const x = ends[0][0] + f * (ends[1][0] - ends[0][0]), y = ends[0][1] + f * (ends[1][1] - ends[0][1]);
-          // the piece the point is on now (a station splits its piece)
-          const dist = (e) => { const a = w.nodes.get(e.a), b = w.nodes.get(e.b); const t = Math.max(0, Math.min(1, ((x - a.x) * (b.x - a.x) + (y - a.y) * (b.y - a.y)) / ((b.x - a.x) ** 2 + (b.y - a.y) ** 2))); return Math.hypot(a.x + t * (b.x - a.x) - x, a.y + t * (b.y - a.y) - y); };
-          const cur = w.edges.filter((e) => e.hsr === ed0.hsr && e.kind === ed0.kind).sort((p, q) => dist(p) - dist(q))[0];
-          const ids0 = new Set([...w.nodes.values()].filter((n) => n.platform > 0).map((n) => n.id));
-          const a = await window.tw.client.edit({ op: 'addStation', at: { kind: 'edge', edge: cur.id, x, y }, platform: tram ? 40 : 160, name: 'S' });
-          const n = [...window.tw.world.value.nodes.values()].filter((n) => n.platform > 0 && !ids0.has(n.id));
-          return { ok: a.ok, issues: a.issues, node: n[0]?.id, kind: n[0]?.kind };
-        }, [e.id, f, e.kind === 3]);
-        check(r.ok && r.node !== undefined, `D: ${name}: a station on piece ${e.id} at ${f}`, JSON.stringify(r));
-        if (r.node !== undefined) ids.push(r.node);
-      }
-      if (ids.length === 2) {
-        const l = await edit({ op: 'addLine', stops: ids, name: `L${e.id}`, colour: '#c33' });
-        check(l.ok, `D: ${name}: a line on piece ${e.id}`, JSON.stringify(l));
-        lines.push(l.ok);
-      }
-    }
-    await wait(500);
-  }
+  for (const e of made) await stationsAndLine('D: tram quad drawn', e.id);
   const bad0 = await page.evaluate(() => window.tw.world.value.lines?.map((l) => ({ id: l.id, ok: l.broken !== true })) ?? []);
   console.log('lines:', JSON.stringify(bad0));
+  // ---- E (T-4085): a built double given a track: the pieces stay built, the new track is blueprint beside the built
+  // ones (`plannedSlots`) and the line keeps its status; undo takes it out; Construct builds it
+  r = await route([2500, -1500], [4900, -1500], {});
+  check(r.ok, 'E: a double is drawn', JSON.stringify(r));
+  await wait(600);
+  const others = new Set([...a0, ...tr, ...made].map((e) => e.id).concat(before));
+  const e0 = (await edges()).filter((e) => !others.has(e.id) && !e.hsr && e.kind === 0);
+  const lineE = await stationsAndLine('E', e0[0].id);
+  const builtE = await edit({ op: 'constructAll' });
+  check(builtE.ok, 'E: constructed', JSON.stringify(builtE));
+  await wait(800);
+  const rows = () => page.evaluate(() => window.tw.world.value.edges.filter((e) => (e.kind ?? 0) === 0 && !e.hsr && e.built).map((e) => ({ id: e.id, tracks: e.tracks, planned: e.plannedSlots ?? [] })));
+  const de = (await rows()).filter((e) => !others.has(e.id));
+  const dIds = de.map((e) => e.id), mine = (v) => v.filter((e) => dIds.includes(e.id));
+  const lineE0 = await lineState(lineE);
+  const e3 = await addTrack('E', dIds, null);
+  check(e3.every((e) => e.built && e.tracks === 3), 'E: built pieces of 3 tracks', JSON.stringify(e3));
+  const pe = mine(await rows());
+  check(pe.length === de.length && pe.every((e) => e.planned.length === 1), 'E: one track a piece is blueprint', JSON.stringify(pe));
+  check(JSON.stringify(await lineState(lineE)) === JSON.stringify(lineE0), 'E: the line keeps its stops and status', JSON.stringify(lineE0));
+  check(lineE0 !== null, 'E: a line on it', String(lineE));
+  await jump([3700, -1500], 17);
+  await shot('built-added-blueprint');
+  const un = await edit({ op: 'undo' });
+  await wait(600);
+  check(un.ok && mine(await rows()).every((e) => e.tracks === 2 && !e.planned.length), 'E: undo takes the blueprint track out', JSON.stringify(un));
+  const e3b = await addTrack('E again', dIds, null);
+  const ce = await edit({ op: 'constructAll' });
+  await wait(800);
+  check(ce.ok && mine(await rows()).every((e) => e.tracks === 3 && !e.planned.length), 'E: Construct builds it', JSON.stringify(ce));
+  check(near(ce.charge ?? 0, e3b.price), 'E: Construct charges the preview price', `${ce.charge} vs ${e3b.price}`);
+
   // a save round trip keeps every kind
   const rt = await page.evaluate(async () => { const s = await window.tw.client.save?.(); return s ? 1 : 0; }).catch(() => 0);
   console.log('save round trip available:', rt);
   for (const sh of SHADES) {
     await page.evaluate((sh) => { window.__m.shade.value = sh; }, sh);
-    for (const [nm, y, z] of [['hsr', -1500, 17], ['tram-quad', 0, 17], ['tram-doubled', 1500, 17]]) {
+    for (const [nm, y, z] of [['hsr', -1500, 17], ['tram-quad', 0, 17], ['tram-added', 1500, 17]]) {
       await jump([-300, y], z);
       await shot(`${nm}-${sh}`);
     }

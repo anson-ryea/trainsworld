@@ -4,16 +4,17 @@
 import { t, tRich } from "../i18n";
 import type { ComponentChild, ComponentChildren } from "preact";
 import { distance, levelLabel, moneyShort, speed } from "../game/format";
-import { bulletNode } from "../ui/bullet";
+import { bulletNode } from "../game/bullet";
 import { shapeOf } from "../game/lineShapeState";
 import { describeIssues } from "../game/issues";
 import { idleLines } from "../game/lineRunning";
-import { inkOn, LEVEL_COLOURS, rgb, speedColour, TRACK_TYPE_COLOURS } from "../game/palette";
+import { sortLines } from "../game/placeLineOrder";
+import { inkOn, levelColour, rgb, speedColour, TRACK_TYPE_COLOURS } from "../game/palette";
 import { buildMode, type BuildKind } from "../game/buildMode";
 import { BASE_M_PER_KM, trackMult } from "../ui/trackPrice";
 import { TERRAIN_COLOURS, TERRAIN_NAMES, TERRAIN_SURCHARGES, WATER_SURCHARGE } from "../game/terrain";
 import { guideVerbose, highSpeed, trackType, type TrackType } from "../game/ui";
-import type { Level, LineInput } from "../game/types";
+import { fifths, LEVEL_CAP, type Level, type LineInput } from "../game/types";
 import type { PreviewAnswer } from "../workers/clockClient";
 import { onScreen, placeAt } from "./screenPlace";
 
@@ -65,30 +66,50 @@ function icon(path: string, name: string): SVGSVGElement {
   return svg;
 }
 
-/** The icon and chip for an elevation (a drawn stroke's level is rounded, as the shader colours it). */
+/** The icon and chip for an elevation (a drawn stroke's level to the nearest fifth, as the shader colours it). */
 export function elevationFact(level: number, ...also: number[]): HTMLSpanElement {
   const s = document.createElement("span");
   s.className = "tag-fact";
   s.append(icon(ELEVATION_PATH, t("trackTagRows.level")));
   for (const v of [level, ...also]) {
-    const l = Math.max(-3, Math.min(3, Math.round(v))) as Level;
-    s.append(chip(levelLabel(l), LEVEL_COLOURS[l]));
+    const l = Math.max(-LEVEL_CAP, Math.min(LEVEL_CAP, fifths(v))) as Level;
+    s.append(chip(levelLabel(l), levelColour(l)));
   }
   return s;
 }
 
-/** The track count buttons' icons (ui/widgets.tsx `Icon.tracks1/2/4`), seen through a 16-unit window at 16 px so
+/** The track count buttons' icons (map/icons.tsx `Icon.tracks1/2` and `TracksMore`'s four lines), seen through a 16-unit window at 16 px so
  * their 2-unit strokes land on whole pixels. */
 const TRACK_COUNT_PATHS = { 1: "M10 3v14", 2: "M6 3v14M14 3v14", 4: "M4 3v14M8 3v14M12 3v14M16 3v14" } as const;
-const TRACK_COUNT_NAMES = { 1: "toolBar.singleTrack", 2: "toolBar.doubleTrack", 4: "toolBar.quadTrack" } as const;
+const trackCountName = (n: number) => (n === 1 ? t("toolBar.singleTrack") : n === 2 ? t("toolBar.doubleTrack") : t("toolBar.moreTracks", { count: n }));
 
-/** T-3714: a track count as the count button's icon, in the track type's colour; by default what the track tool
- * builds. */
-export function trackCountIcon(mode: BuildKind = buildMode(true).mode, count: 1 | 2 | 4 = buildMode(true).count): SVGSVGElement {
-  const svg = icon(TRACK_COUNT_PATHS[count], t(TRACK_COUNT_NAMES[count]));
+/** T-3714: a track count as the count button's icon (four lines for any count past 2, named with its count, T-3968), in
+ * the track type's colour; by default what the track tool builds. */
+export function trackCountIcon(mode: BuildKind = buildMode(true).mode, count: number = buildMode(true).count): SVGSVGElement {
+  const svg = icon(TRACK_COUNT_PATHS[count === 1 ? 1 : count === 2 ? 2 : 4], trackCountName(count));
   svg.setAttribute("viewBox", "2 2 16 16");
   svg.classList.add("tracks");
   svg.style.color = TRACK_TYPE_COLOURS[mode];
+  return svg;
+}
+
+/** T-4792: an arrowhead's outline in a 16-unit window, the tip at the right, filled (the elevation icon's are open), and the
+ * same at the left for track run both ways. */
+const WAY_HEAD = "M15 8L10 4.5V11.5Z", WAY_TAIL = "M1 8L6 4.5V11.5Z";
+
+/** T-4792: the way a track's trains run, as an arrow pointing `deg` degrees clockwise from screen right (as the track lies
+ * on screen); `both`: a head at each end; `name` its label. */
+export function wayArrow(deg: number, both: boolean, name: string): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("class", "tag-icon way");
+  svg.setAttribute("aria-label", name);
+  svg.style.transform = `rotate(${deg}deg)`;
+  const shaft = document.createElementNS(ns, "path"), heads = document.createElementNS(ns, "path");
+  shaft.setAttribute("d", both ? "M5.5 8H10.5" : "M1.5 8H10.5");
+  heads.setAttribute("d", both ? WAY_HEAD + WAY_TAIL : WAY_HEAD);
+  heads.setAttribute("class", "head");
+  svg.append(shaft, heads);
   return svg;
 }
 
@@ -216,7 +237,7 @@ export function lineBullet(l: LineInput, small = false): HTMLSpanElement {
 export function lineBullets(lines: LineInput[], heading?: (l: LineInput) => number | null): HTMLDivElement {
   const d = document.createElement("div");
   d.className = "tag-lines";
-  d.append(...lines.map((l) => {
+  d.append(...sortLines(lines).map((l) => {
     const b = lineBullet(l), deg = heading?.(l) ?? null;
     if (deg === null) return b;
     const w = document.createElement("span");
@@ -227,13 +248,18 @@ export function lineBullets(lines: LineInput[], heading?: (l: LineInput) => numb
   return d;
 }
 
-/** T-3111: a small chevron in a line's colour, pointing `deg` degrees clockwise from screen right. */
+/** CSS px per unit of `headingChevron`'s drawing, before any scale */
+export const CHEV_PX_PER_UNIT = 16 / 14;
+
+/** T-3111: a small chevron in a line's colour, pointing `deg` degrees clockwise from screen right. A 60 degree V
+ * (T-5293) with its ink's centre of mass on the box centre (0.35 units ahead of its arms' middle, as the arms overlap
+ * at the tip), so it looks centred in a circle at any rotation. */
 export function headingChevron(colour: string, deg: number): HTMLSpanElement {
   const c = document.createElement("span");
   c.className = "heading-chevron";
   c.style.color = colour;
   c.style.transform = `rotate(${deg.toFixed(1)}deg)`;
-  c.innerHTML = '<svg viewBox="0 0 14 14" width="16" height="16" style="display:block;overflow:visible"><path d="M3 3.5 L10 7 L3 10.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  c.innerHTML = `<svg viewBox="0 0 14 14" width="${14 * CHEV_PX_PER_UNIT}" height="${14 * CHEV_PX_PER_UNIT}" style="display:block;overflow:visible"><path d="M4.32 3.5 L10.38 7 L4.32 10.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   return c;
 }
 

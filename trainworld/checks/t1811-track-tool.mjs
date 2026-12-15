@@ -6,7 +6,7 @@
 // (one undo puts it back), a short click on it starts a branch there, and the squares show.
 // Screenshots to artifacts/trainworld/t1811/. One PASS or FAIL line each.
 import { readFile, mkdir } from 'node:fs/promises';
-import { launchChrome, importSave, REAL_SAVE, GL, ARTIFACTS } from './lib.mjs';
+import { GAME_NAVIGATION, launchChrome, importSave, REAL_SAVE, GL, ARTIFACTS } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6183/';
 const FRESH = process.argv[3] === 'fresh';
@@ -22,7 +22,7 @@ const report = (ok, what, detail = '') => {
 try {
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log('pageerror', e.message));
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.tools, undefined, { timeout: 180000 });
   if (!FRESH) {
     await importSave(page, await readFile(REAL_SAVE));
@@ -33,7 +33,7 @@ try {
   const edge = await page.evaluate(async ([A, B]) => {
     const tw = window.tw, a = tw.lngLatToPack(...A), b = tw.lngLatToPack(...B);
     const before = new Set(tw.world.value.edges.map((e) => e.id));
-    const r = await tw.client.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: 0 }, to: { kind: 'free', x: b.x, y: b.y, level: 0 }, pis: [], single: false });
+    const r = await tw.client.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: 0 }, to: { kind: 'free', x: b.x, y: b.y, level: 0 }, pis: [], tracks: 2 });
     return r?.ok ? tw.world.value.edges.find((e) => !before.has(e.id))?.id ?? null : null;
   }, [A, B]);
   if (edge === null) throw new Error('the blueprint piece was not placed');

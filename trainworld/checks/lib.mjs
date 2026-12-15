@@ -3,13 +3,18 @@
 // Vite of its own, and the demand worker run in Node. Import it from a check next to it:
 //   import { playwright, launchChrome, collectErrors } from './lib.mjs';
 import { spawn } from 'node:child_process';
+import { progress } from './lib/progress.mjs';
 import { readdir, mkdtemp, mkdir, rm, stat } from 'node:fs/promises';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { corePlan, chromeAffinity, workersInit } from './cores.mjs';
+import { corePlan, chromeAffinity, watchChrome, workersInit } from './cores.mjs';
+
+// Let the game's ready wait cover cold Vite module loads.
+export const GAME_NAVIGATION = { waitUntil: 'commit', timeout: 90000 };
 
 export const HERE = fileURLToPath(new URL('.', import.meta.url));
 export const MAPS = fileURLToPath(new URL('../../', import.meta.url));
@@ -86,6 +91,8 @@ export async function staleTempProfiles(days = 1) {
  * @returns {Promise<{ ctx: import('playwright').BrowserContext, close: () => Promise<void>, profile: string }>}
  */
 export async function launchChrome({ prefix = 'tw-check-', profile, fresh = true, size = [1400, 900], args = GL, ...options } = {}) {
+  // T-4154: the claim comes first, so no Chrome exists before the cores it may use (a claim can wait at the cap for minutes)
+  const plan = corePlan();
   const { chromium } = await playwright();
   const temp = profile ? null : await tempProfile(prefix);
   if (temp) profile = temp.dir;
@@ -93,17 +100,18 @@ export async function launchChrome({ prefix = 'tw-check-', profile, fresh = true
   try {
     const ctx = await chromium.launchPersistentContext(profile, { executablePath: CHROME, headless: true, viewport: { width: size[0], height: size[1] }, args, ...options });
     // T-2630: Chrome keeps to this check's cores, and the page to a matching worker count
-    const plan = corePlan();
+    let unwatch = () => {};
     if (plan) {
       await ctx.addInitScript(workersInit(plan.workers));
       const a = chromeAffinity({ profile, mask: plan.mask });
       console.log(`      chrome pinned: ${a.count} processes, affinity ${a.masks.join(' ')}`);
+      unwatch = watchChrome({ profile, mask: plan.mask });
     }
     return { ctx, profile, close: async () => {
       try {
         if (plan) { const a = chromeAffinity({ profile }); console.log(`      chrome at close: ${a.count} processes, affinity ${a.masks.join(' ')}`); }
         await ctx.close();
-      } finally { await temp?.remove().catch(() => {}); }
+      } finally { unwatch(); await temp?.remove().catch(() => {}); }
     } };
   } catch (e) {
     await temp?.remove().catch(() => {});
@@ -121,6 +129,40 @@ export function collectErrors(page, errors, ignore = NOISE, ignoreUrl = null) {
 /** post the bytes of a save to the page as an import; the page's performance.now() as it posts */
 export const importSave = (page, bytes) => page.evaluate((data) => { const b = Uint8Array.from(data).buffer; const t = performance.now(); window.tw.client.post({ kind: 'import', bytes: b }, [b]); return t; }, Array.from(bytes));
 
+export const keepLegacyButton = (page) => page.locator('dialog.confirmation[open] button', { hasText: 'Keep legacy' });
+
+/**
+ * Wait for load-time confirmation modals (such as the legacy stations question on a loaded save) to
+ * settle and answer them with "Keep legacy" when offered (otherwise the dialog's cancel/close
+ * button), so checks that drive the map with real mouse events start with no modal open.
+ */
+export async function dismissLoadDialogs(page, { timeout = 30000 } = {}) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const state = await page.evaluate(async () => {
+      if (document.querySelector('dialog.confirmation[open]')) return 'open';
+      try {
+        const [{ legacyPromptPending, loadChanges }, { startup }] = await Promise.all([
+          import('/src/game/ui.ts'),
+          import('/src/game/loading.ts'),
+        ]);
+        if (startup.value !== 'ready' || legacyPromptPending.value || loadChanges.value.length > 0) return 'pending';
+      } catch { /* built bundle: no /src modules */ }
+      return 'clear';
+    });
+    if (state === 'clear') return;
+    if (state === 'open') {
+      const keep = keepLegacyButton(page);
+      const btn = (await keep.count()) > 0 ? keep.first() : page.locator('dialog.confirmation[open] .confirmation-actions button').first();
+      await btn.click();
+      await page.waitForFunction(() => !document.querySelector('dialog.confirmation[open]'), undefined, { timeout: Math.max(1000, deadline - Date.now()) });
+    } else {
+      await page.waitForTimeout(100);
+    }
+  }
+  throw new Error('load dialogs did not clear before timeout');
+}
+
 /**
  * Wait for a demand final. Strict: the newest solve's final, none waiting, never a cached result's
  * (version 0: shown before the network arrives, it can be the only entry, T-1539). `strict: false` takes the
@@ -130,12 +172,17 @@ export const importSave = (page, bytes) => page.evaluate((data) => { const b = U
  * sent after it, and the view never takes its version, so the log's last entry stays one the view never reaches.
  * A check that reads the log the same way takes `d.log.findLast((x) => !d.client.fversions?.has(x.version))`.
  */
-export const demandFinal = (page, { timeout = 300000, polling = 500, strict = true, after = null, held = false, lines = null } = {}) =>
-  page.waitForFunction(({ strict, after, held, lines }) => {
+export const demandFinal = async (page, { timeout = 300000, polling = 500, strict = true, after = null, held = false, lines = null } = {}) => {
+  const check = ({ strict, after, held, lines, describe }) => {
     const d = window.twDemand, s = d?.log?.findLast((x) => !d.client.fversions?.has(x.version)), v = d?.view?.();
+    if (describe) return `round ${v?.round ?? '?'}, view v${v?.version ?? '?'}, newest solve v${s?.version ?? '?'}`;
     return !!v && (!strict || (s && v.version === s.version && v.version !== 0)) && v.final && !d.client.waiting
       && (after === null || v.version > after) && (!held || !window.tw.clock.held.peek()) && (lines === null || v.lines.size > lines);
-  }, { strict, after, held, lines }, { timeout, polling });
+  };
+  const status = progress('waiting for trips', { sample: () => page.evaluate(check, { describe: true }) });
+  try { return await page.waitForFunction(check, { strict, after, held, lines }, { timeout, polling }); }
+  finally { status.done(); }
+};
 
 /**
  * A line of stations through `pts` ([lng, lat] each), built with the edit API: track between them,
@@ -149,19 +196,23 @@ export const buildLine = (page, pts, { name = 'Check', colour = '#0a7d3b', train
   const xy = PTS.map(([lng, lat]) => { const p = tw.lngLatToPack(lng, lat); return [p.x, p.y]; });
   const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p[0], n.y - p[1]); if (d < bd) { bd = d; best = n.id; } } return best; };
   const pause = (ms) => new Promise((d) => setTimeout(d, ms));
-  await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: -1 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: -1 }, pis: [], single: false });
+  await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: -1 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: -1 }, pis: [], tracks: 2 });
   for (let k = 2; k < xy.length; k++) {
     await pause(wait.route ?? 300);
-    await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: -1 }, pis: [], single: false });
+    await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: -1 }, pis: [], tracks: 2 });
   }
   await pause(wait.settle ?? 500);
   for (const p of xy) { await c.edit({ op: 'addStation', at: { kind: 'node', node: near(p) }, platform: 200, name: '' }); await pause(wait.station ?? 200); }
   const built = await c.edit({ op: 'constructAll' });
   await pause(wait.settle ?? 500);
   const r = await c.edit({ op: 'addLine', stops: xy.map(near), name, colour });
+  // addLine may leave its crossovers (and turnbacks) as blueprint; on built track finalizeLineCrossovers builds them
+  // itself, so NothingToConstruct there is no refusal
+  const more = built?.ok === false || !r?.ok ? null : await c.edit({ op: 'constructAll' });
+  const left = more?.ok === false && !(more.issues.length === 1 && more.issues[0] === 'NothingToConstruct') ? more : built;
   if (trains && r?.line !== undefined) await c.edit({ op: 'setTrainCount', line: r.line, trains });
   // T-1561: a line past the cash stays planned, so nothing is built and demand has nothing to solve
-  return built?.ok === false && r ? { ...r, ok: false, issues: [...(r.issues ?? []), ...built.issues] } : r;
+  return left?.ok === false && r ? { ...r, ok: false, issues: [...(r.issues ?? []), ...left.issues] } : r;
 }, [pts, name, colour, trains, wait]);
 
 /** a built line of three stations `km` apart, east to west across [lng, lat], three trains set; its number or null */
@@ -171,6 +222,25 @@ export const acrossLine = async (page, [lng, lat], km = 2) => {
   return r?.line ?? null;
 };
 
+function portFree(port) {
+  return new Promise((resolve) => {
+    const s = createServer();
+    s.once('error', () => resolve(false));
+    s.once('listening', () => s.close(() => resolve(true)));
+    s.listen(port, '127.0.0.1');
+  });
+}
+
+/** a port nobody is listening on, from the agents' 6100-6199 */
+export async function pickFreePort() {
+  const start = Math.floor(Math.random() * 100);
+  for (let i = 0; i < 100; i++) {
+    const p = 6100 + ((start + i) % 100);
+    if (await portFree(p)) return p;
+  }
+  throw new Error('no free port in 6100-6199');
+}
+
 /** this check's own Vite (dev-nowatch.mjs) on `port`; `child.kill()` stops it */
 export async function startVite(port) {
   const child = spawn(process.execPath, [join(HERE, 'dev-nowatch.mjs'), String(port)], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -179,7 +249,10 @@ export async function startVite(port) {
   child.stderr.on('data', (d) => { out += d; });
   const deadline = Date.now() + 60000;
   while (!/localhost:/.test(out)) {
-    if (child.exitCode !== null || Date.now() > deadline) throw new Error('Vite did not start: ' + out.slice(-500));
+    if (child.exitCode !== null || Date.now() > deadline) {
+      child.kill();   // a hung server's pipes would keep the caller alive
+      throw new Error('Vite did not start: ' + out.slice(-500));
+    }
     await new Promise((r) => setTimeout(r, 200));
   }
   return { child, url: `http://localhost:${port}/` };
@@ -197,8 +270,11 @@ export async function loadApp(spec) {
   const { build } = await import(pathToFileURL(join(HERE, '../app/node_modules/vite/dist/node/index.js')).href);
   const app = fileURLToPath(new URL('../app', import.meta.url)).replace(/\\/g, '/');
   const virtual = /\bexport\b/.test(spec);
+  const lvlDir = join(HERE, '../sim/save-levels');
+  const saveLevel = Number(readFileSync(join(lvlDir, 'BASE'), 'utf8').trim()) + readdirSync(lvlDir).filter((f) => f.endsWith('.level')).length;
   const bundle = await build({
     configFile: false, logLevel: 'silent',
+    define: { __TW_SAVE_LEVEL__: JSON.stringify(saveLevel) },
     plugins: virtual ? [{ name: 'app-entry', resolveId(id) { if (id.endsWith('app-entry')) return '\0app-entry'; }, load(id) { if (id === '\0app-entry') return spec.replaceAll('@app', app); } }] : [],
     worker: { format: 'es' }, // the app's own setting: its workers import modules with top-level await (i18n)
     build: { write: false, minify: false, lib: { entry: virtual ? 'app-entry' : `${app}/${spec}`, formats: ['es'] } },
@@ -226,7 +302,19 @@ export async function bundleDemandWorker(name) {
   const compiled = join(dir, 'demand-worker.mjs'), wrapper = join(dir, 'worker-adapter.mjs');
   const wasm = fileURLToPath(new URL('../app/src/wasm/demand/sim_bg.wasm', import.meta.url));
   const { rolldown } = await import(pathToFileURL(join(HERE, '../app/node_modules/rolldown/dist/index.mjs')).href);
-  const bundle = await rolldown({ input: fileURLToPath(new URL('../app/src/workers/demand.worker.ts', import.meta.url)), platform: 'browser', transform: { define: { 'import.meta.env.DEV': 'false', 'import.meta.glob': '(() => ({}))' } } });
+  // Rolldown has no Vite `?url` loader; demand.worker.ts imports sim_bg.wasm?url for initWasmWithMax.
+  const urlPlugin = {
+    name: 'vite-url',
+    resolveId(id, importer) {
+      if (!id.endsWith('?url')) return null;
+      return '\0url:' + resolve(importer ? dirname(importer) : HERE, id.slice(0, -4));
+    },
+    load(id) {
+      if (!id.startsWith('\0url:')) return null;
+      return `export default ${JSON.stringify(pathToFileURL(id.slice(5)).href)};`;
+    },
+  };
+  const bundle = await rolldown({ input: fileURLToPath(new URL('../app/src/workers/demand.worker.ts', import.meta.url)), platform: 'browser', plugins: [urlPlugin], transform: { define: { 'import.meta.env.DEV': 'false', 'import.meta.glob': '(() => ({}))' } } });
   await bundle.write({ file: compiled, format: 'esm', codeSplitting: false });
   await bundle.close();
   writeFileSync(wrapper, `import {parentPort} from 'node:worker_threads';
@@ -267,18 +355,26 @@ const LINES = {
   bos: [[-71.0552, 42.3523], [-71.0752, 42.3474], [-71.1001, 42.3480], [-71.1210, 42.3510]],
   phl: [[-75.1817, 39.9557], [-75.1636, 39.9526], [-75.1530, 39.9510], [-75.1340, 39.9690]],
 };
-/** a network of Boston's and Philadelphia's test lines (`ids`), each 4 stations, 3 minutes a hop, `tph` trains an hour, in New York's frame */
-export function network(ids, tph = { bos: [12, 10, 6], phl: [12, 10, 6] }) {
+// a period's row of a line's three (high, medium, low): sim shared/mod.rs PERIOD_ROW, game/periods.ts ROWS_OF[3]
+const PERIOD_ROW = [0, 0, 0, 1, 2], NP = PERIOD_ROW.length;
+/** a line's run times (`hops`, seconds, one per hop) and trains an hour (`rows`: high, medium, low) as the demand
+ * worker takes them, per period (game/periods.ts TIMES_PER_STOP a stop, a value a period) */
+export function lineService(hops, rows) {
+  const m = hops.length + 1, times = new Array(2 * NP * m).fill(0);
+  for (let q = 0; q < NP; q++) for (let k = 0; k < m - 1; k++) { times[q * m + k] = hops[k]; times[(NP + q) * m + k + 1] = hops[m - 2 - k]; }
+  return { times, tph: PERIOD_ROW.map((r) => rows[r]) };
+}
+/** a network of Boston's and Philadelphia's test lines (`ids`, of `lines`), each 4 stations, 3 minutes a hop, `tph` trains an hour (high, medium, low), in New York's frame */
+export function network(ids, tph = { bos: [12, 10, 6], phl: [12, 10, 6] }, lines = LINES) {
   const stXY = [], lineN = [], stops = [], times = [], tphs = [], cars = [], hopKm = [];
   for (const id of ids) {
-    const s0 = stXY.length / 2, pts = LINES[id].map(xyOf), m = pts.length;
+    const s0 = stXY.length / 2, pts = lines[id].map(xyOf), m = pts.length;
     for (const p of pts) stXY.push(...p);
     lineN.push(m);
     for (let k = 0; k < m; k++) stops.push(s0 + k);
-    const t = new Array(6 * m).fill(0);
-    for (let lev = 0; lev < 3; lev++) for (let k = 0; k < m - 1; k++) { t[lev * m + k] = 180; t[(3 + lev) * m + k + 1] = 180; }
-    times.push(...t);
-    tphs.push(...tph[id]);
+    const s = lineService(new Array(m - 1).fill(180), tph[id]);
+    times.push(...s.times);
+    tphs.push(...s.tph);
     cars.push(6);
     const km = pts.slice(1).map((p, k) => Math.hypot(p[0] - pts[k][0], p[1] - pts[k][1]) / 1000);
     hopKm.push(...km, 0, ...km.slice().reverse(), 0);

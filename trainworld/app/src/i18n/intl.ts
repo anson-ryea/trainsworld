@@ -3,19 +3,20 @@
 
 /** The game's languages, as BCP 47 tags; `en` is the source and the fallback (docs/localization.md).
  * Traditional Chinese is Taiwan's (zh-TW: 捷運, 公車), Simplified the mainland's. */
-export const LANGS = ["en", "ja", "zh-Hans", "zh-TW", "es", "pt", "de", "fr", "tr", "ru", "ko", "ca", "id"] as const;
+export const LANGS = ["en", "ja", "zh-Hans", "zh-TW", "es", "pt", "de", "fr", "tr", "ru", "ko", "ca", "id", "it", "pl", "ar"] as const;
 export type Lang = (typeof LANGS)[number];
 export const isLang = (s: string): s is Lang => (LANGS as readonly string[]).includes(s);
+export const isRtl = (lang: Lang): boolean => lang === "ar";
 
 /** The languages a player is offered: the Language row's list, and what a first visit may pick from the
  * browser. A language joins once its translation is complete and reviewed (docs/localization.md
  * "Releasing a language"); `?lang=<code>` opens any language and lists all of `PICKER` (T-2636). */
-export const OFFERED: readonly Lang[] = ["en", "ja", "zh-Hans", "zh-TW", "es", "pt", "de", "fr", "tr", "ru", "ko", "ca", "id"];
+export const OFFERED: readonly Lang[] = ["en", "ja", "zh-Hans", "zh-TW", "es", "pt", "de", "fr", "tr", "ru", "ko", "ca", "id", "it", "pl", "ar"];
 /** The Language row's list when previewing, in this order. */
-export const PICKER: readonly Lang[] = ["en", "ja", "zh-Hans", "zh-TW", "es", "pt", "de", "fr", "tr", "ru", "ko", "ca", "id"];
+export const PICKER: readonly Lang[] = ["en", "ja", "zh-Hans", "zh-TW", "es", "pt", "de", "fr", "tr", "ru", "ko", "ca", "id", "it", "pl", "ar"];
 
 /** Each language's name in itself, as the Language row lists it; never translated. */
-export const LANG_NAMES: Record<Lang, string> = { en: "English", ja: "日本語", "zh-Hans": "简体中文", "zh-TW": "繁體中文 (台灣)", es: "Español", pt: "Português", de: "Deutsch", fr: "Français", tr: "Türkçe", ru: "Русский", ko: "한국어", ca: "Català", id: "Bahasa Indonesia" };
+export const LANG_NAMES: Record<Lang, string> = { en: "English", ja: "日本語", "zh-Hans": "简体中文", "zh-TW": "繁體中文 (台灣)", es: "Español", pt: "Português", de: "Deutsch", fr: "Français", tr: "Türkçe", ru: "Русский", ko: "한국어", ca: "Català", id: "Bahasa Indonesia", it: "Italiano", pl: "Polski", ar: "العربية" };
 
 /** The game's language for a BCP 47 tag from the browser ("zh-HK" -> zh-TW, "zh-CN" -> zh-Hans), or null. */
 export function langOfTag(tag: string): Lang | null {
@@ -54,14 +55,14 @@ function locale(lang: Lang, purpose: "number" | "list" | "date"): string {
 
 /** Whether a language puts spaces between words. Japanese and Chinese do not: the page adds the small
  * gap beside Latin letters and digits (docs/localization.md "Fonts"). */
-const SPACED: Record<Lang, boolean> = { en: true, ja: false, "zh-Hans": false, "zh-TW": false, es: true, pt: true, de: true, fr: true, tr: true, ru: true, ko: true, ca: true, id: true };
+const SPACED: Record<Lang, boolean> = { en: true, ja: false, "zh-Hans": false, "zh-TW": false, es: true, pt: true, de: true, fr: true, tr: true, ru: true, ko: true, ca: true, id: true, it: true, pl: true, ar: true };
 
 /** A phrase a message puts straight after a word ("Trips per day{where}"): " in Osaka" in English,
  * "大阪" in Japanese; empty stays empty. */
 export const formatSpaced = (lang: Lang, phrase: string): string => (phrase && SPACED[lang] ? " " + phrase : phrase);
 
 /** Items in a row with no "and" before the last: "5 track, 2 stations", "線路5区間、2駅". */
-export const formatSeries = (lang: Lang, items: string[]): string => items.join(SPACED[lang] ? ", " : "、");
+export const formatSeries = (lang: Lang, items: string[]): string => items.join(lang === "ar" ? "، " : SPACED[lang] ? ", " : "、");
 
 // one formatter per language and options: making one costs 5-10 µs (T-1165)
 const cache = new Map<string, Intl.NumberFormat | Intl.ListFormat | Intl.DateTimeFormat | Intl.DisplayNames>();
@@ -85,29 +86,60 @@ export const formatNumber = (lang: Lang, n: number, opts?: Intl.NumberFormatOpti
 export const formatCompact = (lang: Lang, v: number, sig: number): string =>
   formatNumber(lang, v, { notation: "compact", maximumSignificantDigits: Math.min(21, Math.max(1, sig)) });
 
-/** The hour, minute and second words of a short duration where a language has its own (T-2672), then the
- * minute word standing alone ("2分钟", against "4分8秒"). */
-const DURATION_UNITS: Partial<Record<Lang, [string, string, string, string]>> = {
-  ja: ["時間", "分", "秒", "分"],
+/** The short-number words of the languages that group digits by ten thousand (T-4917), largest first, each
+ * 10^4 above the last: 12,400 -> "1.2万", 125,000,000 -> "1.25億". `game/format.ts` `shorten` builds the figure;
+ * every other language keeps k and M through `formatCompact`. Korean's own 천 (thousand) is left out on purpose. */
+const MYRIAD_UNITS: Partial<Record<Lang, [scale: number, unit: string][]>> = {
+  ja: [[1e12, "兆"], [1e8, "億"], [1e4, "万"]],
+  "zh-Hans": [[1e12, "万亿"], [1e8, "亿"], [1e4, "万"]],
+  "zh-TW": [[1e12, "兆"], [1e8, "億"], [1e4, "萬"]],
+  ko: [[1e12, "조"], [1e8, "억"], [1e4, "만"]],
+};
+export const myriadUnits = (lang: Lang) => MYRIAD_UNITS[lang];
+
+/** Each language's hour, minute and second words for a short duration (T-2672, T-5568), each with the
+ * space the language puts after the number, then the minute word standing alone where it differs
+ * ("2分钟", against "4分8秒"). The words are the translators' own (`inspector.min` and the old
+ * `playtime.*` messages); only the shape is shared. */
+const DURATION_UNITS: Record<Lang, [h: string, min: string, s: string, minAlone?: string]> = {
+  en: ["h", "min", "s"],
+  ja: ["時間", "分", "秒"],
   "zh-Hans": ["小时", "分", "秒", "分钟"],
   "zh-TW": ["小時", "分", "秒", "分鐘"],
-  ko: ["시간", "분", "초", "분"],
+  ko: ["시간", "분", "초"],
+  es: [" h", " min", " s"],
+  pt: [" h", " min", " s"],
+  de: [" Std.", " Min", " Sek."],
+  fr: [" h", " min", " s"],
+  tr: [" sa", " dk", " sn"],
+  ru: [" ч", " мин", " с"],
+  ca: [" h", " min", " s"],
+  id: [" jam", " mnt", " dtk"],
+  it: [" h", " min", " s"],
+  pl: [" godz.", " min", " s"],
+  ar: [" ساعة", " دقيقة", " ثانية"],
 };
 
-/** Seconds as a short duration: 83 -> "1m23s", 4330 -> "1h12m" in English (and a language without words of
- * its own); "1分23秒", "1時間12分" in Japanese, a zero minute or second left off ("2分", "1小时"). */
+/** Seconds as a short duration, in the same shape in every language: largest part first, a zero trailing
+ * part left off, over a day still in hours, parts apart where the language spaces words. 42 -> "42s",
+ * 83 -> "1min 23s", 2700 -> "45min", 3900 -> "1h 5min", 7200 -> "2h", 90600 -> "25h 10min" in English;
+ * "1 Std. 5 Min" in German; "45分", "1時間5分" in Japanese. */
 export function formatDuration(lang: Lang, s: number): string {
   s = Math.round(s);
   const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = s % 60;
-  const u = DURATION_UNITS[lang];
-  if (!u) {
-    if (s >= 3600) return `${h}h${String(m).padStart(2, "0")}m`;
-    if (s >= 60) return `${m}m${String(sec).padStart(2, "0")}s`;
-    return `${s}s`;
-  }
-  if (s >= 3600) return h + u[0] + (m ? m + u[1] : "");
-  if (s >= 60) return sec ? m + u[1] + sec + u[2] : m + u[3];
-  return s + u[2];
+  const [hw, mw, sw, alone = mw] = DURATION_UNITS[lang];
+  const gap = SPACED[lang] ? " " : "";
+  if (s >= 3600) return h + hw + (m ? gap + m + mw : "");
+  if (s >= 60) return sec ? m + mw + gap + sec + sw : m + alone;
+  return s + sw;
+}
+
+/** Whole minutes as a duration: 0 -> "0min", 45 -> "45min", 60 -> "1h", 134 -> "2h 14min". */
+export function formatDurationMin(lang: Lang, minutes: number): string {
+  const total = Math.round(minutes);
+  if (total !== 0) return formatDuration(lang, total * 60);
+  const [, mw, , alone = mw] = DURATION_UNITS[lang];
+  return "0" + alone;
 }
 
 /** ["a", "b", "c"] -> "a, b and c", "a、b、c", "a、b和c"; `or` for "a, b or c". */
@@ -124,7 +156,7 @@ export function formatDate(lang: Lang, d: Date | number, opts: Intl.DateTimeForm
 
 /** Names Intl words longer than the game wants ("Palestinian Territories"), by code then language. */
 const COUNTRY_NAMES: Record<string, Partial<Record<Lang, string>>> = {
-  PS: { en: "Palestine", ja: "パレスチナ", "zh-Hans": "巴勒斯坦", "zh-TW": "巴勒斯坦", es: "Palestina", pt: "Palestina", tr: "Filistin", ru: "Палестина", de: "Palästina", fr: "Palestine", ko: "팔레스타인", ca: "Palestina", id: "Palestina" },
+  PS: { en: "Palestine", ja: "パレスチナ", "zh-Hans": "巴勒斯坦", "zh-TW": "巴勒斯坦", es: "Palestina", pt: "Palestina", tr: "Filistin", ru: "Палестина", de: "Palästina", fr: "Palestine", ko: "팔레스타인", ca: "Palestina", id: "Palestina", it: "Palestina", pl: "Palestyna", ar: "فلسطين" },
 };
 
 /** A country's name from its ISO code ("JP" -> "Japan", "日本"); the code itself if Intl has none. */

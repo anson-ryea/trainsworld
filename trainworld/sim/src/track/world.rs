@@ -2,11 +2,45 @@
 //! notes/T-008.md 7). `TrackWorld` is what the clock worker owns: the network, the service
 //! derived from it, and the undo history.
 
+use crate::track::net::PathEntry;
 use super::capacity::ResKind;
-use super::net::{path_edge, EdgeData, Extra, Issue, LineData, Network, NodeData, StationData, Weekend};
+use super::net::{path_edge, EdgeData, Extra, Issue, LineData, Network, NodeData, PlatformAt, StationData, Weekend, Where};
+#[cfg(test)]
+use super::net::RoutedBack;
+use super::lv::Lv;
+use super::moves::Move;
 use super::params::*;
 use super::service::{Service, ServiceDirty};
-use super::twin::Twin;
+
+// the track-level modules the methods name as `super::x`, now one level down
+use super::{
+    bus, cost, frame, geom, legacy, moves, net, nudge, overtake, params,
+    roads, service, spacing, timing, upgrades,
+};
+
+mod history;
+mod impact;
+pub(crate) mod join;
+mod load;
+mod ops;
+mod remap;
+mod reroute;
+mod settle;
+
+pub use history::HistoryMode;
+pub use impact::{to_triples as impact_triples, Impact, LineImpact};
+pub(crate) use ops::{cluster_spread_ops, edge_set_in, merge_dirty};
+#[cfg(test)]
+pub(crate) use ops::last_line_mut;
+pub use remap::JoinPart;
+pub(crate) use remap::{carry_lines, home_saved, TrackRemap};
+use ops::{merge_results, op_lines, pairs_as_set, plan_spread_edits, put_at, rates_moved, sets_rates, SPLIT_NONE};
+use reroute::{merge_derived, same_issue};
+pub use settle::{auto_trains, clamp_auto, fleet_for, SETTLE_UPDATES};
+pub(crate) use settle::AUTO_SLACK;
+use settle::{PaceIn, OWN_END_ROUNDS, SETTLED};
+#[cfg(test)]
+use settle::{hold_circles, repeat_period, Swing, CYCLE_MAX, SETTLE_ROUNDS, SWING_NEAR, SWING_SHARE};
 
 /// A line's trains, rates and stop-to-stop times (by run, then level), as demand reads them.
 type DemandView = (Option<[u32; 5]>, [f32; SLOTS], [Vec<Vec<f64>>; 2]);
@@ -47,187 +81,86 @@ pub enum Op {
     Link { pair: [u32; 2], on: bool },
     /// T-4048: set whether two stations are kept apart from the distance rule (`Network::apart`).
     Apart { pair: [u32; 2], on: bool },
+    /// T-4826: set node `node`'s pairs of connected track end ids whole (`Network::set_conns`); its inverse sets back the
+    /// pairs it found.
+    Conns { node: u32, conns: Vec<(u32, u32)> },
+    /// T-3742: hold slots of lines at an offset from where the spacing placed them, their departure phases set with it
+    /// (`nudge`): a service edit with nothing to settle or place.
+    Nudge(Vec<super::nudge::NudgeSet>),
+    /// T-4545: set line `line`'s moved departures (`Service::moves`) to `moves`, the whole list; its inverse sets back the
+    /// list it found. A service edit with nothing to settle or place (`move_train`).
+    MoveTrain { line: u32, moves: Vec<super::moves::Move> },
+    /// T-4558: turn line `id`'s auto-space on or off (`Network::line_autospace`); its inverse sets back the flag it found.
+    AutoSpace { id: u32, on: bool },
+    /// T-5116: set or clear line `id`'s exact daily schedule (`Network::line_daily`); its inverse restores the previous one.
+    DailySchedule { id: u32, daily: Option<std::rc::Rc<super::daily::DailySchedule>> },
+    /// T-4864: replace the pending geometry move plan for constructed track and stations (`Network::move_plan`).
+    MovePlan(super::net::MovePlan),
+    /// T-5170: replace station `node`'s stored spread pushes (`Station::spread`); inverse restores the previous list.
+    Spread { node: u32, pushes: Vec<super::net::Push> },
+    /// T-5170: carry stored spread pushes from joined pieces onto `target` at apply time (so multiple joins in one
+    /// batch compose sequentially instead of overwriting each other); inverse restores each changed station via `Op::Spread`.
+    JoinSpread {
+        target: u32,
+        parts: Vec<JoinPart>,
+    },
+    /// T-5724: the track ends the edit lays, marked by the code that lays them, as the network holds them once the
+    /// batch is applied: a forward edit stores them meeting the rails across their nodes (`TrackWorld::end_ops`).
+    /// Applying it changes nothing.
+    Laid(super::ends::LaidEnds),
+    /// T-5871: the stations where the edit lays or builds passing tracks: a forward edit moves their `Auto` stopping
+    /// lines onto their outer platforms once its pass has settled them (`TrackWorld::outer_plat_ops`). Applying it
+    /// changes nothing.
+    Outer { stations: Vec<u32>, through: bool },
     Batch(Vec<Op>),
 }
 
-/// Trains off its fleet a settle stops at: a line within it is settled.
-const SETTLED: f64 = 0.0001;
-/// Most rounds of one settle.
-const SETTLE_ROUNDS: usize = 80;
-/// T-3482: trains an hour a round may move a line the edit changed by before its share of full
-/// track counts as found.
-const EDITED_SETTLED_TPH: f32 = 0.01;
-/// T-3655: most fills of an edit's share of full track (`reshare_full`).
-const RESHARE_PASSES: usize = 8;
-/// T-3655: trains under its fleet a line the share of full track leaves is kept at (`reshare_full`),
-/// as near as a swinging line is (T-1283).
-const RESHARE_NEAR: f64 = SWING_NEAR;
-/// T-3655: trains under its fleet a line the share leaves over it is taken to.
-const RESHARE_UNDER: f64 = 0.001;
-/// T-3655: `RESHARE_NEAR` for a line whose shortfall turned `SWING_TURNS` times in the share's passes, its
-/// rate each time within `RESHARE_BRACKET` of the last.
-const RESHARE_JUMP: f64 = 0.5;
-const RESHARE_BRACKET: f64 = 0.002;
-/// T-3655: share of the higher of its last two rates they must be apart for the secant across a
-/// turn: a start that far off (a held share a load left) is no bracket halving closes in a few passes.
-const RESHARE_STALE: f64 = 0.5;
-/// T-3655: most rounds of taking lines the share leaves over their fleets under them.
-const RESHARE_LOWER: usize = 3;
-/// T-3655: share of its fleet (at most `RESHARE_NEAR` trains) a line may be off by and not join
-/// another fill of the share: the end below takes a line over its fleet under it and keeps one under it.
-const RESHARE_CLOSE: f64 = 0.001;
-
-thread_local! {
-    /// T-3655: the settle rounds run on this thread (each a service update), for tests and probes
-    /// to count an edit's cost in rounds.
-    pub static SETTLE_UPDATES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-/// T-3233, T-4194: the longest repeat a settle looks for, in rounds. Each sharing group of lines
-/// circles with a period of its own (2-5 in the Tokyo save), so the longer the look back the sooner
-/// a circling network is caught; 80 is the cap, so any repeat that can still end the settle early
-/// is seen. Each round compares against this many saved states, which costs far less than a round.
-const CYCLE_MAX: usize = SETTLE_ROUNDS;
-
-/// T-4194: the rounds back (1..=seen.len()) the state `now` last occurred, the nearest first.
-fn repeat_period<S: PartialEq>(seen: &std::collections::VecDeque<S>, now: &S) -> Option<usize> {
-    (1..=seen.len()).find(|&p| &seen[seen.len() - p] == now)
-}
-/// Within this many trains of its fleet, a line whose shortfall keeps turning is settled (T-1283).
-const SWING_NEAR: f64 = 0.05;
-/// T-4194: the same for a line on headways, in the settle's rounds.
-const SETTLE_SWING_NEAR: f64 = 0.25;
-/// Turns that do not shrink the shortfall by half before it counts as circling (T-1283), and turns
-/// to one side at `SWING_SAME` of the first of them before a wider circle does (T-4239).
-const SWING_TURNS: u8 = 3;
-/// T-4239: a wider circle is settled within this share of the line's trains. A passing-track wait
-/// or a following loss (`overtake`) steps as the rates pass a threshold, so a round trip jumps by a
-/// share of itself (0.4-3% on Tokyo's trunks) and its fleet turns that share of its trains about
-/// its fit (0.2 of 14), past `SWING_NEAR`.
-const SWING_SHARE: f64 = 0.03;
-/// T-4239: a turn to a side counts toward a wider circle when its shortfall is at least this share
-/// of the first turn there since the count began; a smaller one begins it again. A circle comes
-/// back to each side at the size it left. A swing that converges shrinks, and fails this within a
-/// turn or two unless it shrinks by under a tenth a turn there, too slowly to settle before the cap.
-/// Halving alone (T-1283) also counts a slow overshoot, which is harmless only within `SWING_NEAR`.
-const SWING_SAME: f64 = 0.8;
-/// T-4239: a line on headways is held this many trains under its need at most: `trim_auto` drops
-/// the whole trains a line has to spare.
-const SWING_SPARE_MAX: f64 = 1.0;
-
-/// T-1283, T-4239: what a settle keeps of one line's shortfall at one level from round to round,
-/// for its two catches of a line no rate fits.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Swing {
-    /// the sign the shortfall last had (0 before it had one)
-    sign: i8,
-    /// T-1283: the turns within its bound that did not shrink by half, and the size at the last
-    near_turns: u8,
-    near_size: f64,
-    /// T-4239: the size at the last turn, either side
-    last: f64,
-    /// T-4239, per side (fleet short, trains to spare): the size at the first turn of the count
-    /// there, and the turns there since at `SWING_SAME` of it or more, that one included
-    first: [f64; 2],
-    turns: [u8; 2],
-    /// T-4239: held by the wider catch, and freed once a settle by a line sharing its track
-    /// (`hold_circles`)
-    held: bool,
-    freed: bool,
+struct ScheduleBefore {
+    line: u32,
+    trains: [u32; SLOTS],
 }
 
-impl Swing {
-    /// The round's shortfall `short`, with T-1283's bound `near` and T-4239's `wide` (trains).
-    /// The side (0 fleet short, 1 trains to spare) a turn came back to for the `SWING_TURNS`th
-    /// time at the size it left, where the wider catch may hold the line.
-    fn turn(&mut self, short: f64, near: f64, wide: f64) -> Option<usize> {
-        let sign = if short >= SETTLED { 1 } else if short <= -SETTLED { -1 } else { 0 };
-        let turned = sign != 0 && self.sign != 0 && sign != self.sign;
-        let size = short.abs();
-        if size >= near {
-            (self.near_turns, self.near_size) = (0, 0.0);
-        } else if turned {
-            // counted only up to the test below, so a repeat is seen (T-3233)
-            if size >= 0.5 * self.near_size { self.near_turns = (self.near_turns + 1).min(SWING_TURNS); }
-            self.near_size = size;
-        }
-        if sign != 0 { self.sign = sign; }
-        if size >= wide {
-            (self.last, self.first, self.turns, self.held) = (0.0, [0.0; 2], [0; 2], false);
-            return None;
-        }
-        if !turned { return None; }
-        let side = (sign > 0) as usize;
-        let mut back = None;
-        // a swing within `near` on both sides is T-1283's
-        if size.max(self.last) >= near {
-            if self.first[side] > 0.0 && size >= SWING_SAME * self.first[side] {
-                self.turns[side] = (self.turns[side] + 1).min(SWING_TURNS);
-            } else {
-                (self.first[side], self.turns[side]) = (size, 1);
-            }
-            if self.turns[side] >= SWING_TURNS { back = Some(side); }
-        }
-        self.last = size;
-        back
+impl ScheduleBefore {
+    fn raised(&self, net: &Network) -> bool {
+        // Hours and periods can move service between slots without changing a row's count.
+        (0..SLOTS).any(|s| net.trains_at(self.line as usize, s) > self.trains[s])
     }
 }
 
-/// T-4239: of the lines whose wider circles came back this round (`back`: index, level, share of
-/// its trains), the widest first (then by index), each is held where none of the lines sharing
-/// track with it (`mates`, sorted) was held this round: two lines circling each other are held
-/// one at a time, as the second's circle may have been the first's doing. For the same reason a
-/// hold frees the lines sharing its track held before it, each once a settle, so holds end.
-fn hold_circles(swings: &mut [[Swing; SLOTS]], mut back: Vec<(usize, usize, f64)>, mates: impl Fn(usize) -> Vec<usize>) {
-    back.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
-    let mut now: Vec<(usize, usize)> = vec![];
-    for (j, lev, _) in back {
-        let m = mates(j);
-        if now.iter().any(|&(k, l)| l == lev && m.binary_search(&k).is_ok()) {
-            continue;
-        }
-        swings[j][lev].held = true;
-        now.push((j, lev));
-        for &k in &m {
-            let s = &mut swings[k][lev];
-            if s.held && !s.freed {
-                (s.held, s.freed) = (false, true);
-            }
-        }
+impl Network {
+    fn game_schedule_lines(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.line_count() as u32).filter(|&l| self.line_ok(l) && self.line_rows[l as usize] == 0)
     }
 }
 
-/// Most rounds of "count from round trip, settle" a headway line's counts get per edit (T-625).
-const AUTO_ROUNDS: usize = 5;
-/// T-2973: count lines at a merge run one headway when theirs are within this share of the longest
-/// (Anita, 2026-11-10: "3% seems like a reasonable cap"), and the pacing settles in at most this
-/// many rounds.
-const PACE_SHARE: f64 = 0.03;
-/// T-2973: and keep the longest's headway this much over it (as a headway line may run 0.5% over).
-const PACE_SLACK: f64 = 0.002;
-/// T-2973: a merge this full is shared out evenly.
-const PACE_FULL_RHO: f64 = 0.98;
-const PACE_ROUNDS: usize = 3;
-/// T-3388: a count line's headway moving by no more than this share keeps its merge's pacing, while
-/// the line can still run its pace. A line on the edge of a set moves its own round trip by about
-/// 0.2% as it joins or leaves it.
-const PACE_HOLD: f64 = 0.005;
+impl Op {
+    fn schedule_lines(&self, net: &Network) -> Option<Vec<ScheduleBefore>> {
+        fn collect(op: &Op, lines: &mut Vec<u32>, game: &mut bool) -> Option<()> {
+            match op {
+                Op::TrainCounts { id, .. } | Op::AutoTrains { id, .. } | Op::Extra { id, .. }
+                | Op::Rows { line: Some(id), .. } | Op::Hours { line: Some(id), .. } => lines.push(*id),
+                Op::Rows { line: None, .. } | Op::Hours { line: None, .. } => *game = true,
+                // A period change remaps the weekend rows in the same batch.
+                Op::Weekend { .. } => {}
+                Op::Batch(ops) => ops.iter().try_for_each(|o| collect(o, lines, game))?,
+                _ => return None,
+            }
+            Some(())
+        }
+        let mut lines = vec![];
+        let mut game = false;
+        collect(self, &mut lines, &mut game)?;
+        if game { lines.extend(net.game_schedule_lines()); }
+        lines.sort_unstable();
+        lines.dedup();
+        Some(lines.into_iter().map(|line| ScheduleBefore {
+            line, trains: std::array::from_fn(|s| net.trains_at(line as usize, s)),
+        }).collect())
+    }
 
-/// T-3388: what one line's pacing at one level was last worked out from (`TrackWorld::pace_in`):
-/// its headway (0 when it took no part), whether its merge was full, its group (least line, line
-/// count), the set it was put in (the set's longest line), and whether it was paced in this
-/// settle, so its headway has not yet moved with its own pacing.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct PaceIn {
-    h: f64,
-    full: bool,
-    group: (u32, u32),
-    set: u32,
-    fresh: bool,
-}
-const NO_SET: u32 = u32::MAX;
-impl Default for PaceIn {
-    fn default() -> Self {
-        PaceIn { h: 0.0, full: false, group: (NO_SET, 0), set: NO_SET, fresh: false }
+    /// T-5724: piece `id` laid as `data`, its ends marked laid.
+    pub fn lay(id: u32, data: EdgeData) -> [Op; 2] {
+        [Op::Edge { id, data: Some(data) }, Op::Laid(super::ends::LaidEnds::of(&[id]))]
     }
 }
 
@@ -253,7 +186,7 @@ struct LineRates {
 /// T-3646: an edit's effect on the settled state, to undo exactly: per line it moved, its state
 /// after the edit (what the undo expects to find) and before it (what the undo puts back), and the
 /// weekends' `rest_solved` the same way. An undo that finds anything else (an edit off the history
-/// came between, the load's cap lowering) settles instead.
+/// came between) settles instead.
 #[derive(Clone, Debug, Default)]
 struct Rates {
     lines: Vec<(u32, Option<LineRates>, Option<LineRates>)>,
@@ -261,17 +194,77 @@ struct Rates {
     /// T-4272: what the edit moved is not known: its services were worked out with edits after it (`settle_owed`),
     /// so its undo settles as an edit does.
     unknown: bool,
+    /// T-4442: the clicks owed together this one's train work was worked out with (`Owed::run`; 0 for none)
+    run: u64,
+    /// T-4442: a run's first click (more than one click owed together): each line's rates after the run (`rates_print`).
+    /// Its undo puts back `lines` as they were before the run, whatever they are now, once the network is the one before
+    /// it, as long as every other line is as the run left it; the undos of its later clicks add the lines they moved.
+    out: Vec<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// T-4442: undos of a run's first click that put back the rates from before the run (`found`)
+    pub(crate) static RUNS_PUT_BACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// T-4442: a line's rates, as `Rates::out` keeps them (the same for the same bits).
+fn rates_print(r: &Option<LineRates>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{r:?}").hash(&mut h);
+    h.finish()
 }
 
 /// T-4272: what the edits answered from what they touch (`commit_local`) left for their services: what they touched and
-/// derived, put together, and the undo entry of the first of them, which takes what the services moved. `trains`: the edit
-/// can move a running line's trains; such an edit is owed alone, so its services, the trains bought for them and its undo
-/// are the whole path's, edit for edit.
+/// derived, put together, and the undo entry of the first of them, which takes what the services moved. `trains`: one of
+/// them can move a running line's trains. T-4442 (her 11-27 yes): those that can are owed together too, so a quick run
+/// of clicks is worked out as one edit; `later` counts the clicks after the first, `run` is on each one's undo entry.
 struct Owed {
     t: super::net::Touch,
     der: super::net::Derived,
     first: usize,
     trains: bool,
+    later: u32,
+    run: u64,
+    /// T-4442: the train work begun a piece at a time (`settle_owed_step`)
+    part: Option<Part>,
+}
+
+/// T-4442: owed train work begun: what it read before its first piece, and how many pieces are done (`stage`). `stale`:
+/// a click was owed together since, so it begins again over all of them, from what it read before the run; after the
+/// settle (`RATES_SET`), with the rates and departures put back as they were then (`put_back_run`).
+struct Part {
+    stage: u8,
+    stale: bool,
+    before: Vec<Option<LineRates>>,
+    solved: bool,
+    /// no weekend service before the run (its weekend settle makes one)
+    rest_none: bool,
+    ahead: Ahead,
+    begun: Begun,
+}
+
+/// T-4442: `Part::stage` from which the owed work has set rates: the weekdays' services, their weekend copy, then the
+/// settle and placing are done, the timing is next.
+const RATES_SET: u8 = 3;
+
+/// T-4442: what `services_after` worked out up to the weekdays' services rebuilt (`services_begin`), for its pieces after.
+struct Begun {
+    lines: Vec<u32>,
+    changed: Vec<u32>,
+    was_sharing: Vec<u32>,
+    schedules: Vec<u32>,
+    cap_dirty: bool,
+    cap_nodes: Vec<u32>,
+    settles: bool,
+    before: Option<Vec<DemandView>>,
+    restored: Option<(Vec<(u32, LineRates)>, Vec<u32>)>,
+    svc: super::service::ServiceDirty,
+    /// T-4442: the lines a run begun again after its settle put back (`put_back_run`), rescheduled with the rebuild
+    put: Vec<u32>,
+    /// T-3542: the lines whose hours fall into the slots otherwise (`mix_moved`), taken at the first piece
+    mixed: Vec<u32>,
 }
 
 /// T-4272: how an edit answered from what it touches went (`commit_local`).
@@ -280,9 +273,6 @@ pub enum Local {
     Answered(EditResult),
     /// it sets a line's trains, rates, rows or twin: it goes the whole way (nothing changed here)
     Whole,
-    /// what is owed can move running trains, or this edit can while others are owed: they are worked out first (nothing
-    /// changed here)
-    SettleFirst,
 }
 
 /// What an edit reads of the services before it applies (`commit_with`), or before owed services are worked out
@@ -299,6 +289,8 @@ struct Ahead {
     switch: Option<(u32, [bool; SLOTS])>,
     /// T-3542: the game's hours, which move every line (`reslot`)
     hours_game: bool,
+    /// T-3742: the lines the edit's nudges move (`nudge::lines_of`)
+    nudged: Vec<u32>,
 }
 
 /// T-3655: a line's fleet at a level: its headway, or a count line's trains (a headway line's trains follow from its
@@ -334,7 +326,7 @@ impl Ahead {
 }
 
 /// One entry of the undo history: the step back (the inverse and what it puts back) and, for an edit
-/// off the history (the load's cap lowering, T-3528), the edit itself, which the redo of the edit
+/// off the history, the edit itself, which the redo of the edit
 /// before it makes again (`TrackWorld::step`). Such an entry is never undone by itself.
 #[derive(Clone, Debug)]
 struct Back {
@@ -342,117 +334,23 @@ struct Back {
     again: Option<Op>,
 }
 
-/// The lines an op sets, where it sets nothing but lines' trains, headways and rows; None for any
-/// other op (track, stations, the game's rows or hours, a line's path).
-fn op_lines(op: &Op) -> Option<Vec<u32>> {
-    match op {
-        Op::TrainCounts { id, .. } | Op::AutoTrains { id, .. } | Op::Weekend { id, .. } | Op::Extra { id, .. } => Some(vec![*id]),
-        Op::Batch(v) => v.iter().map(op_lines).collect::<Option<Vec<_>>>().map(|v| v.concat()),
-        _ => None,
-    }
+/// Pre-Construct built costs captured for Option A pricing of a `MovePlan` (T-4864).
+struct MovePlanBefore {
+    old_edges_built: f64,
+    stations: Vec<MovedStationBefore>,
+    old_crossings_built: std::collections::BTreeMap<(u32, u32), f64>,
+    old_passages_built: f64,
+    junctions: Vec<(u32, f64)>,
 }
 
-/// T-4048: `op` sets only links and separated pairs, each already as it would set it.
-fn pairs_as_set(net: &Network, op: &Op) -> bool {
-    match op {
-        Op::Link { pair, on } => net.links.contains(&[pair[0].min(pair[1]), pair[0].max(pair[1])]) == *on,
-        Op::Apart { pair, on } => net.is_apart(pair[0], pair[1]) == *on,
-        Op::Batch(v) => !v.is_empty() && v.iter().all(|o| pairs_as_set(net, o)),
-        _ => false,
-    }
-}
-
-/// `next` folded into `all`: what either touched, costs from the first before and the last after.
-fn merge_results(all: &mut Option<EditResult>, next: EditResult) {
-    let Some(a) = all.as_mut() else {
-        *all = Some(next);
-        return;
-    };
-    merge_dirty(&mut a.dirty, next.dirty);
-    a.cost_after = next.cost_after;
-    a.built_after = next.built_after;
-    a.charge += next.charge;
-}
-
-/// What `n` touched put with `d`.
-pub(crate) fn merge_dirty(d: &mut Dirty, n: Dirty) {
-    fn join(a: &mut Vec<u32>, b: Vec<u32>) {
-        a.extend(b);
-        a.sort_unstable();
-        a.dedup();
-    }
-    join(&mut d.edges, n.edges);
-    join(&mut d.nodes, n.nodes);
-    d.crossings.extend(n.crossings);
-    join(&mut d.resources, n.resources);
-    join(&mut d.lines, n.lines);
-    join(&mut d.service.rebuilt, n.service.rebuilt);
-    join(&mut d.service.recomputed, n.service.recomputed);
-    join(&mut d.service.shared, n.service.shared);
-    join(&mut d.service.demand, n.service.demand);
-}
-
-/// T-4272: whether an applied edit, by `inv` its inverse (which holds each line it set as it was), made or removed a line
-/// or set one's trains, headways, rates, rows or twin: a twin made or let go with its parent's trains halved or doubled
-/// (T-3333, `apply_rerouted`). What the services and the undo read ahead of an edit (`Ahead`, `line_rates_all`) is
-/// read only after an answered edit applied (`settle_owed`), which is the same only where it set none of that: a line
-/// moved through a new station or around a split keeps it all.
-fn sets_rates(net: &Network, inv: &Op) -> bool {
-    match inv {
-        Op::Batch(v) => v.iter().any(|o| sets_rates(net, o)),
-        Op::Line { id, data } => {
-            match (data, net.line_data(*id)) {
-                (Some(was), Some(now)) => !was.same_service(&now),
-                (None, None) => false,
-                _ => true,
-            }
-        }
-        _ => false,
-    }
-}
-
-/// T-3646: per line whose `LineRates` moved from `before` to `after`: the line, its rates after and before.
-fn rates_moved(before: &[Option<LineRates>], after: &[Option<LineRates>]) -> Vec<(u32, Option<LineRates>, Option<LineRates>)> {
-    (0..before.len().max(after.len())).filter_map(|l| {
-        let (b, a) = (before.get(l).cloned().flatten(), after.get(l).cloned().flatten());
-        (b != a).then_some((l as u32, a, b))
-    }).collect()
-}
-
-/// A line's departure split where the table does not reach it (as a load grows it).
-const SPLIT_NONE: [f32; SLOTS] = [0.5; SLOTS];
-
-/// `v[l] = x`, growing `v` with `none` only where `x` is not `none` (`LineRates` reads a table
-/// that does not reach a line as `none`).
-fn put_at<T: Copy + PartialEq>(v: &mut Vec<T>, l: usize, x: T, none: T) {
-    if v.len() <= l {
-        if x == none { return; }
-        v.resize(l + 1, none);
-    }
-    v[l] = x;
-}
-
-/// How far over the chosen headway the real one may run: a line's round trip moves a little with
-/// its own train count, and a train more for a few seconds would be noise (T-625).
-pub(crate) const AUTO_SLACK: f64 = 1.005;
-
-/// The fewest whole trains that keep a headway of `headway_s` over a round trip of `trip_s`
-/// (T-625); a headway of 0 is no service.
-pub fn auto_trains(trip_s: f64, headway_s: u32) -> u32 {
-    if headway_s == 0 || !(trip_s > 0.0) { return 0; }
-    ((trip_s / (headway_s as f64 * AUTO_SLACK) - 1e-6).ceil().max(0.0) as u32).min(9999)
-}
-
-/// T-679: `want` trains for a headway of `headway_s`, clamped to the whole trains that fit when the
-/// line's track takes at most `most_tph` trains an hour and the headway is at that limit or within
-/// `AUTO_SLACK` of it: rounding up would cross the limit and hold a train out. At least one train
-/// runs. A headway well under the limit keeps its count, so the trains that do not fit wait at the
-/// ends and the panel warns.
-pub fn clamp_auto(want: u32, trip_s: f64, headway_s: u32, most_tph: f64) -> u32 {
-    if want == 0 || !(most_tph > 0.0) || !most_tph.is_finite() || headway_s as f64 * AUTO_SLACK < 3600.0 / most_tph {
-        return want;
-    }
-    want.min(((most_tph * trip_s / 3600.0 + 1e-6).floor() as u32).max(1))
+struct MovedStationBefore {
+    node: u32,
+    x: f64,
+    y: f64,
+    level: Lv,
+    base_built: f64,
+    spread_built: f64,
+    upgrades: f64,
 }
 
 /// What an edit touched (SPEC 6.5).
@@ -479,14 +377,28 @@ pub struct EditResult {
     /// Cost of what is constructed before and after (`Network::built_cost`).
     pub built_before: f64,
     pub built_after: f64,
+    /// Includes held-side and move-plan adjustments before rounding or a price override.
+    pub(crate) rise: f64,
     /// What the edit costs: the increase in constructed cost. Blueprint edits cost nothing and
     /// removing constructed track refunds nothing (SPEC 6.4, Anita 2026-10-09).
     pub charge: f64,
 }
 
 pub struct TrackWorld {
+    /// Returns to retry once the load's mend has laid its crossovers.
+    pub(super) load_routed: Vec<u32>,
+    pub(super) order_table: Option<Box<super::wasm::order_table::HopTable>>,
+    pub(super) stop_pick: Option<((u32, u32, bool, bool), Option<super::runs::Runs>)>,
     pub net: Network,
     pub svc: Service,
+    /// T-4552: the 90 s gap between lines at shared stops (`gap_pass`), and the waits from real gaps (`span::gaps`), run. On
+    /// for every world the game and the tools make. Tests start with it off, so those about a move or a train's timetable run
+    /// on lines the pass leaves alone; the tests of the gap and the waits turn it on.
+    pub gap_on: bool,
+    /// T-4553: the pairs the last gap pass left under 90 s (`gap_pass`)
+    pub gap_left: usize,
+    /// T-4553: what the last gap pass gave each component of lines, kept while what it reads stays the same (`gap_pass`)
+    pub gap_cache: super::gap_pass::GapCache,
     undo: Vec<Back>,
     /// each with the undo stack's length right after its undo (the entries above that are edits off
     /// the history made since, which a redo takes back first) and the edits off the history its undo
@@ -507,6 +419,8 @@ pub struct TrackWorld {
     /// back): no fill has given them a share there, so being short on full track does not settle them
     /// in the edit's first settle (`settle_unpaced`, up to its trim). Empty outside an edit.
     settle_edited: Vec<(u32, [bool; SLOTS])>,
+    /// The resource that first cut each line's manual count can change on the next settle round.
+    pub(crate) lowered: Vec<(u32, u32)>,
     /// T-3482: `settle_edited` for the weekends' settle (`settle_weekend`), by the weekend rates.
     settle_edited_rest: Vec<(u32, [bool; SLOTS])>,
     /// T-3655: the lines the edit gave other trains or another headway, sorted, with the levels where
@@ -517,14 +431,14 @@ pub struct TrackWorld {
     settle_reshare_rest: Vec<(u32, [bool; SLOTS])>,
     /// T-3655: an edit the game makes off the history is being committed (`apply_off_history`,
     /// `make_again`): it seeds a re-share only where it leaves a line fewer trains than its rate
-    /// runs. The load's cap lowering leaves held lines' counts over what they run, so they keep the
-    /// rates the player saved.
+    /// runs.
     off_history: bool,
     /// T-3521: the weekend service (`settle_weekend`) where weekends were settled on their own; not
     /// saved. None: worked out again from the weekdays' at the next weekend settle.
     svc_rest: Option<Box<Service>>,
-    /// T-3521: a load keeps the save's weekend rates as they are (`reload`), to the bit, and the
-    /// weekend service is worked out at the first edit that settles them.
+    /// Weekend rates use the weekday profiles even while the weekend capacity solve occupies svc.
+    svc_week: Option<Box<Service>>,
+    /// Keep saved weekend rates until the drawn round trips are ready to check them.
     weekend_as_saved: bool,
     /// T-4249: every edit rebuilds every bus line and way back, as before `lines_touched` took only those it
     /// reached (tests and timings compare with it).
@@ -539,6 +453,22 @@ pub struct TrackWorld {
     owed: Option<Owed>,
     /// T-4272: what owed services, once worked out, touched (`take_owed_done`)
     owed_done: Option<Dirty>,
+    /// T-4442: the last `Owed::run` given out
+    runs: u64,
+    /// T-5417: lines affected by the last committed edit.
+    pub(crate) impact: Vec<LineImpact>,
+    /// T-5417: one-shot flag set around `add_route` when the route is a player-drawn crossover.
+    pub(crate) manual_xo: bool,
+    /// Tests: whether edits and drop assert the rule checks (`invariants_tests.rs`; off for a test that breaks them on purpose).
+    #[cfg(test)]
+    pub(crate) invariants: bool,
+}
+
+impl TrackWorld {
+    /// T-5417: take and clear the last committed edit's impact rows.
+    pub(crate) fn take_impact(&mut self) -> Vec<LineImpact> {
+        std::mem::take(&mut self.impact)
+    }
 }
 
 /// Why an edit that changes what is constructed was refused.
@@ -549,2759 +479,6 @@ pub enum ChargeError {
     Money { need: f64, have: f64 },
 }
 
-impl TrackWorld {
-    pub fn new(net: Network) -> TrackWorld {
-        let mut w = TrackWorld { net, svc: Service::default(), undo: vec![], redo: vec![], restore_to: None, switching: None, settle_scope: None, settle_edited: vec![], settle_edited_rest: vec![], settle_reshare: vec![], settle_reshare_rest: vec![], off_history: false, svc_rest: None, weekend_as_saved: false, rebuild_all: false, pace_in: vec![], pace_in_rest: vec![], owed: None, owed_done: None };
-        w.reload();
-        w
-    }
-
-    /// Derive everything from the inputs (after a load or a bulk build).
-    pub fn reload(&mut self) {
-        // (everything is worked out below)
-        self.owed = None;
-        self.owed_done = None;
-        self.svc.note_all();
-        self.svc_rest = None;
-        self.net.touch_all();
-        let t = self.net.take_touch();
-        self.net.derive(&t);
-        self.svc.update_all(&self.net);
-        self.weekend_as_saved = self.net.rates_from_save && self.net.rest_solved;
-        self.pace_in.clear();
-        if self.net.pace_from_save {
-            // T-3233: the save's rates were settled with its pacing; pacing again would move them
-            self.settle_unpaced(false);
-            self.pace_merges(true);
-            self.settle_weekend(false);
-        } else {
-            self.settle_train_counts(!self.net.rates_from_save);
-        }
-        self.weekend_as_saved = false;
-        // T-1925: a network without phases (an older save, a new world) has every line placed once,
-        // in id order; a reload for new water keeps them
-        if !self.net.phases_placed {
-            let all: Vec<u32> = (0..self.net.line_count() as u32).collect();
-            self.place_departures(&all);
-            self.pin_twin_phases();
-            self.net.phases_placed = true;
-        }
-        // T-3735: the weekends' too, where a save carried none (`LWP1`)
-        if !self.net.rest_solved || self.net.line_phase_rest.is_empty() {
-            let all: Vec<u32> = (0..self.net.line_count() as u32).collect();
-            self.place_weekend(&all);
-        }
-        self.retime();
-    }
-
-    /// T-3346 stage 2: each train's own timetable worked out again (`timing::retime`), once the
-    /// service has settled and the departures are placed.
-    pub fn retime(&mut self) {
-        super::timing::retime(&self.net, &mut self.svc);
-    }
-
-    /// T-3542: after an edit split or joined the slots (`Network::refresh_slots`, from `old`): the
-    /// slots it split off start from what their periods ran (`Network::seed_slots`), those it joined
-    /// go back to as made, and everything is worked out again as a load with saved rates does, the
-    /// rates and pacing taken as they stand and the departures kept. The weekends keep their rates
-    /// until the next edit settles them, as after a load (London's weekends at 70% took 9 s natively).
-    fn reslot(&mut self, old: [usize; 5]) {
-        self.net.seed_slots(old);
-        let settled = self.net.rates_settled;
-        (self.net.rates_from_save, self.net.pace_from_save, self.net.phases_placed) = (settled, settled, true);
-        // trains already running keep their patterns (each era carries its own slots)
-        let (eras, shifts) = (std::mem::take(&mut self.svc.eras), std::mem::take(&mut self.svc.shifts));
-        self.reload();
-        (self.svc.eras, self.svc.shifts) = (eras, shifts);
-    }
-
-    /// T-3542: the edit that sets the game's rows (`line` None) or line `line`'s own (0: the game's)
-    /// to `rows`, with what the switch does to each line it moves: a row split in two gives both its
-    /// trains (and headway); rows joined into one take the most trains of them (the shortest headway),
-    /// so no period quietly loses service. Weekend counts set by hand alike. None if nothing changes.
-    pub fn rows_ops(&self, line: Option<u32>, rows: u8) -> Option<Op> {
-        let net = &self.net;
-        let now = match line { None => net.rows_default, Some(l) => *net.line_rows.get(l as usize)? };
-        if now == rows {
-            return None;
-        }
-        let mut ops = vec![Op::Rows { line, rows }];
-        // a line back to the game's rows takes the game's hours too; one taking its own rows keeps
-        // the game's hours as its own, so the game's next hours leave it as it is
-        let own_hours = |l: u32| net.line_x.get(l as usize).is_some_and(|x| x.hours != [0; 5]);
-        let hours_after = match (line, rows) {
-            (Some(l), 0) if own_hours(l) => Some([0; 5]),
-            (Some(l), _) if rows != 0 && !own_hours(l) && net.line_rows.get(l as usize) == Some(&0) => Some(net.hours_default),
-            _ => None,
-        };
-        if let Some(cuts) = hours_after { ops.push(Op::Hours { line, cuts }); }
-        // a line's rows after the edit
-        let after = |l: usize| -> usize {
-            let own = if line.is_some() { rows } else { net.line_rows[l] };
-            let game = if line.is_none() { rows } else { net.rows_default };
-            (if own == 0 { game } else { own } as usize).clamp(ROWS_MIN, ROWS_MAX)
-        };
-        let lines: Vec<u32> = (0..net.line_count() as u32).filter(|&l| net.line_ok(l) && !net.is_twin(l) && match line {
-            None => net.line_rows[l as usize] == 0,
-            Some(id) => l == id,
-        }).collect();
-        for l in lines {
-            let (i, from) = (l as usize, net.rows(l as usize));
-            let to = after(i);
-            if from == to { continue; }
-            // each new row's value from the old places of its periods: the most, or the shortest
-            // headway that is some
-            let remap = |p: [u32; 5], most: bool| -> [u32; 5] {
-                let mut out = p;
-                for &k in ROW_PLACES[to - ROWS_MIN] {
-                    let olds = (0..5).filter(|&q| PERIOD_PLACE[to - ROWS_MIN][q] == k).map(|q| p[PERIOD_PLACE[from - ROWS_MIN][q]]);
-                    out[k] = if most { olds.max().unwrap_or(0) } else { olds.filter(|&h| h > 0).min().unwrap_or(0) };
-                }
-                out
-            };
-            let Some(d) = net.line_data(l) else { continue };
-            let mut x = d.x;
-            if let Some(c) = hours_after { x.hours = c; }
-            if let Some(t) = net.trains_of(i) {
-                let (m, tx) = unplace(remap(t, true));
-                x.trains = tx;
-                match net.auto_of(i) {
-                    Some(a) => {
-                        let (am, ax) = unplace(remap(a, false));
-                        x.auto = ax;
-                        ops.push(Op::AutoTrains { id: l, auto: Some(am), trains: Some(m) });
-                    }
-                    None => ops.push(Op::TrainCounts { id: l, trains: Some(m), tph: d.tph }),
-                }
-            }
-            if let Some(c) = d.weekend.counts {
-                let (m, cx) = unplace(remap(places(c, x.weekend_counts), true));
-                let (h, hx) = unplace(remap(places(d.weekend.headways, x.weekend_headways), false));
-                (x.weekend_counts, x.weekend_headways) = (cx, hx);
-                ops.push(Op::Weekend { id: l, weekend: Weekend { counts: Some(m), headways: h, ..d.weekend } });
-            }
-            if x != d.x {
-                ops.push(Op::Extra { id: l, x });
-            }
-        }
-        Some(Op::Batch(ops))
-    }
-
-    /// T-1925: place `lines`' departures (`spacing::place`) into `Network::line_phase`, and where
-    /// their spare time stands into `line_split` (T-2972).
-    fn place_departures(&mut self, lines: &[u32]) {
-        let mut phase = std::mem::take(&mut self.net.line_phase);
-        let mut split = std::mem::take(&mut self.net.line_split);
-        super::spacing::place(&self.net, &self.svc, lines, &mut phase, &mut split);
-        self.net.line_phase = phase;
-        self.net.line_split = split;
-    }
-
-    /// T-3735: `place_departures` on weekends, into `line_phase_rest` and `line_split_rest`: those of
-    /// `lines` that run other rates then (`Network::runs_own_weekend`) are placed among every line's
-    /// weekend trains, on the weekends' rates, headways and pacing swapped in as `settle_weekend`
-    /// swaps them. The service placed on is the weekdays': weekend trains run its timetables. Every
-    /// other line keeps a copy of its weekday phases and splits, as it runs its weekday departures.
-    fn place_weekend(&mut self, lines: &[u32]) {
-        if !self.net.rest_solved {
-            self.net.line_phase_rest.clear();
-            self.net.line_split_rest.clear();
-            return;
-        }
-        let n = self.net.line_count();
-        let own: Vec<bool> = (0..n).map(|l| self.net.runs_own_weekend(l)).collect();
-        let before = (std::mem::take(&mut self.net.line_phase_rest), std::mem::take(&mut self.net.line_split_rest));
-        let copy = |net: &Network, own: &[bool], phase: &mut Vec<[f32; SLOTS]>, split: &mut Vec<[f32; SLOTS]>, from: &(Vec<[f32; SLOTS]>, Vec<[f32; SLOTS]>)| {
-            phase.resize(n, [0.0; SLOTS]);
-            split.resize(n, [0.5; SLOTS]);
-            for l in 0..n {
-                let (p, s) = if own[l] { (from.0.get(l), from.1.get(l)) } else { (None, None) };
-                phase[l] = p.copied().unwrap_or_else(|| net.line_phase_of(l as u32));
-                split[l] = s.copied().unwrap_or_else(|| net.line_split_of(l as u32));
-            }
-        };
-        let (mut phase, mut split) = (vec![], vec![]);
-        copy(&self.net, &own, &mut phase, &mut split, &before);
-        let todo: Vec<u32> = lines.iter().copied().filter(|&l| own.get(l as usize) == Some(&true)).collect();
-        let twins = self.net.line_twin.iter().enumerate().any(|(t, x)| matches!(x, Twin::Of(_)) && own.get(t) == Some(&true));
-        if !todo.is_empty() || twins {
-            let counts = self.weekend_own();
-            let week = self.swap_in_weekend(&counts);
-            std::mem::swap(&mut self.net.line_tph, &mut self.net.line_tph_rest);
-            let paced = !self.net.line_pace_rest.is_empty();
-            if paced { std::mem::swap(&mut self.net.line_pace, &mut self.net.line_pace_rest); }
-            std::mem::swap(&mut self.net.line_phase, &mut phase);
-            std::mem::swap(&mut self.net.line_split, &mut split);
-            // (the lattices read while placing are the weekends', in the weekdays' fields)
-            self.net.rest_solved = false;
-            self.place_departures(&todo);
-            self.pin_twin_phases();
-            self.net.rest_solved = true;
-            std::mem::swap(&mut self.net.line_phase, &mut phase);
-            std::mem::swap(&mut self.net.line_split, &mut split);
-            if paced { std::mem::swap(&mut self.net.line_pace, &mut self.net.line_pace_rest); }
-            std::mem::swap(&mut self.net.line_tph, &mut self.net.line_tph_rest);
-            self.put_back_weekdays(week);
-            // a line placed alongside (its spare time moved) that runs its weekday pattern keeps it
-            let placed = (phase, split);
-            let (mut p2, mut s2) = (vec![], vec![]);
-            copy(&self.net, &own, &mut p2, &mut s2, &placed);
-            (phase, split) = (p2, s2);
-        }
-        let moved: Vec<u32> = (0..n as u32).filter(|&l| {
-            let i = l as usize;
-            before.0.get(i) != phase.get(i) || before.1.get(i) != split.get(i)
-        }).filter(|&l| own[l as usize]).collect();
-        self.net.line_phase_rest = phase;
-        self.net.line_split_rest = split;
-        // their weekend departures are drawn again
-        self.svc.note_changed(&moved);
-    }
-
-    /// The bus lines timed again after street speeds were added (T-1577); nothing else is touched. With `area`, the
-    /// new speeds' lon/lat box (T-4155), only the lines whose route meets it, and every BRT line with one of them (their
-    /// lanes are worked out together): a grid only speaks where no earlier one does, and a bus samples the streets
-    /// along its route's points. None when no line meets it. Returns how many lines were timed again.
-    pub fn rework_buses(&mut self, area: Option<[f64; 4]>) -> usize {
-        let mut buses = self.net.bus_lines();
-        if let Some([w, s, e, n]) = area {
-            // degrees: a straight stretch of route bows this little off its ends' box in a conic frame
-            const SLACK: f64 = 0.02;
-            let frame = self.net.frame();
-            let meets = |l: u32| {
-                self.net.line_bus[l as usize].as_ref().is_some_and(|r| {
-                    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-                    for p in &r.points {
-                        let (lon, lat) = frame.to_lonlat(p[0], p[1]);
-                        b = [b[0].min(lon), b[1].min(lat), b[2].max(lon), b[3].max(lat)];
-                    }
-                    b[0] - SLACK <= e && b[2] + SLACK >= w && b[1] - SLACK <= n && b[3] + SLACK >= s
-                })
-            };
-            let brt = |l: u32| self.net.line_bus[l as usize].as_ref().is_some_and(|r| r.brt_any());
-            let mut hit: Vec<u32> = buses.iter().copied().filter(|&l| meets(l)).collect();
-            if hit.iter().any(|&l| brt(l)) {
-                hit.extend(buses.iter().copied().filter(|&l| brt(l)));
-                hit.sort_unstable();
-                hit.dedup();
-            }
-            buses = hit;
-        }
-        if buses.is_empty() {
-            return 0;
-        }
-        self.svc.update(&self.net, &buses, &[], false);
-        self.svc_rest = None;
-        self.settle_train_counts(!self.net.rates_from_save);
-        self.retime();
-        buses.len()
-    }
-
-    /// Solve headways from a fixed whole-line fleet and the capacity-adjusted round trip.
-    /// A positive derivative bound damps feedback from shared resources.
-    /// Runs on edits only, with a bounded number of global capacity solves.
-    /// Levels share no capacity, so each level settles on its own and a level already within
-    /// tolerance is left alone to the bit: demand keeps its periods only then (T-124, T-415).
-    /// T-1146: a line a loaded save left with no train allocation (a frequency-scheduled line)
-    /// takes the whole trains its trains per hour need over the round trip the service has worked
-    /// out for it (`LineSvc::fleet`), then the counts settle as for any line. A broken line takes
-    /// none. Nothing in the game makes such a line any more; this is the one way out of one.
-    /// Returns whether any line was given trains.
-    pub fn allocate_unallocated(&mut self) -> bool {
-        let mut any = false;
-        for l in 0..self.net.line_count() {
-            if !self.net.line_ok(l as u32) || self.net.line_trains[l].is_some() { continue; }
-            let t = self.svc.lines.get(l).filter(|s| s.ok).map_or([0; 5], |s| self.net.places_most(l, s.trains));
-            self.net.set_trains_of(l, Some(t));
-            any = true;
-        }
-        if any { self.settle_train_counts(true); self.retime(); }
-        any
-    }
-
-    /// `full`: every line of an unsettled level is stepped, as a load without saved rates needs;
-    /// otherwise (an edit) only the lines off their fleet are (T-1787). Then count lines meeting at
-    /// a merge are put in step (T-2973) and settled again, until they hold.
-    fn settle_train_counts(&mut self, full: bool) -> Vec<u32> {
-        let mut affected = self.settle_unpaced(full);
-        for _ in 0..PACE_ROUNDS {
-            if !self.pace_merges(false) {
-                break;
-            }
-            affected.extend(self.settle_unpaced(full));
-        }
-        self.pace_in.iter_mut().flatten().for_each(|p| p.fresh = false);
-        affected.extend(self.settle_weekend(full));
-        affected.sort_unstable();
-        affected.dedup();
-        affected
-    }
-
-    /// T-1863: `seeds` and every line that shares a capacity resource with one of them, or with such a
-    /// line in turn.
-    fn sharing_closure(&self, seeds: &[u32]) -> Vec<bool> {
-        let n = self.net.line_count();
-        let mut hit = vec![false; n];
-        for &l in seeds {
-            if (l as usize) < n { hit[l as usize] = true; }
-        }
-        let cap = &self.svc.cap;
-        loop {
-            let mut grew = false;
-            for r in 0..cap.res.len() {
-                let us = cap.users_of(r);
-                if us.iter().any(|u| (u.line as usize) < n && hit[u.line as usize]) {
-                    for u in us {
-                        if (u.line as usize) < n && !hit[u.line as usize] {
-                            hit[u.line as usize] = true;
-                            grew = true;
-                        }
-                    }
-                }
-            }
-            if !grew { break; }
-        }
-        hit
-    }
-
-    /// T-2973: count lines (a whole-line fleet) meeting at a merge, with or through each other,
-    /// whose headways (round trip over trains) are within `PACE_SHARE` of the longest of them, all
-    /// run that one: the faster stand the difference at their ends, as a headway line does, so the
-    /// lines take even turns at the merge all day instead of drifting past each other. A headway
-    /// line there counts with its set headway and is never moved. Into `Network::line_pace`; true
-    /// when it changed.
-    ///
-    /// T-3388: a merge's lines at one level are paced again only when what they were paced from
-    /// has changed: a line's headway by more than `PACE_HOLD` or past its pace, a line joining or
-    /// leaving, the merge filling or emptying (`pace_in`). Then the lines that have not moved keep
-    /// their sets and a set its pace where it still fits. Otherwise each pacing slows the lines a
-    /// little and moves the next one's headways and set edges, and London's 130 lines at one merge
-    /// never settle. `adopt`: take the pacing as it stands (a load's) and only note what it was
-    /// paced from.
-    fn pace_merges(&mut self, adopt: bool) -> bool {
-        let n = self.net.line_count();
-        let mut root: Vec<usize> = (0..n).collect();
-        fn top(root: &mut [usize], mut x: usize) -> usize {
-            while root[x] != x {
-                root[x] = root[root[x]];
-                x = root[x];
-            }
-            x
-        }
-        let cap = &self.svc.cap;
-        let mut met = vec![false; n];
-        for r in 0..cap.res.len() {
-            if cap.wire_kind(r) != 12 {
-                continue;
-            }
-            let us = cap.users_of(r);
-            let Some(first) = us.first() else { continue };
-            for u in us {
-                if u.line != first.line && (u.line as usize) < n && (first.line as usize) < n {
-                    let (a, b) = (top(&mut root, first.line as usize), top(&mut root, u.line as usize));
-                    root[a] = b;
-                    met[u.line as usize] = true;
-                    met[first.line as usize] = true;
-                }
-            }
-        }
-        // the groups with a full merge, by level
-        let mut full: Vec<(usize, usize)> = vec![];
-        for r in 0..cap.res.len() {
-            if cap.wire_kind(r) != 12 {
-                continue;
-            }
-            if let Some(u) = cap.users_of(r).first().filter(|u| (u.line as usize) < n) {
-                for lev in self.net.slots().filter(|&lev| cap.rho[r][lev] >= PACE_FULL_RHO) {
-                    full.push((top(&mut root, u.line as usize), lev));
-                }
-            }
-        }
-        let was: Vec<[f32; SLOTS]> = (0..n).map(|l| self.net.line_pace_of(l as u32)).collect();
-        let mut pace = vec![[0.0f32; SLOTS]; n];
-        let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
-        for l in (0..n).filter(|&l| met[l]) {
-            let g = top(&mut root, l);
-            groups.entry(g).or_default().push(l);
-        }
-        self.pace_in.resize(n, [PaceIn::default(); SLOTS]);
-        for lines in groups.values() {
-            let g = top(&mut root, lines[0]);
-            // lines are pushed in id order, so the first is the group's least
-            let group = (lines[0] as u32, lines.len() as u32);
-            for lev in self.net.slots() {
-                let is_full = full.contains(&(g, lev));
-                // (headway, line, set by the player, the set it was in when last paced: NO_SET
-                // when it has moved since); a count line's headway within `PACE_HOLD` of the one it
-                // was last paced from, and no longer than its pace, counts as that one
-                let mut hs: Vec<(f64, usize, bool, u32)> = vec![];
-                for &l in lines {
-                    let ls = &self.svc.lines[l];
-                    // T-3542: a slot its hours share between rows runs no one headway to pace
-                    if !self.net.line_ok(l as u32) || !ls.ok || !ls.running || ls.is_loop() || ls.is_bus() || self.net.mixed(l, lev).is_some() {
-                        continue;
-                    }
-                    let last = self.pace_in[l][lev];
-                    let c = self.net.trains_at(l, lev);
-                    if let Some(a) = self.net.auto_at(l, lev) {
-                        if a > 0 {
-                            let h = a as f64;
-                            hs.push((h, l, true, if last.h == h { last.set } else { NO_SET }));
-                        }
-                    } else if self.net.line_trains[l].is_some() {
-                        if c > 0 && ls.round_trip[lev] > 0.0 {
-                            let h = ls.round_trip[lev] / c as f64;
-                            let keeps = was[l][lev] == 0.0 || h <= was[l][lev] as f64;
-                            if !adopt && last.fresh && last.h > 0.0 && keeps {
-                                // just paced: its headway moved with its own pacing, which is what
-                                // it is now paced from
-                                self.pace_in[l][lev].h = h;
-                                self.pace_in[l][lev].fresh = false;
-                                hs.push((h, l, false, last.set));
-                            } else if !adopt && last.h > 0.0 && keeps && (h - last.h).abs() <= PACE_HOLD * last.h {
-                                hs.push((last.h, l, false, last.set));
-                            } else {
-                                hs.push((h, l, false, NO_SET));
-                            }
-                        }
-                    }
-                }
-                let h_of = |l: usize| hs.iter().find(|x| x.1 == l).map_or(0.0, |x| x.0);
-                let same = lines.iter().all(|&l| {
-                    let p = self.pace_in[l][lev];
-                    p.h == h_of(l) && p.full == is_full && p.group == group
-                });
-                if adopt {
-                    // the sets the loaded pacing has: count lines at one pace, and a headway line
-                    // whose headway is that pace
-                    let mut set_of: std::collections::HashMap<u32, u32> = Default::default();
-                    for x in hs.iter().filter(|x| !x.2 && was[x.1][lev] > 0.0) {
-                        set_of.entry(was[x.1][lev].to_bits()).or_insert(x.1 as u32);
-                    }
-                    for &l in lines {
-                        self.pace_in[l][lev] = PaceIn { h: 0.0, full: is_full, group, set: NO_SET, fresh: false };
-                    }
-                    for x in &hs {
-                        let key = if x.2 { (x.0 as f32).to_bits() } else { was[x.1][lev].to_bits() };
-                        let set = set_of.get(&key).copied().unwrap_or(x.1 as u32);
-                        self.pace_in[x.1][lev] = PaceIn { h: x.0, full: is_full, group, set, fresh: false };
-                    }
-                }
-                if adopt || same {
-                    for &l in lines {
-                        pace[l][lev] = was[l][lev];
-                    }
-                    continue;
-                }
-                for &l in lines {
-                    self.pace_in[l][lev] = PaceIn { h: 0.0, full: is_full, group, set: NO_SET, fresh: false };
-                }
-                hs.sort_by(|a, b| b.0.total_cmp(&a.0));
-                let mut i = 0;
-                while i < hs.len() {
-                    let top_h = hs[i].0;
-                    // a line that has not moved stays out of a set it was not in: the sets' edges
-                    // stay where they were, or one line moving shifts every edge below it
-                    let mut set = hs[i].3;
-                    let mut j = i + 1;
-                    while j < hs.len() && hs[j].0 * (1.0 + PACE_SHARE) >= top_h {
-                        if hs[j].3 != NO_SET {
-                            if set == NO_SET {
-                                set = hs[j].3;
-                            } else if set != hs[j].3 {
-                                break;
-                            }
-                        }
-                        j += 1;
-                    }
-                    // every count line of the set, the slowest too, a little over the longest, so a
-                    // round trip drifting by a second as the others' holds move keeps them in step
-                    let mut keep = if hs[i].2 { top_h } else { top_h * (1.0 + PACE_SLACK) };
-                    // a set that ran one pace keeps it while every line can run it and it is
-                    // within `PACE_HOLD` of the new one
-                    let old = was[hs[i].1][lev] as f64;
-                    if !hs[i].2 && old >= top_h && old <= keep * (1.0 + PACE_HOLD) && (i..j).all(|k| !hs[k].2 && was[hs[k].1][lev] as f64 == old) {
-                        keep = old;
-                    }
-                    for k in i..j {
-                        if !hs[k].2 && j - i > 1 {
-                            pace[hs[k].1][lev] = keep as f32;
-                        }
-                        self.pace_in[hs[k].1][lev] = PaceIn { h: hs[k].0, full: is_full, group, set: hs[i].1 as u32, fresh: true };
-                    }
-                    i = j;
-                }
-                // a full merge is shared out evenly between the count lines through it: each that
-                // could run more often runs the even share of what they run together, so the full
-                // track's queue is not all one line's (T-2960 saw 3:39 and 7:02 for two alike)
-                if is_full {
-                    let count: Vec<(usize, f64)> = hs.iter().filter(|x| !x.2).map(|x| (x.1, x.0)).collect();
-                    let rate: f64 = count.iter().map(|&(l, _)| self.net.line_tph[l][lev] as f64).sum();
-                    if count.len() > 1 && rate > 0.0 {
-                        // `rate` is read after the pacing already slowed these lines, so the even
-                        // headway is the one at which the lines, each no faster than its own, run
-                        // that much together: the same one again on the next edit, where 3600 k / rate
-                        // grew by what the lines left at their own headway ran under it (T-3252)
-                        let (mut lo, mut hi) = (0.0f64, count.iter().map(|x| x.1).fold(3600.0 * count.len() as f64 / rate, f64::max));
-                        for _ in 0..60 {
-                            let mid = 0.5 * (lo + hi);
-                            let together: f64 = count.iter().map(|&(l, h)| {
-                                let own = 3600.0 / h.max(mid);
-                                // a line not paced yet may run less than its own headway, for the track's sake
-                                if self.net.line_pace_of(l as u32)[lev] > 0.0 { own } else { own.min(self.net.line_tph[l][lev] as f64) }
-                            }).sum();
-                            if together > rate { lo = mid } else { hi = mid }
-                        }
-                        let even = hi;
-                        for &(l, h) in &count {
-                            if h < even * (1.0 - PACE_SLACK) {
-                                pace[l][lev] = pace[l][lev].max(even as f32);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if adopt || was == pace {
-            return false;
-        }
-        // T-4239: a line paced otherwise runs other trains over the same round trip
-        // (`running_trains`): what a settle kept it by at that level no longer holds
-        self.net.settle_kept.retain(|e| was.get(e.0 as usize).zip(pace.get(e.0 as usize)).map_or(true, |(a, b)| a[e.1] == b[e.1]));
-        self.net.line_pace = pace;
-        true
-    }
-
-    /// The settle without `pace_merges`.
-    fn settle_unpaced(&mut self, full: bool) -> Vec<u32> {
-        if !self.net.line_auto.iter().any(|a| a.is_some()) {
-            let affected = self.settle_counts(full);
-            self.settle_edited.clear();
-            return affected;
-        }
-        // T-625: the counts of headway lines follow their round trips, which follow the counts
-        // through shared track, so settle and ask again until they hold still (a few rounds).
-        let mut affected = vec![];
-        let first = self.net.line_trains.clone();
-        for round in 0..AUTO_ROUNDS {
-            let moved = self.auto_counts(round + 1 == AUTO_ROUNDS);
-            affected.extend(self.settle_counts(full));
-            if !moved && round > 0 { break; }
-        }
-        // T-3482: the edited lines have their share of full track, with the counts that took it; the
-        // trains it leaves waiting are trimmed from them as from any other line
-        self.settle_edited.clear();
-        // counts the full track would keep waiting at the ends are not bought
-        if self.trim_auto() { affected.extend(self.settle_counts(full)); }
-        affected.extend((0..self.net.line_count() as u32).filter(|&l| self.net.line_trains[l as usize] != first[l as usize]));
-        affected.sort_unstable(); affected.dedup(); affected
-    }
-
-    /// T-625: each headway line's counts, the fewest trains that keep its headway over the round
-    /// trip as it stands. `last`: no further rounds follow, so only counts that come down are taken
-    /// (a count that keeps rising round after round is on shared track that fills up).
-    fn auto_counts(&mut self, last: bool) -> bool {
-        let mut moved = false;
-        let most = self.svc.cap.line_limits(&self.net);
-        for l in 0..self.net.line_count() {
-            let (Some(auto), Some(old)) = (self.net.auto_of(l), self.net.trains_of(l)) else { continue };
-            if !self.net.line_ok(l as u32) || !self.svc.lines[l].ok { continue; }
-            // T-752: a switch to headways keeps the trains the line has; T-849: a level with none
-            // takes its headway's count, or a new line switched straight to headways never runs,
-            // and follows its round trip as any headway line's (T-3482)
-            let keep = match self.switching { Some((s, empty)) if s == l as u32 => empty.map(|e| !e), _ => [false; 5] };
-            let trip = self.svc.lines[l].round_trip;
-            // a loop's two directions each keep the headway with half its trains (T-798)
-            let each = if self.svc.lines[l].paired() { 2 } else { 1 };
-            let mut counts = old;
-            for (k, slots) in self.net.row_slots(l).into_iter().filter(|(k, _)| !keep[*k]) {
-                // T-3542: a row over several slots takes the most any of them needs
-                let want = slots.iter().map(|&lev| {
-                    let t = trip[lev] / each as f64;
-                    each * clamp_auto(auto_trains(t, auto[k]), t, auto[k], most[l][lev].0)
-                }).max().unwrap_or(0);
-                if want < old[k] || !last { counts[k] = want; }
-            }
-            if counts != old {
-                self.net.set_trains_of(l, Some(counts));
-                moved = true;
-            }
-        }
-        moved
-    }
-
-    /// T-625: drop from each headway line the whole trains that wait at the ends because the track
-    /// they use is full (`short` as in `TrackApi::waiting`). Over-full track (other lines' rates
-    /// past its capacity) keeps them, held out of service (T-752).
-    fn trim_auto(&mut self) -> bool {
-        let mut trimmed = false;
-        let worst = self.svc.cap.bottlenecks(self.net.line_count());
-        for l in 0..self.net.line_count() {
-            let (Some(_), Some(mut counts)) = (self.net.line_auto[l], self.net.trains_of(l)) else { continue };
-            if !self.net.line_ok(l as u32) || !self.svc.lines[l].ok { continue; }
-            let empty = match self.switching { Some((s, e)) if s == l as u32 => e, Some(_) | None => [true; 5] };
-            let trip = self.svc.lines[l].round_trip;
-            for (k, slots) in self.net.row_slots(l).into_iter().filter(|(k, _)| empty[*k]) {
-                // T-3542: a row over several slots keeps what its busiest needs: the fewest any of
-                // them leaves waiting (none where its track is over full)
-                let held = slots.iter().map(|&lev| {
-                    if worst[l][lev].0 > 2.0 - FULL_RHO { return 0; }
-                    let short = self.net.running_trains(l, lev, trip[lev]) - self.net.line_tph[l][lev] as f64 * trip[lev] / 3600.0;
-                    let held = if short > 0.01 { short.floor() as u32 } else { 0 };
-                    if self.svc.lines[l].paired() { held & !1 } else { held }
-                }).min().unwrap_or(0);
-                if held > 0 { counts[k] -= held.min(counts[k]); trimmed = true; }
-            }
-            self.net.set_trains_of(l, Some(counts));
-        }
-        trimmed
-    }
-
-    /// T-3521: a line's whole trains on weekends (`LineData::weekend`) where they differ from its
-    /// weekday counts; None where it runs those. A share scales the counts up to whole trains, or a
-    /// headway line's headways (`weekend_headway`) over its weekday round trip.
-    pub fn weekend_counts(&self, l: usize) -> Option<[u32; ROWS]> {
-        self.weekend_places(l).map(|c| unplace(c).0)
-    }
-
-    /// T-3542: `weekend_counts` at the line's five places (`params::places`).
-    pub fn weekend_places(&self, l: usize) -> Option<[u32; 5]> {
-        let mut most = None;
-        self.weekend_counts_in(l, &mut most)
-    }
-
-    /// `weekend_places` with the track's limits per line (`line_limits`) worked out once into `most`
-    /// for every line after it.
-    pub(crate) fn weekend_counts_in(&self, l: usize, most: &mut Option<Vec<[(f64, u32); SLOTS]>>) -> Option<[u32; 5]> {
-        let t = self.net.trains_of(l)?;
-        // a headway line runs its weekend headway even on its weekday count of trains, which then
-        // stand longer at the ends
-        let own_headway = match (self.weekend_auto(l), self.net.auto_of(l)) {
-            (Some(a), Some(b)) => !self.net.same_places(l, a, b),
-            (a, b) => a.is_some() != b.is_some(),
-        };
-        let ls = self.svc.lines.get(l);
-        let c = self.net.weekend_places_by(l, |slots, h| {
-            // a loop's two directions each keep the headway with half its trains (T-798), and no
-            // more than the track lets run, as the weekdays' (`auto_counts`); a row over several
-            // slots the most any of them needs (T-3542)
-            let ls = ls?;
-            let each = if ls.paired() { 2 } else { 1 };
-            let most = most.get_or_insert_with(|| self.svc.cap.line_limits(&self.net));
-            Some(slots.iter().map(|&lev| {
-                let rt = ls.round_trip[lev] / each as f64;
-                each * clamp_auto(auto_trains(rt, h), rt, h, most.get(l).map_or(f64::INFINITY, |m| m[lev].0))
-            }).max().unwrap_or(0))
-        })?;
-        (!self.net.same_places(l, c, t) || own_headway).then_some(c)
-    }
-
-    /// `Network::weekend_auto`.
-    pub(crate) fn weekend_auto(&self, l: usize) -> Option<[u32; 5]> {
-        self.net.weekend_auto(l)
-    }
-
-    /// T-3521: the weekends' headways in `line_auto` for the lines in `own` (`weekend_own`), so
-    /// whatever reads a line's headway (`running_trains`, `Service::spare`, `pattern_tph`) reads the
-    /// weekends'; and their trains in `line_trains`. Returns the weekdays' headways, trains and
-    /// midday and afternoon rows to put back (`put_back_weekdays`).
-    fn swap_in_weekend(&mut self, own: &[(usize, [u32; 5])]) -> WeekdayRows {
-        let week = (self.net.line_trains.clone(), self.net.line_auto.clone(), self.net.line_x.clone());
-        for &(l, c) in own {
-            let auto = week.1[l].is_some().then(|| self.weekend_auto(l)).flatten();
-            self.net.set_trains_of(l, Some(c));
-            if week.1[l].is_some() { self.net.set_auto_of(l, auto); }
-        }
-        week
-    }
-
-    /// `swap_in_weekend` undone.
-    fn put_back_weekdays(&mut self, week: WeekdayRows) {
-        (self.net.line_trains, self.net.line_auto, self.net.line_x) = week;
-    }
-
-    /// T-3521: each line's weekend counts where they differ from its weekday ones (`weekend_counts`).
-    pub fn weekend_own(&self) -> Vec<(usize, [u32; 5])> {
-        self.weekend_own_in(&mut None)
-    }
-
-    /// `weekend_own` with the track limits shared through `most` (T-4299: once a model state, `wasm/kept.rs`).
-    pub(crate) fn weekend_own_in(&self, most: &mut Option<Vec<[(f64, u32); SLOTS]>>) -> Vec<(usize, [u32; 5])> {
-        if !self.net.any_weekend() {
-            return vec![];
-        }
-        (0..self.net.line_count())
-            .filter(|&l| self.net.line_ok(l as u32) && self.svc.lines.get(l).is_some_and(|s| s.ok))
-            .filter_map(|l| self.weekend_counts_in(l, most).map(|c| (l, c)))
-            .collect()
-    }
-
-    /// T-3521: the weekend service (`svc_rest`) follows an edit's rebuild of the weekdays'
-    /// (`Service::update_scoped`, the same lines and track) on the weekends' rates and counts, so the
-    /// next weekend settle starts from it rather than working every line out again.
-    fn mirror_weekend(&mut self, lines: &[u32], schedules: &[u32], cap_dirty: bool, edges: &[u32], nodes: &[u32]) {
-        if !self.net.rest_solved {
-            self.svc_rest = None;
-        }
-        if self.svc_rest.is_none() {
-            return;
-        }
-        let own = self.weekend_own();
-        let week = self.swap_in_weekend(&own);
-        std::mem::swap(&mut self.net.line_tph, &mut self.net.line_tph_rest);
-        if let Some(rest) = self.svc_rest.as_mut() {
-            rest.update_scoped(&self.net, lines, schedules, cap_dirty, Some((edges, nodes)));
-        }
-        std::mem::swap(&mut self.net.line_tph, &mut self.net.line_tph_rest);
-        self.put_back_weekdays(week);
-    }
-
-    /// T-3521: weekends' settle, after the weekdays' (`settle_train_counts`), where some line runs
-    /// other trains then: every line runs at once on weekends too, so their rates come from a settle
-    /// of their own over the same track (`settle_counts` on the weekend counts and service,
-    /// `svc_rest`), kept in `line_tph_rest`. The weekdays' figures and service are left as they were
-    /// to the bit: the rest of the game (demand, round trips, holds, capacity) reads those. With no
-    /// line other on weekends this costs nothing.
-    fn settle_weekend(&mut self, full: bool) -> Vec<u32> {
-        let n = self.net.line_count();
-        let own = self.weekend_own();
-        if own.is_empty() && !self.net.rest_solved {
-            self.svc_rest = None;
-            return vec![];
-        }
-        if self.weekend_as_saved && !own.is_empty() {
-            return vec![];
-        }
-        let before = (self.net.line_tph_rest.clone(), self.net.rest_solved);
-        if own.is_empty() {
-            self.net.rest_solved = false;
-            self.net.settle_kept_rest.clear();
-            self.svc_rest = None;
-        } else {
-            let week_tph = self.net.line_tph.clone();
-            let week_kept = std::mem::replace(&mut self.net.settle_kept, std::mem::take(&mut self.net.settle_kept_rest));
-            let settled = self.net.rates_settled;
-            // the weekend service as the last weekend settle and the edits since left it; at first
-            // (or after a load) the weekdays' worked out again on the weekend rates below
-            let kept = self.svc_rest.take().filter(|_| before.1);
-            let fresh = kept.is_none();
-            let rest = kept.map_or_else(|| self.svc.clone(), |b| *b);
-            let week_svc = std::mem::replace(&mut self.svc, rest);
-            // a settle steps from where the last one left the weekends' rates, at first from the
-            // weekdays', as a weekday count change steps from the old rates: a start already at its
-            // fleet's rate would be taken as settled and never meet the track's capacity (`cap.fill`)
-            if before.1 {
-                for l in 0..n { self.net.line_tph[l] = self.net.line_tph_rest[l]; }
-            }
-            let week = self.swap_in_weekend(&own);
-            // the service (round trips, holds, how full each track is) on the weekends' rates before
-            // the settle reads it: on the weekdays' a track full on weekdays held every line on it
-            if fresh {
-                let moved: Vec<u32> = (0..n as u32).filter(|&l| self.net.line_tph[l as usize] != week_tph[l as usize] && self.svc.lines.get(l as usize).is_some_and(|s| s.ok)).collect();
-                if !moved.is_empty() { self.svc.update_scoped(&self.net, &[], &moved, true, Some((&[], &[]))); }
-            }
-            // T-3584: lines sharing track are paced on the weekends' headways too, from the weekdays'
-            // pacing at first
-            let (week_pace, week_pace_in) = (std::mem::take(&mut self.net.line_pace), std::mem::take(&mut self.pace_in));
-            if fresh {
-                self.net.line_pace = week_pace.clone();
-                self.pace_in = week_pace_in.clone();
-            } else {
-                self.net.line_pace = std::mem::take(&mut self.net.line_pace_rest);
-                self.pace_in = std::mem::take(&mut self.pace_in_rest);
-            }
-            self.settle_edited = std::mem::take(&mut self.settle_edited_rest);
-            self.settle_reshare = std::mem::take(&mut self.settle_reshare_rest);
-            self.settle_counts(full);
-            self.settle_edited.clear();
-            for _ in 0..PACE_ROUNDS {
-                if !self.pace_merges(false) {
-                    break;
-                }
-                self.settle_counts(full);
-            }
-            self.pace_in.iter_mut().flatten().for_each(|p| p.fresh = false);
-            self.net.line_pace_rest = std::mem::replace(&mut self.net.line_pace, week_pace);
-            self.pace_in_rest = std::mem::replace(&mut self.pace_in, week_pace_in);
-            self.net.line_tph_rest.clone_from(&self.net.line_tph);
-            // a loop's counts set by hand were made even (as its weekday counts are), which it keeps
-            let even: Vec<(usize, [u32; 5])> = own.iter().filter(|&&(l, _)| self.net.line_weekend[l].counts.is_some()).filter_map(|&(l, _)| self.net.trains_of(l).map(|t| (l, t))).collect();
-            self.net.settle_kept_rest = std::mem::replace(&mut self.net.settle_kept, week_kept);
-            self.put_back_weekdays(week);
-            for (l, t) in even {
-                let (m, x) = unplace(t);
-                self.net.line_weekend[l].counts = Some(m);
-                self.net.line_x[l].weekend_counts = x;
-            }
-            self.net.line_tph = week_tph;
-            self.net.rates_settled = settled;
-            self.svc_rest = Some(Box::new(std::mem::replace(&mut self.svc, week_svc)));
-            self.net.rest_solved = true;
-        }
-        let on = |l: usize, t: &[[f32; SLOTS]], s: bool| if s { t.get(l).copied() } else { self.net.line_tph.get(l).copied() };
-        let moved: Vec<u32> = (0..n as u32).filter(|&l| on(l as usize, &before.0, before.1) != on(l as usize, &self.net.line_tph_rest, self.net.rest_solved)).collect();
-        // their weekend departures are drawn again
-        self.svc.note_changed(&moved);
-        moved
-    }
-
-    /// The settle on the counts in `line_trains` (the weekends' too, `settle_weekend`).
-    fn settle_counts(&mut self, full: bool) -> Vec<u32> {
-        self.net.rates_settled = true;
-        let ids: Vec<u32> = (0..self.net.line_count() as u32)
-            .filter(|&l| self.net.line_ok(l) && self.net.line_trains[l as usize].is_some() && self.svc.lines[l as usize].ok).collect();
-        if ids.is_empty() { return vec![]; }
-        // a loop's trains split evenly between its two directions: an odd count rounds up (T-798)
-        for &id in &ids {
-            if self.svc.lines[id as usize].paired() {
-                if let Some(c) = self.net.line_trains[id as usize].as_mut() {
-                    c.iter_mut().for_each(|x| *x += *x % 2);
-                    self.net.line_x[id as usize].trains.iter_mut().for_each(|x| *x += *x % 2);
-                }
-            }
-        }
-        let before = self.net.line_tph.clone();
-        let mut affected = vec![];
-        if !self.settle_reshare.is_empty() {
-            let seeds = std::mem::take(&mut self.settle_reshare);
-            self.reshare_full(&ids, &seeds, &mut affected);
-        }
-        // T-1283, T-4239: per line and level, how its shortfall has turned
-        let mut swings: Vec<[Swing; SLOTS]> = vec![[Swing::default(); SLOTS]; ids.len()];
-        let mut kept_now = vec![[false; SLOTS]; ids.len()];
-        // T-3233: a round is a function of the rates, round trips and swings it starts from, so a
-        // state seen `p` rounds before comes round every `p` rounds to the cap; the settle then runs
-        // only the rounds that end it in the cap's state, to the bit
-        let mut seen: std::collections::VecDeque<(Vec<[f32; SLOTS]>, Vec<[f64; SLOTS]>, Vec<[Swing; SLOTS]>)> = Default::default();
-        let mut stop_at: Option<usize> = None;
-        let mut last_rates: Option<Vec<[f32; SLOTS]>> = None;
-        for round in 0..SETTLE_ROUNDS {
-            let trips: Vec<[f64; SLOTS]> = ids.iter().map(|&id| self.svc.lines[id as usize].round_trip).collect();
-            let rates: Vec<[f32; SLOTS]> = ids.iter().map(|&id| self.net.line_tph[id as usize]).collect();
-            match stop_at {
-                Some(s) if round >= s => break,
-                Some(_) => {}
-                None => {
-                    let now = (rates.clone(), trips.clone(), swings.clone());
-                    if let Some(p) = repeat_period(&seen, &now) {
-                        stop_at = Some(round + (SETTLE_ROUNDS - round) % p);
-                        if (SETTLE_ROUNDS - round) % p == 0 { break; }
-                    } else {
-                        if seen.len() == CYCLE_MAX { seen.pop_front(); }
-                        seen.push_back(now);
-                    }
-                }
-            }
-            let mut active = [false; SLOTS];
-            let mut off = vec![[false; SLOTS]; ids.len()];
-            let keep = &mut kept_now;
-            keep.iter_mut().for_each(|k| *k = [false; SLOTS]);
-            let worst = self.svc.cap.bottlenecks(self.net.line_count());
-            let scope = self.settle_scope.as_deref();
-            // per line and level: its shortfall, its sign, and whether full track holds it
-            let mut at = vec![[(0.0f64, 0i8, false); SLOTS]; ids.len()];
-            // T-4239: the lines whose wider circles came back this round: index, level, share of its trains
-            let mut back: Vec<(usize, usize, f64)> = vec![];
-            for (j, &id) in ids.iter().enumerate() {
-                for lev in self.net.slots() {
-                    let runs = self.net.running_trains(id as usize, lev, trips[j][lev]);
-                    let short = runs - rates[j][lev] as f64 * trips[j][lev] / 3600.0;
-                    // T-517: a line short of its fleet's rate is settled when a track it uses is full.
-                    // T-3526: not single track it alone runs over past full: only its own rate can
-                    // overfill that (a lone train's rate, T-3201, when a second train comes), so it is
-                    // stepped and the fill cuts it to the stretch.
-                    // T-3482: not a line the edit changed, whose rate no fill has given it yet (a new
-                    // line on track others fill would keep the rate it came with), until its share
-                    // stops moving
-                    let edited = self.settle_edited.binary_search_by_key(&id, |e| e.0).is_ok_and(|k| self.settle_edited[k].1[lev]) && last_rates.as_ref().map_or(true, |p| (rates[j][lev] - p[j][lev]).abs() > EDITED_SETTLED_TPH);
-                    let held = short > 0.0 && self.on_full_track(&worst, id, lev) && !edited;
-                    // T-1283: a round trip that jumps as the rate passes a threshold (a hold coming
-                    // and going) has no rate that fits the fleet exactly, and the steps below circle
-                    // it to the cap, each a pass over every line. Near the fit, a shortfall that
-                    // keeps turning without shrinking is settled on its side with trains to spare.
-                    // T-4239: a wider circle, back at a side three times at the size it left, is
-                    // settled there: a line on train counts on the side its fleet falls short, the
-                    // longer round trip, as with the shorter waits of the other a circling local's
-                    // trains on their own timetables (`timing`) have an express run through them
-                    // (T-3931's test); a line on headways on the side with trains to spare, as
-                    // T-1283's, where `auto_counts` buys it no train the next settle.
-                    let sign = if short >= SETTLED { 1 } else if short <= -SETTLED { -1 } else { 0 };
-                    let auto = self.net.line_auto[id as usize].is_some();
-                    let near = if auto { SETTLE_SWING_NEAR } else { SWING_NEAR };
-                    let (wide, side) = if auto { ((SWING_SHARE * runs).min(SWING_SPARE_MAX), 1) } else { (SWING_SHARE * runs, 0) };
-                    let sw = &mut swings[j][lev];
-                    let came = sw.turn(short, near, wide);
-                    sw.held &= if side == 0 { short < 0.0 } else { short > 0.0 };
-                    if came == Some(side) && !sw.held && scope.map_or(true, |s| s[id as usize]) {
-                        back.push((j, lev, short.abs() / runs));
-                    }
-                    at[j][lev] = (short, sign, held);
-                }
-            }
-            if !back.is_empty() {
-                let mut who: Vec<usize> = back.iter().map(|b| b.0).collect();
-                who.sort_unstable();
-                who.dedup();
-                let mates = self.sharing_mates(&ids, &who);
-                hold_circles(&mut swings, back, |j| who.binary_search(&j).map_or(vec![], |q| mates[q].clone()));
-            }
-            for (j, &id) in ids.iter().enumerate() {
-                for lev in self.net.slots() {
-                    let (short, sign, held) = at[j][lev];
-                    let sw = &swings[j][lev];
-                    let left = (id, lev, rates[j][lev].to_bits(), trips[j][lev].to_bits(), self.net.kept_key(id as usize, lev));
-                    keep[j][lev] = (sw.near_turns >= SWING_TURNS && short > 0.0) || sw.held || self.net.settle_kept.contains(&left);
-                    // T-1787: on an edit a settled line is left as it is, not probed and stepped
-                    // with the rest of its level: on shared track each line moved re-times its
-                    // neighbours. A held line is stepped, as the fill shares full track by what each
-                    // fleet would run.
-                    off[j][lev] = (full || sign != 0) && !keep[j][lev] && scope.map_or(true, |s| s[id as usize]);
-                    if sign != 0 && !held && !keep[j][lev] && scope.map_or(true, |s| s[id as usize]) { active[lev] = true; }
-                }
-            }
-            if !active.contains(&true) { break; }
-            // A common 1% upward probe measures the sum of positive congestion derivatives.
-            // Dividing by this bound damps shared-track feedback even close to saturation.
-            for (j, &id) in ids.iter().enumerate() {
-                for lev in (0..SLOTS).filter(|&lev| active[lev] && (full || off[j][lev])) { self.net.line_tph[id as usize][lev] *= 1.01; }
-            }
-            // T-1787: an edit probes from the capacity solve alone (`Service::probe_trips`), the
-            // profiles worked out once a round; a full settle probes with them, as before
-            let probed = if full {
-                let d = self.svc.update_scoped(&self.net, &[], &ids, true, Some((&[], &[])));
-                affected.extend(d.recomputed);
-                None
-            } else {
-                Some(self.svc.probe_trips(&self.net, &ids))
-            };
-            for (j, &id) in ids.iter().enumerate() {
-                let i = id as usize;
-                for lev in (0..SLOTS).filter(|&lev| active[lev]) {
-                    let count = self.net.trains_in(i, lev);
-                    if !off[j][lev] {
-                        self.net.line_tph[i][lev] = rates[j][lev];
-                        continue;
-                    }
-                    let trip = trips[j][lev];
-                    let probe = probed.as_ref().map_or(self.svc.lines[i].round_trip[lev], |p| p[j][lev]);
-                    let rise = ((probe - trip) / 0.01).max(0.0);
-                    let old = rates[j][lev] as f64;
-                    let runs = self.net.running_trains(i, lev, trip);
-                    let residual = old * trip - runs * 3600.0;
-                    self.net.line_tph[i][lev] = (if count == 0.0 || trip <= 0.0 { 0.0 } else if runs < count {
-                        // T-2607: the headway set, whatever the round trip
-                        runs * 3600.0 / trip
-                    } else {
-                        (old - residual / (trip + rise)).max(0.0)
-                    }) as f32;
-                }
-            }
-            // T-517: no track carries more trains than its capacity; a fleet's surplus waits at the ends
-            for lev in (0..SLOTS).filter(|&lev| active[lev]) {
-                let want: Vec<(u32, f64)> = ids.iter().map(|&id| (id, self.net.line_tph[id as usize][lev] as f64)).collect();
-                for (&id, got) in ids.iter().zip(self.svc.cap.fill(&self.net, &want, lev)) {
-                    self.net.line_tph[id as usize][lev] = got as f32;
-                }
-            }
-            let d = self.svc.update_scoped(&self.net, &[], &ids, true, Some((&[], &[])));
-            SETTLE_UPDATES.with(|c| c.set(c.get() + 1));
-            affected.extend(d.recomputed);
-            // T-747: a round that ends where it began repeats itself to the cap, ~12 ms a round on
-            // 143 lines
-            let still = ids.iter().enumerate().all(|(j, &id)| self.net.line_tph[id as usize] == rates[j] && self.svc.lines[id as usize].round_trip == trips[j]);
-            if still { break; }
-            last_rates = Some(rates);
-        }
-        for &id in &ids { self.svc.lines[id as usize].trains = self.net.slot_trains(id as usize); }
-        self.net.settle_kept.clear();
-        for (j, &id) in ids.iter().enumerate() {
-            for lev in (0..SLOTS).filter(|&lev| kept_now[j][lev]) {
-                self.net.settle_kept.push((id, lev, self.net.line_tph[id as usize][lev].to_bits(), self.svc.lines[id as usize].round_trip[lev].to_bits(), self.net.kept_key(id as usize, lev)));
-            }
-        }
-        affected.extend(ids.into_iter().filter(|&id| before[id as usize] != self.net.line_tph[id as usize]));
-        affected.sort_unstable(); affected.dedup(); affected
-    }
-
-    /// T-517: whether line `id` runs over full track at level `lev` (`worst`: `bottlenecks`), so
-    /// that a shortfall there settles it. T-3526: not single track it alone runs over past full:
-    /// only its own rate can overfill that (a lone train's rate, T-3201, when a second train
-    /// comes), so it is stepped and the fill cuts it to the stretch.
-    fn on_full_track(&self, worst: &[[(f64, u32); SLOTS]], id: u32, lev: usize) -> bool {
-        let (wr, wres) = worst[id as usize][lev];
-        let cap = &self.svc.cap;
-        let own_over = wr > 1.0 + 1e-9 && wres != u32::MAX && cap.res[wres as usize].kind == ResKind::SingleTrack && cap.users_of(wres as usize).iter().all(|u| u.line == id);
-        wr >= FULL_RHO && !own_over
-    }
-
-    /// T-4239: per line of `who` (indices in `ids`), the others sharing a resource with it, sorted.
-    fn sharing_mates(&self, ids: &[u32], who: &[usize]) -> Vec<Vec<usize>> {
-        let cap = &self.svc.cap;
-        let mut mates: Vec<Vec<usize>> = vec![vec![]; who.len()];
-        for r in 0..cap.res.len() {
-            let us = cap.users_of(r);
-            for (q, &j) in who.iter().enumerate() {
-                if us.iter().any(|u| u.line == ids[j]) {
-                    mates[q].extend(us.iter().filter_map(|u| ids.binary_search(&u.line).ok()).filter(|&k| k != j));
-                }
-            }
-        }
-        for m in &mut mates {
-            m.sort_unstable();
-            m.dedup();
-        }
-        mates
-    }
-
-    /// T-3655: a line the edit gave other trains or another headway (`seeds`) on full track takes
-    /// its share there from its new fleet, at once. Held (T-517), it would keep the rate it came
-    /// with however its fleet changed, and a damped step from the old shares races its neighbours
-    /// to whichever steps first. So it and every line on full track with it, and on full track
-    /// with those in turn, run what their fleets would over their round trips as they stand, and
-    /// one fill cuts them together, the rest keeping their rates (`Capacity::fill`): the share
-    /// follows the fleets on that track, not the rates they came with. A line the share leaves off
-    /// its fleet and not held (track it freed, a round trip that moved) joins them, as does track
-    /// the share filled, and the fill is made again, up to `RESHARE_PASSES` times. Lines left near
-    /// their fleets are settled under them (below); anything else the settle's steps take.
-    fn reshare_full(&mut self, ids: &[u32], seeds: &[(u32, [bool; SLOTS])], affected: &mut Vec<u32>) {
-        let n = self.net.line_count();
-        let mut settled = vec![false; n];
-        for &id in ids {
-            settled[id as usize] = self.settle_scope.as_deref().map_or(true, |s| s[id as usize]);
-        }
-        let mut group = vec![[false; SLOTS]; n];
-        // per line and level, the rate it started the last fill at and its fleet's rate then, and
-        // whether that fill cut it
-        let mut last: Vec<[Option<(f64, f64)>; SLOTS]> = vec![[None; SLOTS]; n];
-        let mut cut = vec![[false; SLOTS]; n];
-        // per line and level, uncut: the most it ran under its fleet's rate, and whether its
-        // shortfall turned (a round trip that jumps as a hold comes and goes)
-        let mut under: Vec<[Option<f64>; SLOTS]> = vec![[None; SLOTS]; n];
-        let mut turned = vec![[0u8; SLOTS]; n];
-        for pass in 0..=RESHARE_PASSES {
-            let worst = self.svc.cap.bottlenecks(n);
-            // as `settle_counts` keeps it (T-1283)
-            let kept = |w: &TrackWorld, i: usize, lev: usize, trip: f64| w.net.settle_kept.contains(&(i as u32, lev, w.net.line_tph[i][lev].to_bits(), trip.to_bits(), w.net.kept_key(i, lev)));
-            let mut new = vec![[false; SLOTS]; n];
-            // what each line could run with the others' rates as they stand (T-679)
-            let most = if pass == 0 { self.svc.cap.line_limits(&self.net) } else { vec![] };
-            for &id in ids.iter().filter(|&&id| settled[id as usize]) {
-                let i = id as usize;
-                let trip = self.svc.lines[i].round_trip;
-                for lev in self.net.slots() {
-                    let short = self.net.running_trains(i, lev, trip[lev]) - self.net.line_tph[i][lev] as f64 * trip[lev] / 3600.0;
-                    let full = self.on_full_track(&worst, id, lev);
-                    new[i][lev] = if pass == 0 {
-                        // on full track, or a fleet that would fill it
-                        let fleet = || if trip[lev] > 0.0 { self.net.running_trains(i, lev, trip[lev]) * 3600.0 / trip[lev] } else { 0.0 };
-                        seeds.binary_search_by_key(&id, |e| e.0).is_ok_and(|k| seeds[k].1[lev]) && (full || fleet() > most[i][lev].0)
-                    } else {
-                        // it would be stepped: off its fleet and not held, at a level shared out
-                        group.iter().any(|g| g[lev]) && short.abs() >= SETTLED.max((RESHARE_CLOSE * self.net.running_trains(i, lev, trip[lev])).min(RESHARE_NEAR)) && !(short > 0.0 && full) && !kept(self, i, lev, trip[lev])
-                    };
-                }
-            }
-            if pass == RESHARE_PASSES || (pass == 0 && !new.iter().flatten().any(|&x| x)) {
-                break;
-            }
-            // the lines on full track with the new ones or the group join them, and those on full
-            // track with them in turn
-            let cap = &self.svc.cap;
-            loop {
-                let mut more = vec![];
-                for r in (0..cap.res.len()).filter(|&r| cap.limits(r)) {
-                    let us = cap.users_of(r);
-                    for lev in self.net.slots().filter(|&lev| cap.rho[r][lev] >= FULL_RHO) {
-                        if !us.iter().any(|u| cap.caps(r, u) && (u.line as usize) < n && (new[u.line as usize][lev] || group[u.line as usize][lev])) { continue; }
-                        for u in us.iter().filter(|u| cap.caps(r, u)) {
-                            let i = u.line as usize;
-                            if i >= n || !settled[i] || group[i][lev] || new[i][lev] { continue; }
-                            if self.on_full_track(&worst, u.line, lev) && !kept(self, i, lev, self.svc.lines[i].round_trip[lev]) {
-                                more.push((i, lev));
-                            }
-                        }
-                    }
-                }
-                if more.is_empty() { break; }
-                for (i, lev) in more { new[i][lev] = true; }
-            }
-            if !new.iter().flatten().any(|&x| x) {
-                break;
-            }
-            let mut levels = [false; SLOTS];
-            for i in 0..n {
-                for lev in 0..SLOTS {
-                    if new[i][lev] { group[i][lev] = true; levels[lev] = true; }
-                }
-            }
-            let was = self.net.line_tph.clone();
-            for lev in (0..SLOTS).filter(|&lev| levels[lev]) {
-                let want: Vec<(u32, f64)> = (0..n).filter(|&i| group[i][lev]).map(|i| {
-                    let trip = self.svc.lines[i].round_trip[lev];
-                    let fleet = if self.net.trains_in(i, lev) == 0.0 || trip <= 0.0 { 0.0 } else { self.net.running_trains(i, lev, trip) * 3600.0 / trip };
-                    let x = self.net.line_tph[i][lev] as f64;
-                    // a line the last fill left at its fleet's rate: the rate its fleet runs at the
-                    // round trip that rate gives (a round trip moving with the rate, through its
-                    // holds, swings a plain repeat about it), by the secant of the last two; where
-                    // its shortfall turned, by that secant where they are far apart (`RESHARE_STALE`:
-                    // from a stale start, a held share a load left, halving crawls), else halfway
-                    // between them (a hold's jump, where no rate fits, stalls the secant on one side)
-                    let mut tph = fleet;
-                    if let Some((px, pg)) = last[i][lev].filter(|_| !cut[i][lev]) {
-                        if fleet > x { under[i][lev] = Some(under[i][lev].map_or(x, |u| u.max(x))); }
-                        if (fleet - x) * (pg - px) < 0.0 {
-                            if (x - px).abs() <= RESHARE_BRACKET * x { turned[i][lev] += 1; }
-                            tph = if (x - px).abs() > RESHARE_STALE * x.max(px) {
-                                x + (fleet - x) * (x - px) / ((x - px) - (fleet - pg))
-                            } else {
-                                0.5 * (x + px)
-                            };
-                        } else if (x - px).abs() > 1e-9 {
-                            let s = ((fleet - pg) / (x - px)).clamp(-4.0, 0.8);
-                            tph = (x + (fleet - x) / (1.0 - s)).max(0.0);
-                        }
-                    }
-                    last[i][lev] = Some((x, fleet));
-                    (i as u32, tph)
-                }).collect();
-                for (&(id, w), got) in want.iter().zip(self.svc.cap.fill(&self.net, &want, lev)) {
-                    self.net.line_tph[id as usize][lev] = got as f32;
-                    cut[id as usize][lev] = got < w;
-                }
-            }
-            // only the lines whose rates the fill moved: a resource none of them uses solves as it
-            // did (the same service to the bit as updating every line, at a fraction of the time)
-            let moved: Vec<u32> = ids.iter().copied().filter(|&id| self.net.line_tph[id as usize] != was[id as usize]).collect();
-            let d = self.svc.update_scoped(&self.net, &[], &moved, true, Some((&[], &[])));
-            SETTLE_UPDATES.with(|c| c.set(c.get() + 1));
-            affected.extend(d.recomputed);
-        }
-        // what the passes leave off its fleet at a level shared out: one over it is taken under it
-        // (to the most it ran under it, or a little under it), which only shortens round trips
-        // (less on the track), so every line there ends at or under its fleet; one within
-        // `RESHARE_NEAR` trains under it stays there, as `settle_counts` keeps a line that swings
-        // (T-1283), or within `RESHARE_JUMP` where its shortfall turned: a round trip that jumps as
-        // a hold comes and goes has no rate that fits it exactly, and a step would step every line
-        // of the level, each on its full track with the rest.
-        let levels: [bool; SLOTS] = std::array::from_fn(|lev| (0..n).any(|i| group[i][lev]));
-        if !levels.contains(&true) { return; }
-        let off = |w: &TrackWorld, worst: &[[(f64, u32); SLOTS]], i: usize, lev: usize| -> Option<(f64, f64)> {
-            let t = w.svc.lines[i].round_trip[lev];
-            let short = w.net.running_trains(i, lev, t) - w.net.line_tph[i][lev] as f64 * t / 3600.0;
-            let kept = w.net.settle_kept.contains(&(i as u32, lev, w.net.line_tph[i][lev].to_bits(), t.to_bits(), w.net.kept_key(i, lev)));
-            (settled[i] && levels[lev] && short.abs() >= SETTLED && !(short > 0.0 && w.on_full_track(worst, i as u32, lev)) && !kept).then_some((short, t))
-        };
-        // (a few times: a round trip can still grow a little as others' rates fall, through the
-        // order they meet in)
-        for _ in 0..RESHARE_LOWER {
-            let worst = self.svc.cap.bottlenecks(n);
-            let was = self.net.line_tph.clone();
-            let mut lowered = false;
-            for &id in ids {
-                let i = id as usize;
-                for lev in self.net.slots() {
-                    if let Some((_, t)) = off(self, &worst, i, lev).filter(|x| x.0 < 0.0 && x.1 > 0.0) {
-                        let x = self.net.line_tph[i][lev] as f64;
-                        let at = ((self.net.running_trains(i, lev, t) - RESHARE_UNDER) * 3600.0 / t).max(0.0);
-                        self.net.line_tph[i][lev] = under[i][lev].filter(|&u| u < x && u > at).unwrap_or(at) as f32;
-                        lowered = true;
-                    }
-                }
-            }
-            if !lowered { break; }
-            let moved: Vec<u32> = ids.iter().copied().filter(|&id| self.net.line_tph[id as usize] != was[id as usize]).collect();
-            let d = self.svc.update_scoped(&self.net, &[], &moved, true, Some((&[], &[])));
-            SETTLE_UPDATES.with(|c| c.set(c.get() + 1));
-            affected.extend(d.recomputed);
-        }
-        let worst = self.svc.cap.bottlenecks(n);
-        for &id in ids {
-            let i = id as usize;
-            for lev in self.net.slots() {
-                if let Some((_, t)) = off(self, &worst, i, lev).filter(|x| x.0 > 0.0 && x.0 < if turned[i][lev] >= SWING_TURNS { RESHARE_JUMP } else { RESHARE_NEAR }) {
-                    self.net.settle_kept.push((id, lev, self.net.line_tph[i][lev].to_bits(), t.to_bits(), self.net.kept_key(i, lev)));
-                }
-            }
-        }
-    }
-
-    pub fn can_undo(&self) -> bool {
-        // T-4260: not counting the steps an undo drops (`drop_done_steps`), which would leave the button on for nothing
-        self.undo.iter().any(|b| b.again.is_none() && !pairs_as_set(&self.net, &b.step.0))
-    }
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
-    }
-    /// T-1073: whether the edit an undo (or redo) would apply changes only train counts or headways.
-    pub fn step_is_service(&self, redo: bool) -> bool {
-        fn only_counts(op: &Op) -> bool {
-            match op {
-                Op::TrainCounts { .. } | Op::AutoTrains { .. } | Op::Weekend { .. } | Op::Rows { .. } | Op::Extra { .. } | Op::Hours { .. } => true,
-                Op::Batch(ops) => !ops.is_empty() && ops.iter().all(only_counts),
-                _ => false,
-            }
-        }
-        if redo {
-            self.redo.last().is_some_and(|s| only_counts(&s.0 .0))
-        } else {
-            // past the steps an undo drops (`drop_done_steps`)
-            self.undo.iter().rev().filter(|b| b.again.is_none()).find(|b| !pairs_as_set(&self.net, &b.step.0)).is_some_and(|b| only_counts(&b.step.0))
-        }
-    }
-
-    /// Apply, validate, recompute. On problems nothing changes and the problems come back.
-    pub fn apply(&mut self, op: Op) -> Result<EditResult, Vec<Issue>> {
-        let (r, inv) = self.commit(op)?;
-        self.undo.push(Back { step: inv, again: None });
-        self.redo.clear();
-        Ok(r)
-    }
-
-    /// The departures as placed (phases and splits, weekdays and weekends), to put back where an
-    /// edit is rolled back (T-1925).
-    fn phases(&self) -> [Vec<[f32; SLOTS]>; 4] {
-        let n = &self.net;
-        [n.line_phase.clone(), n.line_split.clone(), n.line_phase_rest.clone(), n.line_split_rest.clone()]
-    }
-    fn set_phases(&mut self, p: [Vec<[f32; SLOTS]>; 4]) {
-        let n = &mut self.net;
-        [n.line_phase, n.line_split, n.line_phase_rest, n.line_split_rest] = p;
-    }
-
-    /// Apply an edit and pay for it: its construction charge plus `extra`, evaluated on the
-    /// edited network (the trains it makes the lines need, T-028). Refused, with nothing changed,
-    /// if that comes to more than `cash`; an edit costing nothing is never refused for money, so
-    /// a network in debt can still be edited. `final_` edits clear the undo history (SPEC 6.4);
-    /// the others go on the undo stack. Returns the result and what `extra` came to.
-    pub fn apply_paid(&mut self, op: Op, cash: f64, final_: bool, extra: &dyn Fn(&TrackWorld) -> f64) -> Result<(EditResult, f64), ChargeError> {
-        self.apply_priced(op, cash, final_, extra, None)
-    }
-
-    /// `apply_paid` with the track's charge set by `price` on the edited network, not the rise in
-    /// built value (T-3059: a rebuild pays the full new price).
-    pub fn apply_priced(&mut self, op: Op, cash: f64, final_: bool, extra: &dyn Fn(&TrackWorld) -> f64, price: Option<&dyn Fn(&TrackWorld) -> f64>) -> Result<(EditResult, f64), ChargeError> {
-        self.settle_owed_here();
-        let phases = self.phases();
-        let (mut r, inv) = self.commit(op).map_err(ChargeError::Issues)?;
-        if let Some(price) = price {
-            r.charge = price(self);
-        }
-        let x = extra(self);
-        let need = r.charge + x;
-        if need > 1e-9 && need > cash + 1e-6 {
-            let _ = self.restore(inv);
-            // T-1925: and the departures as they were
-            self.set_phases(phases);
-            return Err(ChargeError::Money { need, have: cash });
-        }
-        if final_ {
-            self.undo.clear();
-        } else {
-            self.undo.push(Back { step: inv, again: None });
-        }
-        self.redo.clear();
-        Ok((r, x))
-    }
-
-    /// T-3528: an edit the game makes for the player (the cap lowering on load): applied and paid as
-    /// `apply_paid`, but on neither history, so an undo takes back the player's own last edit.
-    pub fn apply_unrecorded(&mut self, op: Op, cash: f64, extra: &dyn Fn(&TrackWorld) -> f64) -> Result<(EditResult, f64), ChargeError> {
-        self.apply_off_history(op, cash, extra, false)
-    }
-
-    /// `apply_unrecorded`, and T-3646, where `with_edit`: belonging to the player's edit before it, so
-    /// that edit's undo takes it back and its redo makes it again (the load's cap lowering, which can
-    /// come after the first edits). Without, it stays whatever the history does (a removed fare area).
-    pub fn apply_off_history(&mut self, op: Op, cash: f64, extra: &dyn Fn(&TrackWorld) -> f64, with_edit: bool) -> Result<(EditResult, f64), ChargeError> {
-        self.settle_owed_here();
-        let phases = self.phases();
-        let again = op.clone();
-        // T-3655: the game's own edit pays only for the trains it adds: a save running more than its
-        // fleet (London's realnet save) had every cap lowering on load refused for money, and the first
-        // let through charged the whole shortfall
-        let x0 = extra(self);
-        let (r, inv) = self.commit_off_history(op).map_err(ChargeError::Issues)?;
-        let x = (extra(self) - x0).max(0.0);
-        let need = r.charge + x;
-        if need > 1e-9 && need > cash + 1e-6 {
-            let _ = self.restore(inv);
-            self.set_phases(phases);
-            return Err(ChargeError::Money { need, have: cash });
-        }
-        if with_edit && (!self.undo.is_empty() || !self.redo.is_empty()) {
-            self.undo.push(Back { step: inv, again: Some(again) });
-        }
-        Ok((r, x))
-    }
-
-    /// Undo (or redo) and pay `extra` as `apply_paid` does: undoing a line's removal can need
-    /// trains again. Nothing changes if it is refused.
-    pub fn step_paid(&mut self, redo: bool, cash: f64, extra: &dyn Fn(&TrackWorld) -> f64) -> Option<Result<(EditResult, f64), ChargeError>> {
-        self.settle_owed_here();
-        let phases = self.phases();
-        Some(match self.step(redo)? {
-            Ok(mut r) => {
-                // what an undo or redo restores was paid for or removed before: only the trains
-                // it needs are charged, never the track (a removed built stretch comes back free)
-                let need = extra(self);
-                if need > 1e-9 && need > cash + 1e-6 {
-                    // the step the other way takes it back as exactly
-                    let _ = self.step(!redo);
-                    self.set_phases(phases);
-                    Err(ChargeError::Money { need, have: cash })
-                } else {
-                    r.charge = 0.0;
-                    Ok((r, need))
-                }
-            }
-            Err(e) => Err(ChargeError::Issues(e)),
-        })
-    }
-
-    /// One undo (or redo). T-3646: the edits off the history made since the step's edit (above it on
-    /// the undo stack) are taken back exactly first, so the step finds the state it left and puts back
-    /// exactly what it moved. An undo then makes them again (T-3528: an undo takes back the player's
-    /// edit, not the game's), but for those setting a line the undone edit set, or all where that
-    /// edit changed more than lines, as they were made for the edit's state; its redo takes back the
-    /// ones made since and makes them all again after the edit, on the state they were made on.
-    /// The result covers all of it. On problems nothing changes.
-    fn step(&mut self, redo: bool) -> Option<Result<EditResult, Vec<Issue>>> {
-        self.settle_owed_here();
-        if !redo {
-            self.drop_done_steps();
-        }
-        let base = if redo { self.redo.last()?.1 } else { self.undo.iter().rposition(|b| b.again.is_none())? + 1 };
-        let mut all: Option<EditResult> = None;
-        let mut again = vec![];
-        while self.undo.len() > base {
-            let Some(b) = self.undo.pop() else { break };
-            let Some(op) = b.again.clone() else { self.undo.push(b); break };
-            match self.restore(b.step.clone()) {
-                Ok((r, _)) => {
-                    merge_results(&mut all, r);
-                    again.push(op);
-                }
-                Err(e) => {
-                    self.undo.push(b);
-                    self.make_again(&mut all, again);
-                    return Some(Err(e));
-                }
-            }
-        }
-        again.reverse();
-        let (step, after) = if redo { self.redo.pop().map(|s| (s.0, s.2))? } else { (self.undo.pop()?.step, vec![]) };
-        match self.restore(step.clone()) {
-            Ok((r, inv)) => {
-                merge_results(&mut all, r);
-                if redo {
-                    self.undo.push(Back { step: inv, again: None });
-                    self.make_again(&mut all, after);
-                } else {
-                    let set = op_lines(&step.0);
-                    let keep: Vec<Op> = again.iter().filter(|o| set.as_ref().is_some_and(|s| op_lines(o).is_some_and(|l| l.iter().all(|x| !s.contains(x))))).cloned().collect();
-                    self.redo.push((inv, self.undo.len(), again));
-                    self.make_again(&mut all, keep);
-                }
-                Some(Ok(all.expect("a step's result")))
-            }
-            Err(e) => {
-                if redo { self.redo.push((step, base, after)) } else { self.undo.push(Back { step, again: None }) }
-                self.make_again(&mut all, again);
-                Some(Err(e))
-            }
-        }
-    }
-
-    /// T-4048: undo steps that would change nothing are dropped, so an undo takes the edit before them: a passage
-    /// removed and then paid for again (`link_stations`, off the history) leaves its removal's undo nothing to do.
-    /// Only links and separated pairs change off the history that way, and only by adding a link, which no redo
-    /// step puts back, so the redo stack needs no such care.
-    fn drop_done_steps(&mut self) {
-        while let Some(i) = self.undo.iter().rposition(|b| b.again.is_none()) {
-            if !pairs_as_set(&self.net, &self.undo[i].step.0) {
-                return;
-            }
-            self.undo.remove(i);
-            for r in &mut self.redo {
-                if r.1 > i {
-                    r.1 -= 1;
-                }
-            }
-        }
-    }
-
-    /// Edits off the history made again in order, each kept on the undo stack.
-    fn make_again(&mut self, all: &mut Option<EditResult>, again: Vec<Op>) {
-        for mut op in again {
-            // T-3655: a count edit's rates as they stand here, not as on the state it was first made
-            // on: kept held (`off_history`), a line would run the other state's rate
-            let net = &self.net;
-            let fresh = |o: &mut Op| if let Op::TrainCounts { id, tph, .. } = o { if net.line_ok(*id) { *tph = net.rows_of(net.line_tph[*id as usize]); } };
-            match &mut op { Op::Batch(v) => v.iter_mut().for_each(fresh), o => fresh(o) }
-            if let Ok((r, inv)) = self.commit_off_history(op.clone()) {
-                merge_results(all, r);
-                self.undo.push(Back { step: inv, again: Some(op) });
-            }
-        }
-    }
-
-    /// What an edit would do to the track, without doing it: applied, measured and rolled back. The
-    /// drawing tool's preview, with every check a real edit gets (crossings, ports, platforms). The
-    /// services are left as they are (T-1779: rebuilding a long line's took 0.4-0.8 s each way on a
-    /// shared real network), so the result's `dirty` has no lines, resources or service.
-    pub fn trial(&mut self, op: Op) -> Result<EditResult, Vec<Issue>> {
-        let (r, inv) = self.commit_with(op, true, false)?;
-        // T-2700: the rollback as `commit_with(inv, false, false)` did it, without pricing the
-        // whole network twice for a result nobody reads
-        let _ = self.apply_and_derive(inv);
-        Ok(r)
-    }
-
-    /// `trial_with` without the services (as `trial`): for a planner that tries many edits, on
-    /// track that lines run on (T-3059).
-    pub fn trial_light<T>(&mut self, op: Op, inspect: impl FnOnce(&TrackWorld) -> T) -> Result<(EditResult, T), Vec<Issue>> {
-        let (r, inv) = self.commit_with(op, true, false)?;
-        let value = inspect(self);
-        let _ = self.apply_and_derive(inv);
-        Ok((r, value))
-    }
-
-    /// Inspect the derived constructed state, then restore it without spending or undo edits.
-    /// T-4132: no line is timed train by train in between (what `inspect` reads keeps the means):
-    /// the variants are put back after, and worked out again only where the rollback left what
-    /// they read otherwise.
-    pub fn trial_with<T>(&mut self, op: Op, inspect: impl FnOnce(&TrackWorld) -> T) -> Result<(EditResult, T), Vec<Issue>> {
-        self.settle_owed_here();
-        let phases = self.phases();
-        // T-4149: the rollback leaves every line where it ran, so the lines the trial moved are not the next edit's
-        let (moved, spans) = (self.svc.moved.clone(), self.svc.spans.clone());
-        self.svc.timing_held = Some(vec![]);
-        let out = self.commit(op).map(|(r, inv)| {
-            let value = inspect(self);
-            if self.restore(inv).is_ok() {
-                self.svc.moved = moved;
-                self.svc.spans = spans;
-            }
-            self.set_phases(phases);
-            (r, value)
-        });
-        let held = self.svc.timing_held.take().unwrap_or_default();
-        super::timing::put_back(&mut self.svc, held);
-        self.retime();
-        out
-    }
-
-    /// Apply an edit with no services, undo or (unless `checked`) checks, to plan a follow-on edit
-    /// against the edited track (T-733). Returns the inverse, for `unsketch`; a checked sketch
-    /// with problems is rolled back.
-    pub(crate) fn sketch(&mut self, op: Op, checked: bool) -> Result<Op, Vec<Issue>> {
-        let (inv, t, der) = self.apply_and_derive(op)?;
-        let issues = if checked { self.check(&t, &der) } else { vec![] };
-        if issues.is_empty() {
-            return Ok(inv);
-        }
-        self.unsketch(inv);
-        Err(issues)
-    }
-    pub(crate) fn unsketch(&mut self, inv: Op) {
-        let _ = self.apply_and_derive(inv);
-    }
-
-    pub fn undo(&mut self) -> Option<Result<EditResult, Vec<Issue>>> {
-        self.step(false)
-    }
-
-    pub fn redo(&mut self) -> Option<Result<EditResult, Vec<Issue>>> {
-        self.step(true)
-    }
-
-    fn commit(&mut self, op: Op) -> Result<(EditResult, (Op, Rates)), Vec<Issue>> {
-        self.commit_recorded(op, true, None)
-    }
-
-    /// `commit` for an edit the game makes off the history (T-3655: no re-share, `off_history`).
-    fn commit_off_history(&mut self, op: Op) -> Result<(EditResult, (Op, Rates)), Vec<Issue>> {
-        self.off_history = true;
-        let r = self.commit(op);
-        self.off_history = false;
-        r
-    }
-
-    /// T-1649: an undo, a redo or a trial's rollback puts back what an edit took, so it is not
-    /// checked afresh: track the saved game already had problems on (an old save under a newer
-    /// water mask) would otherwise make the restore refuse, leaving a trial's deletions in place.
-    /// T-3646: and the rates, pacing and departures the edit moved, as they were, where it finds
-    /// them as the edit left them.
-    fn restore(&mut self, step: (Op, Rates)) -> Result<(EditResult, (Op, Rates)), Vec<Issue>> {
-        let (op, rates) = step;
-        self.commit_recorded(op, false, Some(&rates))
-    }
-
-    /// `commit_with` with services, and what it moved (`Rates`) for its inverse to put back;
-    /// `back`: what this commit itself puts back (an undo, redo or rollback).
-    fn commit_recorded(&mut self, op: Op, checked: bool, back: Option<&Rates>) -> Result<(EditResult, (Op, Rates)), Vec<Issue>> {
-        self.settle_owed_here();
-        let before = self.line_rates_all();
-        let solved = self.net.rest_solved;
-        self.restore_to = back.and_then(|b| self.found(b, &before));
-        let r = self.commit_with(op, checked, true);
-        self.restore_to = None;
-        let (r, inv) = r?;
-        let lines = rates_moved(&before, &self.line_rates_all());
-        Ok((r, (inv, Rates { lines, rest_solved: (self.net.rest_solved, solved), unknown: false })))
-    }
-
-    /// T-4272: an edit answered from what it touches (a station placed or track deleted on the map). Applied and checked
-    /// where it lands; it constructs nothing, so it charges for no construction (`run_free`'s price: the pieces a split
-    /// or a join re-prices are no purchase), and the trains its services need are bought once they are worked out
-    /// (`settle_owed`), whatever the cash, so it is never refused for money. It goes on the undo history at once. One
-    /// that sets a line's trains, rates, rows or twin goes the whole way (`Local::Whole`), since what its services and
-    /// its undo read must be read before it applies. One that can move a running line's trains is owed alone: what is
-    /// owed is worked out before it, or before the next edit (`Local::SettleFirst`).
-    pub fn commit_local(&mut self, op: Op) -> Result<Local, Vec<Issue>> {
-        if self.owed.as_ref().is_some_and(|o| o.trains) {
-            return Ok(Local::SettleFirst);
-        }
-        let (cost_before, built_before) = self.net.total_and_built_cost();
-        let (inv, t, der) = self.apply_checked(op, true)?;
-        if !t.schedules.is_empty() || !t.weekend.is_empty() || sets_rates(&self.net, &inv) {
-            let _ = self.apply_and_derive(inv);
-            return Ok(Local::Whole);
-        }
-        let trains = !self.moves_no_train(&t, &der);
-        if trains && self.owed.is_some() {
-            let _ = self.apply_and_derive(inv);
-            return Ok(Local::SettleFirst);
-        }
-        let (cost_after, built_after) = self.net.total_and_built_cost();
-        self.undo.push(Back { step: (inv, Rates { unknown: true, ..Default::default() }), again: None });
-        self.redo.clear();
-        let dirty = Dirty { edges: der.edges.clone(), nodes: der.nodes.clone(), crossings: der.crossings.clone(), ..Default::default() };
-        match &mut self.owed {
-            Some(o) => merge_derived(&mut o.t, &mut o.der, t, der),
-            None => self.owed = Some(Owed { t, der, first: self.undo.len() - 1, trains }),
-        }
-        Ok(Local::Answered(EditResult { dirty, cost_before, cost_after, built_before, built_after, charge: 0.0 }))
-    }
-
-    /// T-4272: whether edits answered from what they touch still owe their services.
-    pub fn owes(&self) -> bool {
-        self.owed.is_some()
-    }
-
-    /// T-4272: whether what is owed can move a running line's trains.
-    pub fn owes_trains(&self) -> bool {
-        self.owed.as_ref().is_some_and(|o| o.trains)
-    }
-
-    /// T-4272: `settle_owed` where a commit, an undo or redo or a trial reaches owed services its caller did not work out
-    /// first (`TrackApi::pay_owed`): what they touched still reaches the caller (`take_owed_done`), but no train running
-    /// now is noted, so only services that move none may be left to this.
-    fn settle_owed_here(&mut self) {
-        debug_assert!(!self.owed.as_ref().is_some_and(|o| o.trains), "owed services that move running trains reached a commit");
-        self.settle_owed();
-    }
-
-    /// T-4272: the services edits answered from what they touch left owed (`commit_local`), worked out as for one edit
-    /// making all their changes; what they touched waits in `take_owed_done`. The first of them on the undo history
-    /// takes back what the services moved; an undo of a later one settles as an edit does (only edits that move no
-    /// running line's trains are owed together). The track model's caller runs it before anything that reads or changes
-    /// the services, with the trains running now noted and the trains the services need bought
-    /// (`TrackApi::pay_owed`). Whether any were owed.
-    pub fn settle_owed(&mut self) -> bool {
-        let Some(o) = self.owed.take() else { return false };
-        let before = self.line_rates_all();
-        let solved = self.net.rest_solved;
-        let ahead = self.ahead(None);
-        let dirty = self.services_after(&o.t, o.der, &ahead);
-        let lines = rates_moved(&before, &self.line_rates_all());
-        if let Some(b) = self.undo.get_mut(o.first) {
-            b.step.1 = Rates { lines, rest_solved: (self.net.rest_solved, solved), unknown: false };
-        }
-        match &mut self.owed_done {
-            Some(d) => merge_dirty(d, dirty),
-            None => self.owed_done = Some(dirty),
-        }
-        true
-    }
-
-    /// T-4272: what owed services touched once worked out (`settle_owed`), since the last call.
-    pub fn take_owed_done(&mut self) -> Option<Dirty> {
-        self.owed_done.take()
-    }
-
-    /// T-4272: whether an applied edit (`t`, `der`) can have moved no running line's trains: no line running now
-    /// uses the track, nodes or stations it touched, nor is among the bus lines and ways back it reached
-    /// (`lines_touched`), and it made or removed no crossing. Capacity is shared only along track, so then no running
-    /// line's capacity moved either.
-    fn moves_no_train(&self, t: &super::net::Touch, der: &super::net::Derived) -> bool {
-        if !der.crossings.is_empty() {
-            return false;
-        }
-        let running = |l: u32| self.svc.lines.get(l as usize).is_some_and(|s| s.running);
-        if self.lines_touched(t, der, true).into_iter().any(running) {
-            return false;
-        }
-        let mut edges: Vec<u32> = t.edges.iter().chain(&der.edges).copied().collect();
-        edges.sort_unstable();
-        edges.dedup();
-        let mut nodes: Vec<u32> = t.nodes.iter().chain(&t.stations).chain(&der.nodes).copied().collect();
-        nodes.sort_unstable();
-        nodes.dedup();
-        let net = &self.net;
-        let clear = |e: u32| edges.binary_search(&e).is_err() && (!net.edge_ok(e) || [net.edge_a[e as usize], net.edge_b[e as usize]].iter().all(|n| nodes.binary_search(n).is_err()));
-        (0..net.line_count() as u32).filter(|&l| running(l)).all(|l| net.line_path(l).iter().all(|&p| clear(path_edge(p))))
-    }
-
-    /// T-3646: what `back` puts back, if the lines it names are as it expects (`now`, from
-    /// `line_rates_all`); None otherwise, and the commit settles as an edit does.
-    fn found(&self, back: &Rates, now: &[Option<LineRates>]) -> Option<(Vec<(u32, LineRates)>, bool)> {
-        if back.unknown || back.rest_solved.0 != self.net.rest_solved || !back.lines.iter().all(|(l, want, _)| now.get(*l as usize).cloned().flatten() == *want) {
-            return None;
-        }
-        Some((back.lines.iter().filter_map(|(l, _, set)| set.clone().map(|s| (*l, s))).collect(), back.rest_solved.1))
-    }
-
-    /// T-3646: each line's `LineRates`, None for a line not there.
-    fn line_rates_all(&self) -> Vec<Option<LineRates>> {
-        let n = &self.net;
-        let mut kept: Vec<[Vec<(u32, usize, u32, u64, u32)>; 2]> = vec![Default::default(); n.line_count()];
-        for (k, list) in [&n.settle_kept, &n.settle_kept_rest].into_iter().enumerate() {
-            for e in list {
-                if let Some(v) = kept.get_mut(e.0 as usize) { v[k].push(*e); }
-            }
-        }
-        let z = [0.0; SLOTS];
-        let p = [PaceIn::default(); SLOTS];
-        (0..n.line_count()).map(|l| n.line_ok(l as u32).then(|| LineRates {
-            tph: n.line_tph[l],
-            tph_rest: n.line_tph_rest.get(l).copied().unwrap_or(z),
-            pace: n.line_pace.get(l).copied().unwrap_or(z),
-            pace_rest: n.line_pace_rest.get(l).copied().unwrap_or(z),
-            pace_in: self.pace_in.get(l).copied().unwrap_or(p),
-            pace_in_rest: self.pace_in_rest.get(l).copied().unwrap_or(p),
-            trains: n.trains_of(l),
-            phases: [(&n.line_phase, z), (&n.line_split, SPLIT_NONE), (&n.line_phase_rest, z), (&n.line_split_rest, SPLIT_NONE)].map(|(v, d)| v.get(l).copied().unwrap_or(d)),
-            kept: std::mem::take(&mut kept[l]),
-        })).collect()
-    }
-
-    /// T-3646: `restore_to`'s rates, pacing, trains and what the settle kept put back; the lines.
-    fn put_rates(&mut self, set: &[(u32, LineRates)]) -> Vec<u32> {
-        let count = self.net.line_count();
-        let lines: Vec<u32> = set.iter().map(|e| e.0).filter(|&l| (l as usize) < count).collect();
-        for (l, r) in set.iter().filter(|e| (e.0 as usize) < count) {
-            let i = *l as usize;
-            let n = &mut self.net;
-            n.line_tph[i] = r.tph;
-            put_at(&mut n.line_tph_rest, i, r.tph_rest, [0.0; SLOTS]);
-            put_at(&mut n.line_pace, i, r.pace, [0.0; SLOTS]);
-            put_at(&mut n.line_pace_rest, i, r.pace_rest, [0.0; SLOTS]);
-            put_at(&mut self.pace_in, i, r.pace_in, [PaceIn::default(); SLOTS]);
-            put_at(&mut self.pace_in_rest, i, r.pace_in_rest, [PaceIn::default(); SLOTS]);
-            match r.trains {
-                Some(t) => self.net.set_trains_of(i, Some(t)),
-                None => self.net.line_trains[i] = None,
-            }
-        }
-        let n = &mut self.net;
-        n.settle_kept.retain(|e| !lines.contains(&e.0));
-        n.settle_kept_rest.retain(|e| !lines.contains(&e.0));
-        for (_, r) in set.iter().filter(|e| lines.contains(&e.0)) {
-            n.settle_kept.extend_from_slice(&r.kept[0]);
-            n.settle_kept_rest.extend_from_slice(&r.kept[1]);
-        }
-        // in line order, as a settle leaves them (and a save writes them)
-        n.settle_kept.sort_unstable();
-        n.settle_kept_rest.sort_unstable();
-        lines
-    }
-
-    /// T-3646: the departures `put_rates` left to the placing, as they were.
-    fn put_phases(&mut self, set: &[(u32, LineRates)]) {
-        let count = self.net.line_count();
-        let n = &mut self.net;
-        for (l, r) in set.iter().filter(|e| (e.0 as usize) < count) {
-            let i = *l as usize;
-            for ((v, d), x) in [(&mut n.line_phase, [0.0; SLOTS]), (&mut n.line_split, SPLIT_NONE), (&mut n.line_phase_rest, [0.0; SLOTS]), (&mut n.line_split_rest, SPLIT_NONE)].into_iter().zip(r.phases) {
-                put_at(v, i, x, d);
-            }
-        }
-    }
-
-    /// `service`: rebuild the services the edit touches (every real edit; a `trial` skips it).
-    fn commit_with(&mut self, op: Op, checked: bool, service: bool) -> Result<(EditResult, Op), Vec<Issue>> {
-        let (cost_before, built_before) = self.net.total_and_built_cost();
-        let ahead = service.then(|| self.ahead(Some(&op)));
-        let (inv, t, der) = self.apply_checked(op, checked)?;
-        let dirty = match ahead {
-            Some(a) => self.services_after(&t, der, &a),
-            None => Dirty { edges: der.edges, nodes: der.nodes, crossings: der.crossings, ..Default::default() },
-        };
-        let (cost_after, built_after) = self.net.total_and_built_cost();
-        // below a millionth of a dollar is rounding from re-summing the same shapes (T-624)
-        let charge = if built_after - built_before > 1e-9 { built_after - built_before } else { 0.0 };
-        Ok((EditResult { dirty, cost_before, cost_after, built_before, built_after, charge }, inv))
-    }
-
-    /// What the services read before an edit (`Ahead`); `op` the edit, None for owed services (`settle_owed`).
-    fn ahead(&self, op: Option<&Op>) -> Ahead {
-        // T-3542: the game's hours move every line (see `reslot` below)
-        let game_hours = |o: &Op| matches!(o, Op::Hours { line: None, .. });
-        let hours_game = op.is_some_and(|op| match op { Op::Batch(v) => v.iter().any(game_hours), o => game_hours(o) });
-        let had = (0..self.net.line_count()).map(|l| self.net.line_ok(l as u32).then(|| [WEEKDAYS, WEEKEND].map(|row| std::array::from_fn(|lev| self.net.line_tph_on(l, row, lev))))).collect();
-        let worked = std::array::from_fn(|s| self.net.slot_worked(s));
-        let keys = (0..self.net.line_count()).map(|l| self.net.line_ok(l as u32).then(|| std::array::from_fn(|s| fleet_key(&self.net, l, s)))).collect();
-        let keys_rest = (0..self.net.line_count()).map(|l| self.net.line_ok(l as u32).then(|| rest_auto(&self.net, l))).collect();
-        // (T-3542: also inside a batch, as a line of four or five rows sets its midday and afternoon with it)
-        let auto_op = op.and_then(|op| match op {
-            Op::Batch(ops) => ops.iter().find(|o| matches!(o, Op::AutoTrains { .. })),
-            o => Some(o),
-        });
-        let switch = match auto_op {
-            Some(Op::AutoTrains { id, auto, .. }) if self.net.line_auto.get(*id as usize).is_some_and(|a| a.is_some() != auto.is_some()) => {
-                Some((*id, self.net.trains_of(*id as usize).unwrap_or_default().map(|n| n == 0)))
-            }
-            _ => None,
-        };
-        Ahead { had, worked, keys, keys_rest, switch, hours_game }
-    }
-
-    /// The edit applied and derived; `checked`: refused for the problems it adds, nothing changed then. Problems
-    /// already there (an old save under a newer water mask, say) must not block fixing things nearby.
-    fn apply_checked(&mut self, op: Op, checked: bool) -> Result<(Op, super::net::Touch, super::net::Derived), Vec<Issue>> {
-        let again = op.clone();
-        let (inv, t, der) = self.apply_rerouted(op, checked)?;
-        let issues = if checked { self.check(&t, &der) } else { vec![] };
-        if issues.is_empty() {
-            return Ok((inv, t, der));
-        }
-        let _ = self.apply_raw(inv);
-        let t2 = self.net.take_touch();
-        let der2 = self.net.derive(&t2);
-        self.note_lines(&t2, &der2);
-        let before = self.check(&t, &der);
-        let added: Vec<Issue> = issues.into_iter().filter(|i| !before.iter().any(|b| same_issue(i, b))).collect();
-        if !added.is_empty() {
-            return Err(added);
-        }
-        self.apply_rerouted(again, checked)
-    }
-
-    /// The services an applied edit touched (`t`, `der`) worked out again: rebuilt, settled, placed and timed.
-    fn services_after(&mut self, t: &super::net::Touch, der: super::net::Derived, a: &Ahead) -> Dirty {
-        // T-3542: rows that split or join the slots work every line out again, as a load does
-        let old_slots = self.net.period_slot();
-        let reslotted = self.net.refresh_slots();
-        // T-3542: a line whose hours fall into the slots otherwise (its hours, its rows) settles
-        // afresh: what kept it no longer says where its rates go
-        let moved = std::mem::take(&mut self.net.mix_moved);
-        if !moved.is_empty() {
-            self.net.settle_kept.retain(|k| !moved.contains(&k.0));
-            self.net.settle_kept_rest.retain(|k| !moved.contains(&k.0));
-        }
-        // T-4239, T-4283: a line given another headway, or switched between counts and headways,
-        // runs other trains over the same round trip (`running_trains`): what a settle kept it by
-        // there no longer holds, each day by its own headways
-        {
-            let net = &self.net;
-            let gone: Vec<(u32, usize)> = net.settle_kept.iter()
-                .filter(|e| net.line_ok(e.0) && a.keys.get(e.0 as usize).copied().flatten().is_some_and(|k| k[e.1].1 != fleet_key(net, e.0 as usize, e.1).1))
-                .map(|e| (e.0, e.1))
-                .collect();
-            let gone_rest: Vec<(u32, usize)> = net.settle_kept_rest.iter()
-                .filter(|e| net.line_ok(e.0) && a.keys_rest.get(e.0 as usize).copied().flatten().is_some_and(|k| k[e.1] != rest_auto(net, e.0 as usize)[e.1]))
-                .map(|e| (e.0, e.1))
-                .collect();
-            if !gone.is_empty() {
-                self.net.settle_kept.retain(|e| !gone.contains(&(e.0, e.1)));
-            }
-            if !gone_rest.is_empty() {
-                self.net.settle_kept_rest.retain(|e| !gone_rest.contains(&(e.0, e.1)));
-            }
-        }
-        // the game's hours move every line: worked out again as a periods switch is (London 0.9 s
-        // natively against 1.8-6.8 s as an edit of every line's schedule)
-        let hours_all = a.hours_game && !moved.is_empty();
-        if reslotted || hours_all {
-            self.reslot(old_slots);
-            let all: Vec<u32> = (0..self.net.line_count() as u32).filter(|&l| self.net.line_ok(l)).collect();
-            let service = super::service::ServiceDirty { rebuilt: all.clone(), recomputed: all.clone(), shared: vec![], demand: all.clone() };
-            return Dirty { edges: der.edges, nodes: der.nodes, crossings: der.crossings, resources: (0..self.svc.cap.res.len() as u32).collect(), lines: all, service };
-        }
-        let lines = self.lines_touched(t, &der, true);
-        let junction_touched = der.nodes.iter().any(|&n| self.net.node_ok(n) && self.net.node_ports[n as usize].n >= 3);
-        // A station touched with no line stopping there still changes passing lines' platforms.
-        let cap_dirty = !der.crossings.is_empty() || junction_touched || !t.stations.is_empty();
-        // The capacity pass rebuilds only around what was touched (T-050).
-        let mut cap_nodes = der.nodes.clone();
-        cap_nodes.extend_from_slice(&t.stations);
-        // T-3646: an undo or redo that finds the state its step left puts back the rates, pacing and
-        // trains the step moved, so the settle below starts from a settled state and keeps it
-        let set = self.restore_to.take();
-        let mut schedules = t.schedules.clone();
-        if let Some((set, _)) = &set {
-            schedules.extend(set.iter().map(|e| e.0).filter(|&l| (l as usize) < self.net.line_count()));
-            schedules.sort_unstable();
-            schedules.dedup();
-        }
-        // T-3646: the lines sharing track with what the edit changed, as they did before it: a line
-        // removed, or moved off their track, shares none with them after it, yet they may run more
-        let mut changed: Vec<u32> = lines.iter().chain(&t.schedules).copied().collect();
-        changed.sort_unstable();
-        changed.dedup();
-        let mut was_sharing = vec![];
-        for r in 0..self.svc.cap.res.len() {
-            let us = self.svc.cap.users_of(r);
-            if us.iter().any(|u| changed.binary_search(&u.line).is_ok()) {
-                was_sharing.extend(us.iter().map(|u| u.line));
-            }
-        }
-        let settles = cap_dirty || !lines.is_empty() || !schedules.is_empty();
-        let before = settles.then(|| self.demand_view());
-        // after the demand view, so what is put back counts for demand where it moved
-        let restored = set.map(|(set, solved)| {
-            let l = self.put_rates(&set);
-            // weekends settled on their own or not, as before the step: where that changes, the
-            // weekend service is worked out again at the next weekend settle, as after a load
-            if solved != self.net.rest_solved {
-                self.net.rest_solved = solved;
-                self.svc_rest = None;
-            }
-            (set, l)
-        });
-        let mut svc = self.svc.update_scoped(&self.net, &lines, &schedules, cap_dirty, Some((&der.edges, &cap_nodes)));
-        if settles { self.mirror_weekend(&lines, &schedules, cap_dirty, &der.edges, &cap_nodes); }
-        if let Some(before) = before {
-            // T-752: a switch between counts and headways never buys or sells a train
-            self.switching = a.switch;
-            // the rescheduled lines themselves too: a bus or ferry line uses no capacity resource, so
-            // `svc.shared` never names it, and its new count would never be settled into a rate (T-3704)
-            let mut seeds = lines.clone();
-            seeds.extend(svc.rebuilt.iter().chain(&svc.recomputed).chain(&svc.shared).chain(&t.weekend).chain(&schedules).chain(&was_sharing).copied());
-            self.settle_scope = Some(self.sharing_closure(&seeds));
-            // the levels a line ran no trains at, or every level of a line the edit made (or brought back)
-            self.settle_edited = a.none_at(&changed, 0);
-            self.settle_edited_rest = a.none_at(&changed, 1);
-            self.settle_reshare = a.reshare_at(&self.net, &changed);
-            if self.off_history {
-                // only where the line now has fewer trains than its rate runs: one still over it (the
-                // load's caps) keeps the rate it was saved with; one under it must come down anyway, and
-                // the re-share takes it there from any state alike (T-3646: the cap lowering made again
-                // on another state)
-                let svc = &self.svc;
-                let net = &self.net;
-                self.settle_reshare.retain_mut(|(l, at)| {
-                    let i = *l as usize;
-                    for s in 0..SLOTS {
-                        let t = svc.lines.get(i).map_or(0.0, |x| x.round_trip[s]);
-                        at[s] &= t > 0.0 && net.running_trains(i, s, t) < net.line_tph[i][s] as f64 * t / 3600.0 - SETTLED;
-                    }
-                    at.contains(&true)
-                });
-            }
-            self.settle_reshare_rest = self.settle_reshare.clone();
-            let counts = match &restored {
-                // T-3646: put back as settled, so not settled again: a settle from there is no
-                // no-op where a line is kept off its fleet by having been left out of a scope (a
-                // switch to headways keeps its counts, T-752, until a settle steps it)
-                Some((_, l)) => {
-                    // as a settle leaves every line's (a rebuilt service starts from the counts set)
-                    for id in (0..self.net.line_count()).filter(|&i| self.net.line_ok(i as u32) && self.net.line_trains[i].is_some()) {
-                        let t = self.net.slot_trains(id);
-                        if let Some(s) = self.svc.lines.get_mut(id) { s.trains = t; }
-                    }
-                    self.svc.note_changed(l);
-                    l.clone()
-                }
-                None => self.settle_train_counts(false),
-            };
-            self.settle_scope = None;
-            self.settle_edited.clear();
-            self.settle_edited_rest.clear();
-            self.settle_reshare.clear();
-            self.settle_reshare_rest.clear();
-            self.switching = None;
-            for id in counts {
-                // T-1805: what the settle moved on other lines counts for demand once it shows
-                // there: a train more or less, a rate or a stop-to-stop time past demand's tolerance
-                if self.demand_moved(id, &before) {
-                    svc.demand.push(id);
-                }
-                svc.recomputed.push(id);
-            }
-            svc.demand.sort_unstable(); svc.demand.dedup();
-            svc.recomputed.sort_unstable(); svc.recomputed.dedup();
-        } else if !t.weekend.is_empty() {
-            // T-3521: an edit of weekends alone settles only them, the weekdays left to the bit
-            self.settle_scope = Some(self.sharing_closure(&t.weekend));
-            self.settle_edited_rest = a.none_at(&t.weekend, 1);
-            svc.recomputed.extend(self.settle_weekend(false));
-            self.settle_edited_rest.clear();
-            self.settle_scope = None;
-            svc.recomputed.sort_unstable(); svc.recomputed.dedup();
-        }
-        let mut direct = lines.clone();
-        direct.extend_from_slice(&t.schedules);
-        direct.sort_unstable();
-        direct.dedup();
-        // T-1925: the lines the edit changed take departure slots among the others
-        self.place_departures(&direct);
-        self.pin_twin_phases();
-        // T-3735: and on weekends, with the lines whose weekends alone the edit changed
-        let mut weekend = direct.clone();
-        weekend.extend_from_slice(&t.weekend);
-        weekend.sort_unstable();
-        weekend.dedup();
-        self.place_weekend(&weekend);
-        if let Some((set, _)) = &restored {
-            self.put_phases(set);
-        }
-        self.retime();
-        let mut resources = vec![];
-        for (r, res) in self.svc.cap.res.iter().enumerate() {
-            let on_track = (res.edge != u32::MAX && der.edges.binary_search(&res.edge).is_ok())
-                || (res.node != u32::MAX && der.nodes.binary_search(&res.node).is_ok());
-            if on_track || self.svc.cap.users_of(r).iter().any(|u| direct.binary_search(&u.line).is_ok()) {
-                resources.push(r as u32);
-            }
-        }
-        Dirty { edges: der.edges, nodes: der.nodes, crossings: der.crossings, resources, lines: direct, service: svc }
-    }
-
-    /// Lines to rebuild after an edit: set directly, on touched track, stopping at a touched station, and the bus lines and
-    /// ways back it reached. T-4249: a bus line's stops follow the stations near its route and the routes it crosses
-    /// (T-1464), the kept stops near it (T-4080), its speed the constructed busways (T-3378): `bus::lines_touched`. A
-    /// way back of its own (`back_lines`) is found by a search over the track, not on `lines_on_edge`: rebuilt where a
-    /// rebuild would give it other runs or the edit touched track they run on (`back_moved`); `rebuild` false (what
-    /// `note_lines` notes) takes every one, sparing the search.
-    fn lines_touched(&self, t: &super::net::Touch, der: &super::net::Derived, rebuild: bool) -> Vec<u32> {
-        let mut lines: Vec<u32> = t.lines.clone();
-        for &e in &der.edges {
-            lines.extend_from_slice(self.net.lines_on_edge(e));
-        }
-        if !t.stations.is_empty() {
-            for l in 0..self.net.line_count() as u32 {
-                if self.net.line_ok(l) && self.net.line_stops(l).iter().any(|s| t.stations.binary_search(s).is_ok()) {
-                    lines.push(l);
-                }
-            }
-        }
-        if self.rebuild_all && (!t.stations.is_empty() || !t.lines.is_empty()) {
-            lines.extend(self.net.bus_lines());
-        }
-        lines.extend(super::bus::lines_touched(&self.net, t));
-        lines.sort_unstable();
-        lines.dedup();
-        for l in self.net.back_lines() {
-            if lines.binary_search(&l).is_err() && (self.rebuild_all || !rebuild || self.back_moved(l, der)) {
-                lines.push(l);
-            }
-        }
-        lines.sort_unstable();
-        lines
-    }
-
-    /// T-4249: whether way back line `l`'s service is not what a rebuild would make now: its runs' platforms (T-3348),
-    /// its way back (T-3094), whether its loop runs once (T-3835), or track they run on that the edit touched.
-    fn back_moved(&self, l: u32, der: &super::net::Derived) -> bool {
-        let net = &self.net;
-        let Some(ls) = self.svc.lines.get(l as usize) else { return true };
-        if !ls.ok || ls.part.is_some() || net.line_broken[l as usize] {
-            return true;
-        }
-        let (stops, path, ones) = (net.line_stops(l), net.line_path(l), net.line_ones(l));
-        if ls.one_way != net.runs_once(l, stops, path) {
-            return true;
-        }
-        let at = |r: usize| (0..ls.runs[r].stop_idx.len()).map(|k| ls.stop_node(r, k)).collect::<Option<Vec<u32>>>();
-        let fwd = net.fwd_stops_of(stops, path, ones);
-        if at(0).as_ref() != Some(&fwd) {
-            return true;
-        }
-        // (a loop with no way back runs its way out again, `build_on`)
-        let (back_stops, back) = match net.back_run_of(stops, path, ones) {
-            Some(b) => b,
-            None if ls.one_way => (fwd, ls.runs[0].segs.clone()),
-            None => return true,
-        };
-        at(1) != Some(back_stops) || ls.runs[1].segs != back || back.iter().any(|&p| der.edges.binary_search(&path_edge(p)).is_ok())
-    }
-
-    /// T-1382: what the net was changed under these lines, whether or not their service is rebuilt
-    /// (an edit refused after its check, a sketch, a batch rolled back leave the net touched and
-    /// derived but the service as it was): the clock worker reads their rows again.
-    /// Per line, what demand reads of its service: trains, rates, stop-to-stop times by run and level.
-    fn demand_view(&self) -> Vec<DemandView> {
-        (0..self.net.line_count())
-            .map(|l| {
-                let ls = self.svc.lines.get(l);
-                let times = std::array::from_fn(|r| (0..SLOTS).map(|lev| ls.map_or(vec![], |s| s.stop_to_stop_safe(r, lev))).collect());
-                (self.net.trains_of(l), self.net.line_tph[l], times)
-            })
-            .collect()
-    }
-
-    /// Whether line `l` moved for demand since `before` (`demand_view`): its trains, a rate by
-    /// `DEMAND_TPH_EPS` or a stop-to-stop time by `DEMAND_TIME_EPS_S`.
-    fn demand_moved(&self, l: u32, before: &[DemandView]) -> bool {
-        let Some((trains, tph, times)) = before.get(l as usize) else { return true };
-        let i = l as usize;
-        if self.net.trains_of(i) != *trains || self.net.line_tph[i].iter().zip(tph).any(|(a, b)| (a - b).abs() >= DEMAND_TPH_EPS) {
-            return true;
-        }
-        let Some(ls) = self.svc.lines.get(i) else { return true };
-        (0..2).any(|r| self.net.slots().any(|lev| {
-            let (now, was) = (ls.stop_to_stop_safe(r, lev), &times[r][lev]);
-            now.len() != was.len() || now.iter().zip(was).any(|(a, b)| (a - b).abs() >= DEMAND_TIME_EPS_S)
-        }))
-    }
-
-    fn note_lines(&mut self, t: &super::net::Touch, der: &super::net::Derived) {
-        let lines = self.lines_touched(t, der, false);
-        self.svc.note_changed(&lines);
-        // T-4231: a line whose weekend setting changed (percent or manual flag) must be re-read even
-        // when its weekend rates and phases stay the same (e.g. small fleets whose rounded-up counts match).
-        self.svc.note_changed(&t.weekend);
-    }
-
-    fn apply_and_derive(&mut self, op: Op) -> Result<(Op, super::net::Touch, super::net::Derived), Vec<Issue>> {
-        let inv = match self.apply_raw(op) {
-            Ok(i) => i,
-            Err(e) => {
-                let t = self.net.take_touch();
-                self.note_lines(&t, &Default::default());
-                return Err(vec![e]);
-            }
-        };
-        let t = self.net.take_touch();
-        let der = self.net.derive(&t);
-        self.note_lines(&t, &der);
-        Ok((inv, t, der))
-    }
-
-    /// `apply_and_derive`, and where `rerouted` and the edit changes the way single track runs
-    /// (T-3137), the lines it left running against that way, which it did not break otherwise,
-    /// moved through their same stops in the same edit (`way_reroutes`).
-    fn apply_rerouted(&mut self, op: Op, rerouted: bool) -> Result<(Op, super::net::Touch, super::net::Derived), Vec<Issue>> {
-        let broken = rerouted.then(|| self.net.line_broken.clone());
-        let (mut inv, mut t, mut der) = self.apply_and_derive(op)?;
-        let ops = match &broken {
-            Some(b) => self.way_reroutes(&der, b),
-            None => vec![],
-        };
-        if !ops.is_empty() {
-            if let Ok((inv2, t2, der2)) = self.apply_and_derive(Op::Batch(ops)) {
-                merge_derived(&mut t, &mut der, t2, der2);
-                inv = Op::Batch(vec![inv2, inv]);
-            }
-        }
-        // T-3333: lines run on both pairs follow the edit in it, as the reroutes do
-        let ops = if rerouted { self.twin_ops() } else { vec![] };
-        if !ops.is_empty() {
-            if let Ok((inv2, t2, der2)) = self.apply_and_derive(Op::Batch(ops)) {
-                merge_derived(&mut t, &mut der, t2, der2);
-                inv = Op::Batch(vec![inv2, inv]);
-            }
-        }
-        // T-4048: a pair kept apart that the edit took out of joining range is let go in it, so the two brought
-        // near again later join as any two stations do
-        if rerouted && !self.net.apart.is_empty() {
-            let moved = |n: u32| t.nodes.contains(&n) || t.stations.contains(&n) || der.nodes.contains(&n);
-            let far: Vec<Op> = self.net.apart_live().filter(|&[a, b]| (moved(a) || moved(b)) && !self.net.near_enough(a, b)).map(|pair| Op::Apart { pair, on: false }).collect();
-            if !far.is_empty() {
-                if let Ok(inv2) = self.apply_raw(Op::Batch(far)) {
-                    inv = Op::Batch(vec![inv2, inv]);
-                }
-            }
-        }
-        Ok((inv, t, der))
-    }
-
-    /// T-3333: ops keeping each line run on both pairs of quad track in step with its hidden twin
-    /// (`twin.rs`): a parent that can run on both is split into one pair's trains and its twin made
-    /// or brought up to date; one that can no longer runs alone with the whole line's trains and loses
-    /// its twin; a twin whose parent is gone or switched off goes.
-    fn twin_ops(&self) -> Vec<Op> {
-        let net = &self.net;
-        if net.line_twin.iter().all(|t| *t == Twin::None) {
-            return vec![];
-        }
-        let mut ops = vec![];
-        let mut kept: Vec<u32> = vec![];
-        let mut made = 0;
-        for l in 0..net.line_count() as u32 {
-            let Twin::Parent { split } = net.line_twin_of(l) else { continue };
-            let Some(mut d) = net.line_data(l) else { continue };
-            let twin = net.twin_line(l);
-            match net.twin_plan(l) {
-                Ok((stops, path)) => {
-                    if !split {
-                        super::twin::halve(&mut d);
-                        d.twin = Twin::Parent { split: true };
-                        ops.push(Op::Line { id: l, data: Some(d.clone()) });
-                    }
-                    let was = twin.and_then(|t| net.line_data(t));
-                    let mut want = super::twin::twin_data(l, &d, stops, path, was.as_ref().filter(|_| split));
-                    match twin {
-                        Some(t) => {
-                            kept.push(t);
-                            if let Some(w) = &was {
-                                want.day = w.day;
-                            }
-                            // T-3521: a change of weekends alone is a weekend edit, which settles only them
-                            if was.as_ref().is_some_and(|w| *w != want && LineData { weekend: want.weekend, ..w.clone() } == want) {
-                                ops.push(Op::Weekend { id: t, weekend: want.weekend });
-                            } else if was.as_ref() != Some(&want) {
-                                ops.push(Op::Line { id: t, data: Some(want) });
-                            }
-                        }
-                        None => {
-                            let id = net.spare_line_ids(made + 1)[made];
-                            made += 1;
-                            ops.push(Op::Line { id, data: Some(want) });
-                        }
-                    }
-                }
-                Err(_) if split => {
-                    super::twin::double(&mut d);
-                    d.twin = Twin::Parent { split: false };
-                    ops.push(Op::Line { id: l, data: Some(d) });
-                }
-                Err(_) => {}
-            }
-        }
-        for t in 0..net.line_count() as u32 {
-            if net.line_ok(t) && net.is_twin(t) && !kept.contains(&t) {
-                ops.push(Op::Line { id: t, data: None });
-            }
-        }
-        ops
-    }
-
-    /// T-3333: each twin's departures half a headway after its parent's, level by level, so the two
-    /// pairs' trains take even turns (the spacing places them as separate lines, which share nothing).
-    fn pin_twin_phases(&mut self) {
-        let n = self.net.line_count();
-        if !self.net.line_twin.iter().any(|t| matches!(t, Twin::Of(_))) {
-            return;
-        }
-        self.net.line_phase.resize(self.net.line_phase.len().max(n), [0.0; SLOTS]);
-        for t in 0..n {
-            let Twin::Of(p) = self.net.line_twin_of(t as u32) else { continue };
-            if !self.net.line_ok(t as u32) || !self.net.line_ok(p) {
-                continue;
-            }
-            let pp = self.net.line_phase_of(p);
-            let tph = self.net.line_tph[p as usize];
-            self.net.line_phase[t] = std::array::from_fn(|lev| if tph[lev] > 0.0 { pp[lev] + 1800.0 / tph[lev] } else { pp[lev] });
-        }
-    }
-
-    /// T-3297: the whole network to the other running side, in place (ids kept): the single track
-    /// `Network::flip_reversals` names turned round, every line the flip leaves broken moved through
-    /// its same stops where it can be, and everything derived again. Not undoable: the history is
-    /// dropped, as what it holds was drawn for the other side. The pieces turned round, the lines
-    /// moved, and the lines left broken.
-    pub fn flip_right_hand(&mut self) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-        let was_broken = self.net.line_broken.clone();
-        let reversed = self.net.flip_reversals();
-        for &e in &reversed {
-            let w = &mut self.net.edge_oneway[e as usize];
-            *w = 3 - *w;
-        }
-        // T-3332: a one-track station keeps its platform on its track, which now carries the other way
-        for n in 0..self.net.node_count() as u32 {
-            if self.net.one_side(n).is_some() {
-                self.net.node_one[n as usize] = 3 - self.net.node_one[n as usize];
-            }
-        }
-        self.net.right_hand = !self.net.right_hand;
-        // junction capacity moves with the side: rates are settled again, not kept from the save
-        self.net.rates_from_save = false;
-        self.net.pace_from_save = false;
-        self.reload();
-        self.undo.clear();
-        self.redo.clear();
-        let (mut ops, mut moved, mut broken) = (vec![], vec![], vec![]);
-        let net = &self.net;
-        for l in 0..net.line_count() as u32 {
-            let li = l as usize;
-            if !net.line_ok(l) || !net.line_broken[li] || was_broken.get(li).copied().unwrap_or(false) {
-                continue;
-            }
-            let stops = net.line_stops(l);
-            let once = net.line_runs_once(l);
-            let ones = net.line_ones(l);
-            let path = net.route_hops(stops, ones).ok().filter(|p| once || net.back_path_of(stops, p, ones).is_some());
-            match (path, net.line_data(l)) {
-                (Some(path), Some(mut d)) => {
-                    d.path = path;
-                    ops.push(Op::Line { id: l, data: Some(d) });
-                    moved.push(l);
-                }
-                _ => broken.push(l),
-            }
-        }
-        if !ops.is_empty() {
-            if self.apply_and_derive(Op::Batch(ops)).is_ok() {
-                self.reload();
-            } else {
-                broken.append(&mut moved);
-            }
-            self.undo.clear();
-            self.redo.clear();
-        }
-        // T-3333: lines on both pairs follow the flip, as after any edit
-        let tw = self.twin_ops();
-        if !tw.is_empty() && self.apply_and_derive(Op::Batch(tw)).is_ok() {
-            self.reload();
-            self.undo.clear();
-            self.redo.clear();
-        }
-        (reversed, moved, broken)
-    }
-
-    /// T-3137: ops moving each rail line on track whose way the edit changed (`der.ways`) that it
-    /// left broken (`broken`: as they were before) onto a path through its same stops that runs every
-    /// track's way, as `TrackApi::set_edge_oneway` does; one with no such path stays broken.
-    /// T-3541: so too a line that turned back at a track end the edit built on past (no longer a
-    /// track end, T-3595: a station there or not), never with more turns back than it had.
-    fn way_reroutes(&self, der: &super::net::Derived, broken: &[bool]) -> Vec<Op> {
-        let net = &self.net;
-        let mut lines: Vec<u32> = der.ways.iter().flat_map(|&e| net.lines_on_edge(e).iter().copied()).collect();
-        if !der.ways.is_empty() {
-            lines.extend(net.back_lines());
-        }
-        let turned: Vec<u32> = (0..net.line_count() as u32)
-            .filter(|&l| net.line_ok(l) && net.line_broken[l as usize] && {
-                let path = net.line_path(l);
-                net.path_reversals(path).into_iter().any(|k| {
-                    let n = net.path_nodes(path[k]).0;
-                    // T-3595: a station there too, when the line does not stop at it
-                    der.nodes.contains(&n) && !net.line_stops(l).contains(&n) && !net.turn_end(n)
-                })
-            })
-            .collect();
-        lines.extend(&turned);
-        lines.sort_unstable();
-        lines.dedup();
-        let mut ops = vec![];
-        for l in lines {
-            let li = l as usize;
-            if !net.line_ok(l) || !net.line_broken[li] || broken.get(li).copied().unwrap_or(false) || net.is_bus(l) || net.is_ferry(l) || !net.line_path(l).iter().all(|&p| net.edge_ok(path_edge(p))) {
-                continue;
-            }
-            let stops = net.line_stops(l);
-            let once = net.line_runs_once(l);
-            let turns = net.path_reversals(net.line_path(l)).len();
-            let ones = net.line_ones(l);
-            let Some(path) = net.route_hops(stops, ones).ok().filter(|p| (once || net.back_path_of(stops, p, ones).is_some()) && (!turned.contains(&l) || net.path_reversals(p).len() <= turns)) else { continue };
-            if let Some(mut d) = net.line_data(l).filter(|d| d.path != path) {
-                d.path = path;
-                ops.push(Op::Line { id: l, data: Some(d) });
-            }
-        }
-        ops
-    }
-
-    /// Problems on what an edit touched: its edges, their nodes and stations, their crossings,
-    /// and lines it set. A line whose path runs over removed track is left broken, not refused
-    /// (removing a station it stopped at with that track, T-859).
-    fn check(&self, t: &super::net::Touch, der: &super::net::Derived) -> Vec<Issue> {
-        let alive: Vec<u32> = der.edges.iter().copied().filter(|&e| self.net.edge_ok(e)).collect();
-        let mut issues = self.net.validate(&alive, &der.nodes, &[]);
-        let mut lines = t.lines.clone();
-        // T-3332: a one-track station set or turned round is checked against the lines stopping there
-        if t.stations.iter().any(|&n| self.net.one_track(n)) {
-            lines.extend((0..self.net.line_count() as u32).filter(|&l| self.net.line_ok(l) && self.net.line_stops(l).iter().any(|&s| self.net.one_track(s) && t.stations.contains(&s))));
-            lines.sort_unstable();
-            lines.dedup();
-        }
-        for l in lines {
-            // T-3911: an edit of a rail line with a port among its stops is refused; loading such a save
-            // (`derive`) keeps the line as it is
-            if self.net.line_ok(l) && !self.net.is_bus(l) && !self.net.is_ferry(l) &&self.net.line_stops(l).iter().any(|&s| self.net.is_port(s)) {
-                issues.push(Issue::PortStop { line: l });
-            } else if self.net.line_ok(l) && self.net.line_path(l).iter().all(|&p| self.net.edge_ok(path_edge(p))) {
-                if let Err(i) = self.net.check_line(l) {
-                    issues.push(i);
-                }
-            }
-        }
-        issues
-    }
-
-    /// Apply without deriving or validating; returns the inverse. A failing batch is rolled back.
-    fn apply_raw(&mut self, op: Op) -> Result<Op, Issue> {
-        let n = &mut self.net;
-        Ok(match op {
-            Op::Node { id, data } => Op::Node { id, data: n.set_node(id, data)? },
-            Op::Edge { id, data } => Op::Edge { id, data: n.set_edge(id, data)? },
-            Op::Station { node, data } => {
-                let gone = data.is_none();
-                let inv = Op::Station { node, data: n.set_station(node, data)? };
-                // T-4048: a station removed takes its links and separated pairs with it
-                let (links, apart) = if gone { n.take_pairs(node) } else { (vec![], vec![]) };
-                // T-4080: a kept stop this leaves with no name and no connection that holds goes in the same edit
-                let bare: Vec<u32> = if gone {
-                    n.keep_ids().filter(|&k| {
-                        let p = n.keep(k).unwrap();
-                        p.links.contains(&super::bus::keep::KeepLink::Station(node)) && p.name.trim().is_empty() && n.keep_links(k).is_empty()
-                    }).collect()
-                } else {
-                    vec![]
-                };
-                if links.is_empty() && apart.is_empty() && bare.is_empty() {
-                    inv
-                } else {
-                    let mut back = vec![inv];
-                    back.extend(links.into_iter().map(|pair| Op::Link { pair, on: true }));
-                    back.extend(apart.into_iter().map(|pair| Op::Apart { pair, on: true }));
-                    for k in bare {
-                        back.push(Op::Keep { id: k, data: n.set_keep(k, None)? });
-                    }
-                    Op::Batch(back)
-                }
-            }
-            Op::Link { pair, on } => Op::Link { pair, on: n.set_pair(false, pair, on) },
-            Op::Apart { pair, on } => Op::Apart { pair, on: n.set_pair(true, pair, on) },
-            Op::Line { id, data } => Op::Line { id, data: n.set_line(id, data)? },
-            Op::Keep { id, data } => Op::Keep { id, data: n.set_keep(id, data)? },
-            Op::TrainCounts { id, trains, tph } => {
-                let old = n.line_data(id).ok_or(Issue::NoSuchLine { line: id })?;
-                n.set_tph(id, tph)?;
-                n.line_trains[id as usize] = trains;
-                n.line_auto[id as usize] = old.auto.filter(|_| trains.is_some());
-                Op::TrainCounts { id, trains: old.trains, tph: old.tph }
-            },
-            Op::AutoTrains { id, auto, trains } => {
-                let (old_auto, old_trains) = n.set_auto(id, auto, trains)?;
-                Op::AutoTrains { id, auto: old_auto, trains: old_trains }
-            },
-            Op::Weekend { id, weekend } => Op::Weekend { id, weekend: n.set_weekend(id, weekend)? },
-            Op::Rows { line, rows } => Op::Rows { line, rows: n.set_rows(line, rows)? },
-            Op::Extra { id, x } => Op::Extra { id, x: n.set_extra(id, x)? },
-            Op::Hours { line, cuts } => Op::Hours { line, cuts: n.set_hours(line, cuts)? },
-            Op::Split { edge, s, node, new_edge } => {
-                if n.node_ok(node) {
-                    return Err(Issue::NoSuchNode { node });
-                }
-                if n.edge_ok(new_edge) {
-                    return Err(Issue::NoSuchEdge { edge: new_edge });
-                }
-                let (nd, mut first, mut second) = n.split_plan(edge, s)?;
-                first.b = node;
-                second.a = node;
-                let mut ops = vec![Op::Node { id: node, data: Some(nd) }, Op::Edge { id: edge, data: Some(first) }, Op::Edge { id: new_edge, data: Some(second) }];
-                for l in lines_using(n, edge) {
-                    let mut d = n.line_data(l).unwrap();
-                    let mut path = Vec::with_capacity(d.path.len() + 1);
-                    for &p in &d.path {
-                        if path_edge(p) == edge {
-                            let dir = p & 1;
-                            if dir == 0 {
-                                path.push(edge << 1);
-                                path.push(new_edge << 1);
-                            } else {
-                                path.push(new_edge << 1 | 1);
-                                path.push(edge << 1 | 1);
-                            }
-                        } else {
-                            path.push(p);
-                        }
-                    }
-                    d.path = path;
-                    ops.push(Op::Line { id: l, data: Some(d) });
-                }
-                self.apply_raw(Op::Batch(ops))?
-            }
-            Op::DeleteEdge { id } => {
-                if !n.edge_ok(id) {
-                    return Err(Issue::NoSuchEdge { edge: id });
-                }
-                let users = lines_using(n, id);
-                // a reroute never adds a reversal the player did not choose (T-797)
-                let turns: Vec<usize> = users.iter().map(|&l| n.turn_count(n.line_stops(l), n.line_path(l))).collect();
-                let mut inv = vec![Op::Edge { id, data: n.set_edge(id, None)? }];
-                for (l, turns) in users.into_iter().zip(turns) {
-                    let mut d = self.net.line_data(l).unwrap();
-                    if let Some(path) = self.net.route(&d.stops, &d.ones).filter(|p| self.net.turn_count(&d.stops, p) <= turns && self.net.route_runs(l, &d.stops, p)) {
-                        d.path = path;
-                        let old = self.net.set_line(l, Some(d))?;
-                        inv.push(Op::Line { id: l, data: old });
-                    }
-                }
-                inv.reverse();
-                Op::Batch(inv)
-            }
-            Op::Batch(ops) => {
-                let mut inv = Vec::with_capacity(ops.len());
-                for o in ops {
-                    match self.apply_raw(o) {
-                        Ok(i) => inv.push(i),
-                        Err(e) => {
-                            for i in inv.into_iter().rev() {
-                                let _ = self.apply_raw(i);
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-                inv.reverse();
-                Op::Batch(inv)
-            }
-        })
-    }
-
-    /// Cost and validity of an alignment not yet built (the drawing tool's preview runs the same
-    /// code): the fitted geometry, its track cost (water included) and its geometry problems.
-    pub fn preview(&self, vertices: &[super::geom::Pi], tracks: u8, kind: super::params::TrackKind) -> (super::geom::Fit, f64, bool) {
-        let f = self.net.fit(vertices);
-        let mut wet = vec![];
-        super::cost::water_spans(f.len, |s| { let (x, y, _) = super::geom::pos_at(&f.pieces, s); (x, y) }, self.net.water_mask.as_ref(), &mut wet);
-        let ground = self.ground_of(&f);
-        let c = super::cost::track_cost_t(f.len, &f.vert, &wet, &ground, tracks, kind);
-        let ground_wet = wet.iter().any(|w| {
-            let mut s = w[0];
-            while s <= w[1] {
-                if super::geom::height_at(&f.vert, s).abs() < LEVEL_H / 2.0 {
-                    return true;
-                }
-                s += WATER_STEP / 2.0;
-            }
-            false
-        });
-        let ok = f.issues.is_empty() && !ground_wet;
-        (f, c, ok)
-    }
-
-    /// The terrain spans of a fitted alignment (T-1270, `cost::terrain_spans`).
-    pub fn ground_of(&self, f: &super::geom::Fit) -> Vec<[f64; 3]> {
-        let mut ground = vec![];
-        let frame = self.net.frame();
-        super::cost::terrain_spans(f.len, |s| { let (x, y, _) = super::geom::pos_at(&f.pieces, s); frame.to_lonlat(x, y) }, &self.net.terrain, &mut ground);
-        ground
-    }
-
-    /// The roads a fitted alignment crosses at ground level, weighted, and their price, US$M (T-1929).
-    pub fn road_charge_of(&self, f: &super::geom::Fit, kind: TrackKind) -> (f64, f64) {
-        if !kind.spec().road_crossings {
-            return (0.0, 0.0);
-        }
-        let mut cross = vec![];
-        let frame = self.net.frame();
-        super::roads::crossings(f.len, |s| { let (x, y, _) = super::geom::pos_at(&f.pieces, s); frame.to_lonlat(x, y) }, &self.net.roads, &mut cross);
-        super::roads::charge(&f.vert, &cross)
-    }
-
-    /// Metres of a fitted alignment for the track tool's tag: in each terrain class where the class
-    /// is charged (T-1270: off water, at elevation -1 and above), then over water at any level
-    /// (T-1887).
-    pub fn ground_metres(&self, f: &super::geom::Fit) -> [f64; 5] {
-        let mut out = [0.0; 5];
-        let ground = self.ground_of(f);
-        let mut wet = vec![];
-        super::cost::water_spans(f.len, |s| { let (x, y, _) = super::geom::pos_at(&f.pieces, s); (x, y) }, self.net.water_mask.as_ref(), &mut wet);
-        if ground.is_empty() && wet.is_empty() {
-            return out;
-        }
-        super::cost::track_cost_parts_t(f.len, &f.vert, &wet, &ground, 2, super::params::TrackKind::Regular, |level, w, _, class, m, _| {
-            if w {
-                out[4] += m;
-            } else if level >= TERRAIN_MIN_LEVEL {
-                out[class.min(3) as usize] += m;
-            }
-        });
-        out
-    }
-
-    /// Resources at or above 75% for a level (what T-031 marks on the map).
-    pub fn busy(&self, level: usize) -> Vec<(usize, ResKind, f64, f64)> {
-        let c = &self.svc.cap;
-        (0..c.res.len()).filter(|&r| c.rho[r][level] >= 0.75).map(|r| (r, c.res[r].kind, c.rho[r][level], c.delay[r][level])).collect()
-    }
-}
-
-/// Two problems are the same one, ignoring where exactly a moved crossing now is.
-/// What a second batch inside one edit touched and derived, put with the first's.
-fn merge_derived(t: &mut super::net::Touch, der: &mut super::net::Derived, t2: super::net::Touch, der2: super::net::Derived) {
-    for (v, w) in [(&mut t.nodes, t2.nodes), (&mut t.edges, t2.edges), (&mut t.stations, t2.stations), (&mut t.lines, t2.lines), (&mut t.schedules, t2.schedules), (&mut t.weekend, t2.weekend), (&mut der.edges, der2.edges), (&mut der.nodes, der2.nodes), (&mut der.ways, der2.ways)] {
-        v.extend(w);
-        v.sort_unstable();
-        v.dedup();
-    }
-    t.paths_changed |= t2.paths_changed;
-    t.busways |= t2.busways;
-    t.keeps.extend(t2.keeps);
-    t.station_places.extend(t2.station_places);
-    t.bus_routes.extend(t2.bus_routes);
-    der.crossings.extend(der2.crossings);
-}
-
-fn same_issue(a: &Issue, b: &Issue) -> bool {
-    match (a, b) {
-        (Issue::Crossing { e1, e2, overlap, .. }, Issue::Crossing { e1: f1, e2: f2, overlap: o2, .. }) => (e1, e2, overlap) == (f1, f2, o2),
-        (Issue::GroundOverWater { edge, .. }, Issue::GroundOverWater { edge: f, .. }) => edge == f,        _ => a == b,
-    }
-}
-
-fn lines_using(n: &Network, e: u32) -> Vec<u32> {
-    (0..n.line_count() as u32).filter(|&l| n.line_ok(l) && n.line_path(l).iter().any(|&p| path_edge(p) == e)).collect()
-}
-
 #[cfg(test)]
-mod settle_repeat_tests {
-    use super::{repeat_period, CYCLE_MAX};
-    use std::collections::VecDeque;
-
-    /// T-4194: a circle that comes back every 5 rounds is caught (the window was 4 rounds once).
-    #[test]
-    fn a_circle_of_period_five_is_seen() {
-        assert!(CYCLE_MAX >= 5);
-        let mut seen: VecDeque<u32> = VecDeque::new();
-        let mut found = None;
-        for round in 0..40usize {
-            let state = (round % 5) as u32;
-            if let Some(p) = repeat_period(&seen, &state) { found = Some((round, p)); break; }
-            if seen.len() == CYCLE_MAX { seen.pop_front(); }
-            seen.push_back(state);
-        }
-        assert_eq!(found, Some((5, 5)));
-        // the old window of 4 never sees it
-        let mut old: VecDeque<u32> = VecDeque::new();
-        for round in 0..40usize {
-            let state = (round % 5) as u32;
-            assert_eq!(repeat_period(&old, &state), None);
-            if old.len() == 4 { old.pop_front(); }
-            old.push_back(state);
-        }
-    }
-
-    /// the nearest repeat wins when a state has come round at several distances
-    #[test]
-    fn the_nearest_repeat_is_the_period() {
-        let seen: VecDeque<u32> = [7, 1, 7, 2, 3].into_iter().collect();
-        assert_eq!(repeat_period(&seen, &7), Some(3));
-        assert_eq!(repeat_period(&seen, &9), None);
-    }
-}
-
-/// T-4239: a local whose round trip steps as its rate passes a threshold (its waits at the passing
-/// stations) has no rate its fleet fits: the settle circled with its express for 35 rounds, to land
-/// where the 80-round cap would.
-#[cfg(test)]
-mod circle_tests {
-    use super::*;
-    use crate::track::overtake::tests::{set_passing, shinkansen};
-
-    #[test]
-    fn a_local_circling_at_its_passing_waits_settles_where_its_fleet_falls_short() {
-        let (mut w, n, local, express) = shinkansen();
-        for (id, k) in [(local, 10u32), (express, 12)] {
-            w.apply(Op::AutoTrains { id, auto: None, trains: Some([k, k, 0]) }).unwrap();
-        }
-        let rounds = || SETTLE_UPDATES.with(|c| c.get());
-        let r0 = rounds();
-        set_passing(&mut w, &n[1..6], true);
-        let ran = rounds() - r0;
-        let l = local as usize;
-        let trip = w.svc.lines[l].round_trip[HIGH];
-        let runs = w.net.running_trains(l, HIGH, trip);
-        let short = runs - w.net.line_tph[l][HIGH] as f64 * trip / 3600.0;
-        eprintln!("{ran} settle rounds; local {} tph, round trip {trip:.0} s, {short:.3} of {runs} trains", w.net.line_tph[l][HIGH]);
-        assert!(short < -SWING_NEAR && short > -SWING_SHARE * runs, "the local is kept just over its fleet: {short}");
-        assert!(ran <= 20, "{ran} settle rounds");
-        // the express circled with it, and settles to its fleet once the local is held
-        let x = express as usize;
-        let t = w.svc.lines[x].round_trip[HIGH];
-        let off = w.net.running_trains(x, HIGH, t) - w.net.line_tph[x][HIGH] as f64 * t / 3600.0;
-        assert!(off.abs() < SETTLED, "the express runs its fleet: {off}");
-    }
-
-    /// T-4239: a save of a line held on its circle loads with the rates, round trips and trains
-    /// it was saved with, the hold included
-    #[test]
-    fn a_saved_line_held_on_its_circle_loads_as_it_was() {
-        let (mut w, n, local, express) = shinkansen();
-        for (id, k) in [(local, 10u32), (express, 12)] {
-            w.apply(Op::AutoTrains { id, auto: None, trains: Some([k, k, 0]) }).unwrap();
-        }
-        set_passing(&mut w, &n[1..6], true);
-        assert!(w.net.settle_kept.iter().any(|e| e.0 == local && e.1 == HIGH), "the local is held");
-        let back = TrackWorld::new(crate::track::save::decode(&crate::track::save::encode(&w.net)).unwrap());
-        for l in [local, express] {
-            let l = l as usize;
-            assert_eq!(back.net.line_trains[l], w.net.line_trains[l], "line {l} trains");
-            for lev in w.net.slots() {
-                assert_eq!(back.net.line_tph[l][lev].to_bits(), w.net.line_tph[l][lev].to_bits(), "line {l} level {lev} rate");
-                assert_eq!(back.svc.lines[l].round_trip[lev].to_bits(), w.svc.lines[l].round_trip[lev].to_bits(), "line {l} level {lev} round trip");
-            }
-        }
-        assert_eq!(back.net.settle_kept, w.net.settle_kept);
-    }
-
-    /// T-4239: a line a settle kept off its fleet, given another headway with the same trains, runs
-    /// the new headway: what kept it held the old one
-    #[test]
-    fn a_kept_line_given_another_headway_runs_it() {
-        let (mut w, _, local, _) = shinkansen();
-        let l = local as usize;
-        let trip = w.svc.lines[l].round_trip[HIGH];
-        assert_eq!(w.net.line_tph[l][HIGH], 6.0);
-        w.net.settle_kept.push((local, HIGH, w.net.line_tph[l][HIGH].to_bits(), trip.to_bits(), w.net.kept_key(l, HIGH)));
-        let trains = w.net.line_trains[l];
-        let mut auto = w.net.line_auto[l].unwrap();
-        auto[0] = 620;
-        w.apply(Op::AutoTrains { id: local, auto: Some(auto), trains }).unwrap();
-        assert_eq!(w.net.line_trains[l], trains, "the same trains");
-        assert!((w.net.line_tph[l][HIGH] - 3600.0 / 620.0).abs() < 1e-3, "{} tph", w.net.line_tph[l][HIGH]);
-    }
-
-    /// T-4283: a line a weekend settle kept off its fleet, given another weekend headway with the
-    /// same weekend trains, drops its weekend kept entry and runs the new weekend headway
-    #[test]
-    fn a_kept_weekend_line_given_another_headway_runs_it() {
-        let (mut w, _, local, _) = shinkansen();
-        let l = local as usize;
-        let trains = w.net.line_trains[l].unwrap();
-        let auto = w.net.line_auto[l].unwrap();
-        w.apply(Op::Weekend { id: local, weekend: Weekend { share: 100, counts: Some(trains), headways: [620, auto[1], auto[2]] } }).unwrap();
-        let tph = w.net.line_tph_rest[l][HIGH];
-        let trip = w.svc_rest.as_ref().unwrap().lines[l].round_trip[HIGH];
-        assert!((tph - 3600.0 / 620.0).abs() < 1e-3, "{tph} tph");
-        w.net.settle_kept_rest.push((local, HIGH, tph.to_bits(), trip.to_bits(), trains[0]));
-        w.apply(Op::Weekend { id: local, weekend: Weekend { share: 100, counts: Some(trains), headways: [640, auto[1], auto[2]] } }).unwrap();
-        assert!(!w.net.settle_kept_rest.iter().any(|e| e.0 == local && e.1 == HIGH), "weekend kept entry dropped");
-        assert!((w.net.line_tph_rest[l][HIGH] - 3600.0 / 640.0).abs() < 1e-3, "{} tph", w.net.line_tph_rest[l][HIGH]);
-        assert_eq!(w.net.line_tph[l][HIGH], 6.0);
-    }
-
-    /// T-4297: a row with no slot of its own (midday 12-14, inside the 10-16 period, whose main row is the morning) given
-    /// another headway with the same trains: what a settle kept that slot by no longer holds, weekdays and weekends, and the
-    /// line runs that slot as a settle without the hold has it.
-    #[test]
-    fn t4297_a_shared_slots_other_row_given_another_headway_drops_its_hold() {
-        let world = || {
-            let (mut w, l, _) = crate::track::hours_tests::corridor(5);
-            w.apply(Op::Hours { line: None, cuts: [6, 12, 14, 20, 24] }).unwrap();
-            let m = w.net.mix(l).unwrap();
-            assert!(m.mixed[1] && m.main[1] == 0 && m.w[1][3] > 0.0, "the midday row runs inside slot 1 only, the morning its main row");
-            (w, l)
-        };
-        // the midday row's headway (place 3) on weekdays, or on weekends with the weekday trains
-        let midday = |w: &mut TrackWorld, l: usize, h: u32, weekend: bool| {
-            let d = w.net.line_data(l as u32).unwrap();
-            let op = if weekend {
-                Op::Batch(vec![Op::Weekend { id: l as u32, weekend: Weekend { share: 100, counts: d.trains, headways: d.auto.unwrap() } }, Op::Extra { id: l as u32, x: Extra { weekend_counts: d.x.trains, weekend_headways: [h, d.x.auto[1]], ..d.x } }])
-            } else {
-                Op::Extra { id: l as u32, x: Extra { auto: [h, d.x.auto[1]], ..d.x } }
-            };
-            w.apply(op).unwrap();
-        };
-        // weekdays: the edit keeps the trains, which a headway line's settle then sizes to the new headway
-        let (mut fresh, l) = world();
-        midday(&mut fresh, l, 330, false);
-        let (mut w, _) = world();
-        let (tph, trip) = (w.net.line_tph[l][1], w.svc.lines[l].round_trip[1]);
-        w.net.settle_kept.push((l as u32, 1, tph.to_bits(), trip.to_bits(), w.net.kept_key(l, 1)));
-        midday(&mut w, l, 330, false);
-        eprintln!("weekdays: slot 1 {tph} tph, then {} (without the hold {})", w.net.line_tph[l][1], fresh.net.line_tph[l][1]);
-        assert!(!w.net.settle_kept.iter().any(|e| e.0 == l as u32 && e.1 == 1), "the weekday hold went");
-        assert_ne!(fresh.net.line_tph[l][1], tph, "the midday's headway moves slot 1");
-        assert_eq!(w.net.line_tph[l][1].to_bits(), fresh.net.line_tph[l][1].to_bits());
-        assert_eq!(w.net.trains_of(l), fresh.net.trains_of(l));
-        // weekends: a weekend of their own first, then its midday headway again
-        let (mut fresh, _) = world();
-        midday(&mut fresh, l, 600, true);
-        midday(&mut fresh, l, 900, true);
-        let (mut w, _) = world();
-        midday(&mut w, l, 600, true);
-        let (tph, trip) = (w.net.line_tph_rest[l][1], w.svc_rest.as_ref().unwrap().lines[l].round_trip[1]);
-        // (the key as the weekend settle reads it: its rates in `line_tph`, its trains the weekdays')
-        std::mem::swap(&mut w.net.line_tph, &mut w.net.line_tph_rest);
-        let key = w.net.kept_key(l, 1);
-        std::mem::swap(&mut w.net.line_tph, &mut w.net.line_tph_rest);
-        w.net.settle_kept_rest.push((l as u32, 1, tph.to_bits(), trip.to_bits(), key));
-        midday(&mut w, l, 900, true);
-        eprintln!("weekends: slot 1 {tph} tph, then {} (without the hold {})", w.net.line_tph_rest[l][1], fresh.net.line_tph_rest[l][1]);
-        assert!(!w.net.settle_kept_rest.iter().any(|e| e.0 == l as u32 && e.1 == 1), "the weekend hold went");
-        assert_ne!(fresh.net.line_tph_rest[l][1], tph, "the weekend midday's headway moves slot 1");
-        assert_eq!(w.net.line_tph_rest[l][1].to_bits(), fresh.net.line_tph_rest[l][1].to_bits());
-    }
-}
-
-/// T-4239: the wider catch on shortfalls, round by round (`Swing::turn`), and its holds
-/// (`hold_circles`)
-#[cfg(test)]
-mod swing_tests {
-    use super::*;
-
-    /// the round a line's shortfalls (`(round, trains)`, none for a round within `SETTLED`)
-    /// first come back to `side` for the wider catch
-    fn back_at(short: &[(usize, f64)], near: f64, wide: f64, side: usize) -> Option<usize> {
-        let mut sw = Swing::default();
-        (0..SETTLE_ROUNDS).find(|&round| sw.turn(short.iter().find(|e| e.0 == round).map_or(0.0, |e| e.1), near, wide) == Some(side))
-    }
-
-    /// a swing about the fit of 14 trains, short of it by `a` and over by `b` at first, each
-    /// side shrinking by `k` a turn there
-    fn swing(a: f64, b: f64, k: f64) -> Vec<(usize, f64)> {
-        (0..SETTLE_ROUNDS).map(|r| (r, if r % 2 == 0 { -a } else { b } * k.powi((r / 2) as i32))).collect()
-    }
-
-    #[test]
-    fn a_swing_that_converges_is_not_held() {
-        let s = swing(0.3, 0.25, 0.85);
-        assert_eq!(back_at(&s, SWING_NEAR, SWING_SHARE * 14.0, 0), None);
-        assert_eq!(back_at(&s, SWING_NEAR, SWING_SHARE * 14.0, 1), None);
-    }
-
-    #[test]
-    fn a_steady_circle_is_held_on_its_third_return() {
-        let s = swing(0.2, 0.2, 1.0);
-        assert_eq!(back_at(&s, SWING_NEAR, SWING_SHARE * 14.0, 0), Some(6));
-        // wider than the catch: never
-        assert_eq!(back_at(&s, SWING_NEAR, 0.2, 0), None);
-    }
-
-    /// the load of the community save jwxidghd (Tokyo) on the settle before T-4239 (T-4194's trace)
-    #[test]
-    fn the_circles_of_a_tokyo_save_are_held() {
-        let wide = SWING_SHARE * 14.0;
-        // line 16, a local, and line 19, Toyoko Line F Liner: 14 trains each, a circle of period 5
-        let l16 = [(0, -0.029138416016822433), (1, 0.13767238641842638), (2, -0.0591691093401856), (3, -0.058514943417209864), (4, 0.13642487968159323), (5, -0.04774635764796287), (6, 0.1191283560058718), (7, -0.06453085224600308)];
-        let l19 = [(0, -0.03656131388962791), (1, 0.17039711142815506), (2, -0.08981431755659841), (3, -0.02126123002555147), (4, 0.16225166942267322), (5, -0.10116887156207888), (6, 0.1621730521332001), (7, -0.1052717453564469)];
-        assert_eq!(back_at(&l16, SWING_NEAR, wide, 0), Some(7));
-        assert_eq!(back_at(&l19, SWING_NEAR, wide, 0), Some(7));
-        // line 7, 14 trains, circling with line 198 and never repeating
-        let l7 = [(1, 0.0014640157338892124), (2, 0.04007258572628558), (3, -0.011588226628260756), (4, -0.019740295916053086), (5, -0.003236105774320208), (6, 0.022008339341581973), (7, 0.0025542623688163957), (8, -0.05743129737185093), (9, 0.004932342161446002), (10, 0.04546251128869727), (11, 0.07165340778283458), (12, -0.03873270828916198), (13, -0.061135596421451055), (14, 0.015395969046331004), (15, 0.06714894461918419), (16, -0.10622837994728407), (17, 0.07169872852496084), (18, 0.03361923774602893), (19, 0.031286575230014435), (20, -0.0033203874800040722), (21, -0.025899082963684705), (22, 0.027173859730579508), (23, 0.016380441226010234), (24, -0.13580057578977645), (25, 0.045773309792661365), (26, 0.07043510843807432), (27, 0.0866191795252167), (28, 0.030459111128827487), (29, 0.010789906565502605), (30, -0.1232272238980947)];
-        assert_eq!(back_at(&l7, SWING_NEAR, wide, 0), Some(30));
-        // line 0, 22 trains: short of its fleet less each time, within T-1283's bound, until held
-        // on full track with trains to spare
-        let l0 = [(0, 0.017467063294340335), (1, 0.012842944666321188), (2, -0.030169990804218116), (3, 0.01842577020852687), (4, 0.006675251658059267), (5, -0.013056160043266374), (6, 0.016134822429485496), (7, -0.008478655816908542), (8, 0.023704356933350823), (9, -0.0015511771042753253), (10, 0.03226904160472088), (11, 0.048813478593753956), (12, 0.009332955940934085), (13, 0.018962253908529902), (14, -0.007263355423244633), (15, 0.01722203854406601), (16, -0.0061977241980528675), (17, 0.019521647598509162), (18, 0.02929297086178906), (19, 0.002389198185458241), (20, 0.02281706315120502), (21, -0.0006079569355996739), (22, 0.019980123459284016), (23, 0.029757487961205698), (24, 0.002861900217933311), (25, 0.02329063114626706), (26, -0.00013188418588327977), (27, 0.020071599207316382), (28, 0.02985831424243557), (29, 0.002964167673834339), (30, 0.023393037963874264)];
-        assert_eq!(back_at(&l0, SWING_NEAR, SWING_SHARE * 22.0, 0), None);
-    }
-
-    /// lines 0 and 1 share track; line 2 shares none with them
-    #[test]
-    fn two_lines_circling_each_other_are_held_one_at_a_time() {
-        let mates = |j: usize| match j { 0 => vec![1], 1 => vec![0], _ => vec![] };
-        let mut sw = vec![[Swing::default(); SLOTS]; 3];
-        let held = |sw: &[[Swing; SLOTS]]| [0, 1, 2].map(|j| sw[j][HIGH].held);
-        // all come back at once: the wider of the two, and the third
-        hold_circles(&mut sw, vec![(0, HIGH, 0.01), (1, HIGH, 0.02), (2, HIGH, 0.01)], mates);
-        assert_eq!(held(&sw), [false, true, true]);
-        // the other comes back still circling: held, and the first freed to show whether it does
-        hold_circles(&mut sw, vec![(0, HIGH, 0.01)], mates);
-        assert_eq!(held(&sw), [true, false, true]);
-        // it does: held, freeing the second, once each
-        hold_circles(&mut sw, vec![(1, HIGH, 0.02)], mates);
-        assert_eq!(held(&sw), [false, true, true]);
-        hold_circles(&mut sw, vec![(0, HIGH, 0.01)], mates);
-        assert_eq!(held(&sw), [true, true, true]);
-        // another level is another track's
-        hold_circles(&mut sw, vec![(0, LOW, 0.01)], mates);
-        assert_eq!(held(&sw), [true, true, true]);
-    }
-}
+#[path = "world_tests.rs"]
+mod tests;

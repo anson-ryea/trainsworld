@@ -21,7 +21,6 @@
 use super::lanes::{F4, F8};
 use super::network::Network;
 use super::pack::{City, PackGravity};
-use crate::track::{streets, upgrades};
 use std::collections::HashMap;
 
 /// Stations kept per cell and per subzone.
@@ -207,7 +206,7 @@ pub struct Params {
     /// change minutes) are more than walking the whole way's, around water where the pack routes
     /// walks. All in metres walked at walking's pace (`walk_eq_m`). 0 turns it off.
     pub walk_rule: f32,
-    /// The transfer walk is on foot: speed and perceived weight (Subway Builder's 1.39).
+    /// The transfer walk is on foot: speed and perceived weight (1.39).
     pub xfer_mps: f32,
     pub w_xfer: f32,
     /// Stations of the snapshot this close together are one demand station (`api::merge_stations`).
@@ -243,8 +242,8 @@ pub struct Params {
     pub ride_max_m: f32,
     pub ride_lines: usize,
     /// The everyday layer's outings per resident (per enrolled student for school and
-    /// university) and destination decay lengths in metres, by `everyday::KINDS` (T-509 stage
-    /// 4). Read when `EverydayApi::beside` opens; the pack's `everyday` block sets the rates.
+    /// university) and destination decay lengths in metres, by `purpose::KINDS` (T-509 stage
+    /// 4; defaults from `purpose::TABLE`). Read when `EverydayApi::beside` opens; the pack's `everyday` block sets the rates.
     pub everyday_rate: [f32; super::everyday::KIND_COUNT],
     pub everyday_decay_m: [f32; super::everyday::KIND_COUNT],
     /// T-1092: the share of errand and social outings drawn to central destinations, and their
@@ -347,12 +346,12 @@ impl Default for Params {
             road_local_km: 2.0,
             road_end_km: 8.0,
             // T-938: T-090's fitted speeds and T-370's 100 km/h, each 10% quicker (Anita)
-            // (the one copy is in track/streets.rs, which buses use too)
-            road_open_kmh: streets::CAR_OPEN_KMH as f32,
-            road_city_kmh: streets::CAR_CITY_KMH as f32,
-            road_town_kmh: streets::CAR_TOWN_KMH as f32,
-            road_dens50: streets::CAR_DENS50 as f32,
-            road_far_kmh: streets::CAR_FAR_KMH as f32,
+            // (the one copy is in shared/mod.rs, which buses use too)
+            road_open_kmh: crate::shared::CAR_OPEN_KMH as f32,
+            road_city_kmh: crate::shared::CAR_CITY_KMH as f32,
+            road_town_kmh: crate::shared::CAR_TOWN_KMH as f32,
+            road_dens50: crate::shared::CAR_DENS50 as f32,
+            road_far_kmh: crate::shared::CAR_FAR_KMH as f32,
             w_drive: 1.33,
             park_min: 7.0,
             // T-380: within about half of real prices from Croydon to Midtown (notes/T-380.md)
@@ -418,8 +417,8 @@ impl Default for Params {
             ride_min_km: 5.0,
             ride_max_m: 15_000.0,
             ride_lines: 6,
-            everyday_rate: super::everyday::RATE,
-            everyday_decay_m: super::everyday::DECAY,
+            everyday_rate: std::array::from_fn(|k| super::purpose::ev(k).rate),
+            everyday_decay_m: std::array::from_fn(|k| super::purpose::ev(k).decay_m),
             everyday_central_share: super::everyday::CENTRAL_SHARE,
             everyday_central_m: super::everyday::CENTRAL_DECAY_M,
             everyday_asc_rail: 0.0,
@@ -532,7 +531,7 @@ impl Params {
             // `EverydayApi::beside`
             _ if k.starts_with("rate_") || k.starts_with("decay_") => {
                 let (what, kind) = k.split_once('_').unwrap();
-                let i = super::everyday::KINDS.iter().position(|&n| n == kind).ok_or(format!("unknown parameter {k}"))?;
+                let i = super::purpose::KINDS.iter().position(|&n| n == kind).ok_or(format!("unknown parameter {k}"))?;
                 if what == "rate" { self.everyday_rate[i] = v } else { self.everyday_decay_m[i] = v }
             }
             _ => return Err(format!("unknown parameter {k}")),
@@ -1012,6 +1011,7 @@ mod assign;
 mod stalls;
 mod fare_zones;
 mod fans;
+mod shared;
 pub use gravity::*;
 pub use access::*;
 pub use subzones::*;
@@ -1021,6 +1021,7 @@ pub use assign::*;
 pub use stalls::*;
 pub use fare_zones::*;
 pub use fans::*;
+pub use shared::*;
 
 #[cfg(test)]
 mod tests;

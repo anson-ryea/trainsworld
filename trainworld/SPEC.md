@@ -2,9 +2,8 @@
 
 **trainsworld** is the game's name wherever a player sees it (page title, UI, file names a player
 saves), lowercase. **trainworld** stays the internal name: this folder, the crate, packages, the
-serve.py registration and code. A browser game for building rail on a real world map, in the line
-of Subway Builder and NIMBY Rails: Subway Builder's data-driven demand, NIMBY Rails' whole world,
-and neither one's performance problems.
+serve.py registration and code. A browser game for building rail on a real world map: demand comes from real data, the
+whole world is one map, and the simulation stays fast.
 
 This file is a summary of what is true **now**, one short section per area with a link to its
 detailed doc. It is rewritten in place when a decision changes; the history and the reasons live
@@ -86,17 +85,12 @@ loaded for viewing, while demand, the market and money are the same whatever is 
 lines; an edit re-solves only the clusters it touched, the others keep their figures [T-326,
 [docs/demand-runtime.md](docs/demand-runtime.md) "Clusters"].
 
-- **What is covered** (2026-10-22, about 800 zones): the US Northeast's nine city packs in one
-  regional market with the four counties between them (Anita, T-300: no ring round each city;
-  new US cities are paused); Toronto; Japan whole (seven metros and 38 prefecture zones); Europe
-  whole but for Russia, Belarus and Ukraine (held, Anita 2026-10-19; Moscow, Saint Petersburg and
-  Voronezh built); China's Jiangsu with Shanghai (T-897); and the sampler metros Mumbai, São Paulo,
-  Lagos (with three more Nigerian rows) and Seoul. Every place outside the US is tier 0, a
-  low-fidelity first pass on global sources with a country's own inputs where it has a module;
-  each country's sources and procedure are in [docs/data-register.md](docs/data-register.md), the
-  rules in [docs/demand-worldwide.md](docs/demand-worldwide.md). New rows come from the world plan
-  (`pipeline/world_plan.json`) through the unattended runner (`pipeline/world_run.py`,
-  [docs/world-run.md](docs/world-run.md)).
+- **What is covered**: over 4,000 zones worldwide (`app/src/game/registry.json`; per-country
+  sources and status in [docs/data-register.md](docs/data-register.md)). Every place outside the
+  US is tier 0, a low-fidelity first pass on global sources with a country's own inputs where it
+  has a module; the rules are in [docs/demand-worldwide.md](docs/demand-worldwide.md). New rows
+  come from the world plan (`pipeline/world_plan.json`) through the unattended runner
+  (`pipeline/world_run.py`, [docs/world-run.md](docs/world-run.md)).
 - **Cells** are H3 resolution 9 (about 0.1 km²); sparse ones merge [T-044, T-466, T-510]: a res-8
   parent under 2,500 trip ends a weekday becomes one cell, in busier parents touching children under
   1,250 each merge, a cell under 1,250 left alone joins a touching merged cell of its zone
@@ -121,19 +115,23 @@ outings drawn instead to dense centres, attraction times its density at a 6 km s
 **medical** visits (OSM facilities) and visits to **attractions** (museums, zoos, theme parks,
 temples, castles and the like from one Wikidata world file, sized by their visitors a year, drawn
 from homes and leisure jobs at a 10 km half-distance, T-263). Private schools are not modelled yet. **Homes leave out
-institutions** (prisons, nursing homes and the like, T-234).
+institutions** (prisons, nursing homes and the like, T-234). **No trip under 500 m straight
+line** is counted inside a pack, commute or outing [T-5980].
 
 - **Commutes are one gravity over each group of zones that commute to each other** [T-276,
   T-463] (the Northeast; Japan's 45 packs), solved offline (`joint_gravity`); the cross-pack part
   travels in the regional layer. Each pack carries its own distance curve (US
-  d^-0.8 exp(-d / 30 km), T-198) and border factor (US states 0.23, Washington 0.45; a line between
-  two packs of one country elsewhere 0.5, Japan's too, T-1163; abroad, national borders only, T-181).
+  d^-0.8 exp(-d / 30 km), T-198) and border factor (US states 0.23, Washington 0.45).
+  On their next solve, packs in countries listed in `pipeline/borders.json` under `commute_reach_km`
+  take one national reach and no cut between domestic packs. Other pack lines default to 0.5.
+  National borders default to 0.05, with 0.07 on open European land borders except Italy–Slovenia.
 - **Everyday outings cross zone lines** [T-1163, T-1175]: errands, social, school, university and
   medical are drawn offline over the neighbouring packs' zones too; each zone keeps its own pack's
   share of them (`everyday_kept_<purpose>`, its budget times it) and the rest travel in the regional
   layer (section 5.1). Packs built before carry none and keep everything.
 - **Mode choice** recomputes after service or fare changes: station access, destination-specific
-  common-line strategies (a wait is half the combined headway, in plain minutes [T-585]; a change
+  common-line strategies (a wait is half the combined headway, in plain minutes [T-585], and where lines share track
+  and stops from the real gaps between their departures [T-4514]; a change
   of trains costs a fixed 2 perceived minutes, its wait and the walk between the two platforms'
   centres [T-717]; a train's or tram's first boarding and last alighting, 2
   each, at any level [T-3888, T-3910]), fare-sensitive choice between rail and driving, and up to three crowding
@@ -175,7 +173,8 @@ institutions** (prisons, nursing homes and the like, T-234).
   decides its weekend (Saturday and Sunday in most; Friday and Saturday in much of the Middle East,
   the day of rest running as a Sunday; a one-day weekend a Sunday) and its public holidays run as
   Sundays [T-872, docs/world.md "Calendar"]; Saturday and Sunday demand is worked out from the
-  weekday's solve per purpose and period (NHTS 2017 rates). The demand views show the average day
+  weekday's solve per purpose and period (NHTS 2017 rates), the longer trips also leaning towards
+  touristy zones, up to 1.5 times per touristy end [T-5958, docs/demand-timing.md 4.2]. The demand views show the average day
   (5 weekdays, a Saturday and a Sunday over 7) unless a weekday, a Saturday or a Sunday is chosen
   [T-464]. **Weekends** [T-3521]: each line runs its weekends (and public holidays) at a percent of
   its weekday trains, 100% at first, or at counts set by hand; weekend riders are the weekday solve's,
@@ -230,8 +229,10 @@ The regional layer carries what crosses zones or goes far [T-117, T-276]. Detail
 
 ## 6. Building and running
 
+Track, station, turnback and line-routing rules: `docs/track-rules.md` wins where this section disagrees.
+
 The player draws curved track (straights and circular arcs, regular double or high speed, at elevations
--3 to +3, "levels" in the code) two clicks per segment, each segment one curve through the click leaving along the track, up
+-3 to +3, or with a setting -5 to +5 or any level to -30 and +30, with Any level in steps of 0.2 [T-4754]; "levels" in the code) two clicks per segment, each segment one curve through the click leaving along the track, up
 to 350 degrees round [T-418, T-422, T-442], its curves laid out for a target max speed the player picks
 (160 to 320 km/h, wider curves for faster; T-817; high-speed track is double track at 1.5x the
 price, its target max speed 320 by default; track caps trains at 160 km/h, high-speed track at 320, and the
@@ -240,10 +241,10 @@ T-3525, T-3746]),
 places stations (on track, or on open ground by two clicks with their own piece of track; a BRT station beside a road or a port by picking that kind in the station bar [T-3999]), and makes lines, all as
 **blueprints** that are free to edit and undo, then pays to **construct** them. The track and station tools' options sit in a bar on the map while the tool is on, and each click mode but plain selecting has its colour as an aura round the map [T-2282, T-2284]. A segment is one
 piece of track [T-244]; the Select tool picks many at once, blueprint or else constructed (its bar also offers constructed only, or demand bubbles [T-4330]), to
-disable, re-level or remove together, and rebuild constructed track in place at another level or track type, rail to tram and back included, or single track as double, for its full new price, or double regular track as single, free with nothing back; a level change takes the stations on the track with it, those at the pick's ends ramping on the track beyond [T-333, T-815, T-829, T-3059, T-3088, T-3241, T-3296, T-3321]; a click on track while plain selecting makes it the same pick, its track panel showing information only, and Shift+click adds to it by the Select tool's rule (the track between, unless that is a detour), so one piece or many are changed in the same bar at the top of the map, a rebuild at one price for all [T-3746]. Quad track is regular, high-speed or tram, drawn or doubled up from a double of that kind [T-3126, T-3166]. A station clicked on quad track goes on the pair clicked only; the game
+disable, re-level or remove together, and rebuild constructed track in place at another level or track type, rail to tram and back included, or single track as double, for its full new price, or double regular track as single, free with nothing back; a level change takes the stations on the track with it, those at the pick's ends ramping on the track beyond [T-333, T-815, T-829, T-3059, T-3088, T-3241, T-3296, T-3321]; a click on track while plain selecting makes it the same pick, its track panel showing information only, and Shift+click adds to it by the Select tool's rule (the track between, unless that is a detour), so one piece or many are changed in the same bar at the top of the map, a rebuild at one price for all [T-3746]. The track tool and the selection bar offer single, double and 4 tracks (quad track in these docs), regular, high-speed or tram, drawn or made from a double of that kind with the bar's 4 tracks [T-3126, T-3166, T-3950]. The 4 button lays one piece of 4 tracks, its inner track on a curve keeping to the kind's least radius, and the track bar's Advanced row makes it any count from 3 to 16, one piece whose price and upkeep are 0.2 of double track plus 0.4 per track regardless of direction [T-3968, T-6317]; drawn on from a loose end of an older save's quad, which is two doubles side by side, it lays two pairs so both carry on [T-4776]. Those two pairs are one bundle, saved as one (an older save finds its bundles once, by the pairs' distance apart) [T-3949]; a click picks all 4 tracks, a second click the double under the pointer, by one rule every picking tool shares [T-3950]. A station clicked on such a quad goes on the pair clicked only; the game
 adds no crossovers, so the player draws crossing track where lines should change pairs (saves keep
-their crossovers) [T-338, T-733, T-1687, T-1688]. A line with a station on the other pair beside every stop can run its trains on both pairs, a switch in its panel: half its trains on each, half a headway apart, through a hidden second line the sim keeps in step; while an edit leaves it unable to, it runs on one pair and the panel says why [T-3333]. A station's platform can be on one track only, picked with the 1-line icon in the station bar or panel: on double track it serves the trains going one way, those the other way running past on the other track, a line through it stopping the way it can and a line ending there arriving on its track; on single track it is a stop where trains cannot pass. It is priced as a single-track station and has no terminal or passing tracks [T-3332]. Single
-track is in the Build tab's Tracks row again [T-3093]; single track can run one way, set in the selection bar, and a line that goes both ways over a one-way piece takes its own way back [T-3094]. A station on one-way single track is a one-way station: a line stopping there stops once a round trip, going the way its track runs, the other way going by on its own track, wherever in the line it was clicked; two side by side on the legs of a one-way street pair are two such stops, each on the line or not [T-3565, T-3605]. With the ramp switch on, a new junction a double regular or high-speed route makes on double track is laid as a real flyover of one-way legs where it fits, its curves laid out for a flyover target max speed the player picks (80 km/h by default; faster takes more room) [T-3092, T-3169, T-3170]. Trains, trams and buses keep right or left, one side per game, picked on the new game sheet (set from the start country) and switchable in Settings, with what the switch could not fix listed [T-3297, world.md "Running side"]. Each line has
+their crossovers) [T-338, T-733, T-1687, T-1688]. A line with extra platforms its way at every stop, on parallel tracks of a station across 4, 6 or more tracks or at a station on the other pair beside it, can run equal shares of its trains on every track, a switch in its panel: `k / P` of a headway apart, through derived service rows the sim remakes at every edit, undo and load (never shown to the player or in undo); when not every share can get through, it runs on as many tracks as can and the panel says why [T-3333, T-3970, T-4986]. A station's platform can be on one track only, picked with the 1-line icon in the station bar or panel: on double track it serves the trains going one way, those the other way running past on the other track, a line through it stopping the way it can and a line ending there arriving on its track; on single track it is a stop where trains cannot pass. It is priced as a single-track station and has no terminal or passing tracks [T-3332]. Single
+track is in the Build tab's Tracks row again [T-3093]; single track can run one way, set in the selection bar, and a line that goes both ways over a one-way piece takes its own way back [T-3094]; so can one track of a double on its own, reversed or made two way: a station there keeps each platform on its track, serving the way that track runs, one whose every track runs one way is a station on one-way track, and only a station where pieces of different track counts meet refuses two tracks one way [T-4038, T-4770]; a line whose trains would then stop at another platform is listed in the question first [T-4751, T-4772]. A track, or every track of the pieces picked, can be made only for the lines ticked in the selection bar: any other line, one made later too, routes round it, a line on it takes another way through its stops in the same edit or the change is refused naming the line, and the Pick platforms buttons leave out a platform on a track closed to the line; deleting a line takes it out of every list, and a track left with none is open to any line again [T-3973]. An exact line keeps the platforms it stops at through later edits; on other lines a stop goes where the cheapest round trip stops, and lines spread over platforms about equally quick (docs/track-rules.md) [T-4772, T-6017]. One click on a station on one-way single track makes a two-way stop, the other way stopping at the nearest station on the other leg within 300 m, picked at the click and kept [T-3960]; listed with that station, each is a stop of its own served once a round trip, going the way its track runs, the other way going by on its own track, wherever in the line it was clicked, a place no later edit moves [T-3565, T-3605, T-5684]; at a line's end it is served by the train arriving, which carries on to turn back further on; a train that goes on round a one-way loop without turning back stops there both ways [T-4748, T-4818]. With the ramp switch on, a new junction a double regular or high-speed route makes on double rail track, or a double parting into non-adjacent tracks of a bundle's end with track between, is laid as a real flyover of one-way legs where it fits (the flying split), its curves laid out for a flyover target max speed the player picks (80 km/h by default; faster takes more room) [T-3092, T-3169, T-3170, T-3969, T-5246]. Trains, trams and buses keep right or left, one side per game, picked on the new game sheet (set from the start country) and switchable in Settings, with what the switch could not fix listed [T-3297, world.md "Running side"]. Each line has
 a train length in cars, by default the most its shortest platform fits (20 m cars) and never more
 [T-733], and ordinary trains (160 km/h) or high-speed trains (320 km/h on high-speed track, cars
 1.5x the price, dearer to run, a fleet of their own), the player's choice [T-817]. A line may reverse partway at a stop or a track end (a station there too, without stopping), standing its turnaround there, and a large icon marks the place where that turn limits the line [T-797, T-3595, T-4178] (a line in manual mode, below, is exempt). Every turn at a station, ending or reversing, a dead end or a through station alike, holds one platform for its turnaround: 15 an hour at 3 minutes, 30 with a terminal (6.2) [T-1281, T-3107]; a reversal partway, turned both ways, counts half a turn each way, so it limits a line no more than its ends [T-4178]. Stations take **upgrades** from a row of icons in their panel, into the blueprint or paid at once on a built station, none refunded [T-1281]: a terminal (trains turn on both platforms: 30 an hour instead of 15), a park and ride (a ride to the station costs 10 perceived minutes less; US$20M, a tram stop's smaller lot US$5M, T-4344), a waiting room (waits there count at 0.8 of their minutes; US$5M), and a passage to another station up to 1 km away (one complex, changes along the straight line at 2 m/s, a minute quicker than a walk with no passage at a BRT station; US$10M plus US$90M a km; none at a bus stop, whose walks reach 150 m, T-4079), the one way to link stations. A complex shares park and ride and a waiting room across its stations [T-1528]. A line whose last stop is its first
@@ -253,12 +254,20 @@ or one way, round in the direction it was drawn, with all of them (a toggle in t
 and ferry loops start one way, train loops both ways) [T-2981], and one way whatever the toggle while one-way
 track lets it around only one way, so no station on it turns trains [T-3835]; trains hold at the first stop to the
 headway, and riders ride through a circle's first stop the short way around, on a one-way loop the
-only way around [T-798]. While a line's stops are edited a click on a station adds or removes the stop and nothing else, and a shift-click adds it, or makes a stop, served one way only (the way the line goes there, unless the other way turns back less), or serves such a stop both ways again: so a line through both side platforms of a split whose one leg runs both ways can stop once at each [T-3711]; in the line panel a rail line's stop can be kept to boarding only or disembarking only, on both runs, its trains still stopping there [T-4013]; a right click (a held finger by touch) closes (at either end of the line), opens or turns a loop where the station offers one, a line's end turning around a loop of track as T-3021's "loop back here", and a right click on any stop of a loop opens it there; bus and ferry routes take the same gestures, looping back with a right click on a point or port partway along; on touch a Loop button makes the next tap a right click [T-3109, T-3118]. A click never turns a line around a loop: only the right click loops a line or makes it one way [T-3140]. A loop line stops every time it passes a station it stops at, except straight after a stop there (a terminal whose loop has no stop): a stem with a loop at each end, right clicked at each loop, runs around both, stopping both ways along the stem; the sim's answer to which way each stop is served drives the half dots and the chevrons, which point along the track [T-3122, T-3139]. A one-way circle that runs out and back along one branch ends there, turning as at an end of the line rather than reversing partway [T-3141]. Lines set a whole number of trains for high, medium and low demand, or a headway for each (T-3542: or in four periods, rush, midday, evening and night, or five, morning, midday, afternoon, evening and night: chosen for the whole game in the schedule window, or for one line as an extra step, bus and ferry lines alike [T-3767]; each row's hours move in whole hours, two at least, a row reaching into another demand period averaged into it [T-3542 stage 2]), run with the fewest trains that keep it, or at the track's limit the most that fit [T-625, T-679]; a line whose kind changes (to high speed or tram) takes the new kind's default headways unless the player changed them, in the same undo step [T-4104]; capacity and
+only way around [T-798]. While a line's stops are edited a click on a station adds or removes the stop and nothing else, and a shift-click adds it, or makes a stop, served one way only (the way the line goes there, unless the other way turns back less), or serves such a stop both ways again: so a line through both side platforms of a split whose one leg runs both ways can stop once at each [T-3711]; in the line panel a rail or bus line's stop can be kept to boarding only or disembarking only, independently per direction, its trains or buses still stopping there [T-4013, T-4333]; a right click (a held finger by touch) closes (at either end of the line), opens or turns a loop where the station offers one, a line's end turning around a loop of track as T-3021's "loop back here", and a right click on any stop of a loop opens it there; bus and ferry routes take the same gestures, looping back with a right click on a point or port partway along; on touch a Loop button makes the next tap a right click [T-3109, T-3118]. A click never turns a line around a loop: only the right click loops a line or makes it one way [T-3140]. A loop line stops every time it passes a station it stops at, except straight after a stop there (a terminal whose loop has no stop): a stem with a loop at each end, right clicked at each loop, runs around both, stopping both ways along the stem; the sim's answer to which way each stop is served drives the half dots and the chevrons, which point along the track [T-3122, T-3139]. A one-way circle that runs out and back along one branch ends there, turning as at an end of the line rather than reversing partway [T-3141]. Lines set a whole number of trains for high, medium and low demand, or a headway for each (T-3542: or in four periods, rush, midday, evening and night, or five, morning, midday, afternoon, evening and night: chosen for the whole game in the schedule window, or for one line as an extra step, bus and ferry lines alike [T-3767]; each row's hours move in whole hours, two at least, a row reaching into another demand period averaged into it [T-3542 stage 2]), run with the fewest trains that keep it, or at the track's limit the most that fit [T-625, T-679]; a line whose kind changes (to high speed or tram) takes the new kind's default headways unless the player changed them, in the same undo step [T-4104]; capacity and
 junction conflicts add delay, computed from the schedules in the clock worker before demand runs,
 and no track, platform or junction carries more trains than its capacity: a line's fleet past that
 waits at its ends [T-517]. A line's schedule panel shows its schedule beside a station's departures board and its
 timetable chart (a bus or ferry line's its schedule alone, weekends included, T-3703), and a line group's timetable
-of every station of its lines over its chart [T-3346 stage 1, T-4276; more modes to come, notes/T-3346.md].
+of every station of its lines over its chart [T-3346 stage 1, T-4276; more modes to come, notes/T-3346.md]. There a
+rail line's rows can be nudged earlier or later, up to half a headway, weekdays and weekends each on their own,
+and keep those times through later edits [T-3742, T-4510]. The Offset column is hidden until a button in the
+window's header turns it on. A click on a train in the timetable or chart picks it, and arrows over its column move that
+one train earlier or later, as far as it still makes its next departure and stays a minute or more from its line's
+other trains, weekdays and weekends apart [T-4511]. Trains of different lines leaving one platform onto the same track are
+kept at least 90 s apart wherever a train can move that far, and a per-line option spaces a line's trains evenly with the
+others' at the stops they share; the game works both out again at every edit, and riders there wait by the real gaps
+between departures [T-4511, T-4514].
 The clock worker owns edits (with undo for reversible changes), capacity, fleet, costs, money and
 the boarding account. Fares are paid into the cash as trains pick up riders and running costs
 drain evenly [T-284], each hour's share following when riders travel and trains run, fares
@@ -282,26 +291,26 @@ goals reached once reached [T-1437, T-1438, T-1551, T-2145]. In the seven cities
 the train share that real network gets in this game [T-2145].
 **Achievements** are goals for the whole game, each kept once earned: four tiered ones (Cities served
 2/10/25/100, Trips a day 1M to 1B, Busiest station 500k to 5M boardings a day, Busiest line 500k to 10M
-riders a day, the last three on the average day) and ten firsts (a line in two countries, on two
-continents, 1,000 km long, with $200M profit in a day, a train at 300 km/h, a circle of 10 stops, one
+riders a day, the last three on the average day) and seventeen firsts (a line in two countries, on two
+continents, crossing 10 km of open water, 1,000 km long, with $200M profit in a day, a ferry line with $5M, a train at 300 km/h, a circle of 10 stops, one
 change per trip, a city at 20% of its own trips and of its trips to other places by train, a rider 12
-hours on one train), then hidden ones shown only once earned: eight long corridors (Hokkaido to Shikoku, Paris to
+hours on one train, a city where buses carry 10% of its trips, trams 10% or ferries 2%), then hidden ones, named for the countries' rail agencies where they are by country, shown only once earned: eight long corridors (Hokkaido to Shikoku, Paris to
 Istanbul, New York to San Francisco, western Europe to eastern Russia, Santiago to Buenos Aires, Cape Town to
-Cairo, Adelaide to Darwin, Istanbul to Xi'an) and a share of a region's rides by train in Europe and in fourteen
-countries [T-3037]. The achievements view's hovers give the share of players who have each [T-3038]. A small toast at the map's bottom left says each one earned; the medal at the
+Cairo, Adelaide to Darwin, Istanbul to Xi'an), a share of a region's rides by train in Europe and in fourteen
+countries [T-3037], and 26 named straits and Alpine passes crossed by a running rail line [T-2200]. The achievements view's hovers give the share of players who have each [T-3038]. A small toast at the map's bottom left says each one earned; the medal at the
 top of the Cities tab opens them. A sandbox earns none [T-2124; docs/ui-panels.md "Achievements"].
 
 Bus lines (T-1464, T-1465) need no track: the player clicks a route that follows the roads between
 clicks (a point the roads do not reach is refused, T-2451), stops place themselves at the train
-stations it passes, where it crosses another bus line and about every 400 m between, demand counting every one (T-3924) (or the player sets a line's stops about a distance apart, T-2885), a hop takes the car's time over its road at 85% of the car's speed (never under 25 km/h, a bus lane; a trunk road lifts it to at most 1.4 times its street speed) plus 28 s for the stop (T-2904, T-3856),
+stations it passes, where it crosses another bus line and about every 400 m between, demand counting every one (T-3924) (or the player sets a line's stops about a distance apart, T-2885), a hop takes the car's time over its road at 85% of the car's speed (never under 25 km/h, a bus lane; a trunk road lifts it to at most 1.4 times its street speed, but to at least 93.5 km/h times how open the place is, so a coach runs near the car's speed out of town, T-5565) plus 28 s for the stop (T-2904, T-3856),
 and homes within 500 m of the route ride from it, boarding a bus as a train (both since T-3856), each minute aboard counting 1.1 and a wait at least 2 minutes (T-4224); US$0.1M a road-km, US$0.6M a
-bus and US$6 a bus-km to run. A bus line can be upgraded to **BRT** on its panel (T-3907), its lanes put in the blueprint and built with Construct (T-3944): its buses never move under 35 km/h, and the road in town (where a plain bus is slower than that) costs US$5M a km more and street tram track's upkeep; BRT lines on one road share its lanes, paid for once and their upkeep split (T-3378). A **BRT station**, placed with the Station tool's BRT station kind beside a road, snapping to a bus route near it (US$2M, a tram stop's upkeep, T-3999), serves BRT lines only: they stop 18 s there with no dwell in place of 28, a wait there counts 0.8 as in a waiting room, and people reach it as any station, where a plain bus stop draws only homes beside the route (T-3378). A **busway**, the track tool's fourth track type, is a road for buses only, drawn and built as off-street tram track is (curves, levels, bridges, blueprint and Construct, no snap to streets), US$25M a km at ground and off-street tram track's upkeep; it joins only busways and holds no station (a BRT station goes beside it). Bus routes follow busways as roads, and any bus on a constructed one runs 60 km/h with 7 s more a stop, needing no BRT lane there (T-3378). A bus is a third of a train car (53 riders at the rated load, 80 at crush, T-2919), so its crowding reads as a train's. Trips by bus count as rail.
+bus and US$6 a bus-km to run; a line can run **Articulated** buses instead (its panel's Bus row, T-5565): 18 m, 80 riders at the rated load and 120 at crush, US$0.9M a bus and US$8 a bus-km, a fleet of their own. A bus line can be upgraded to **BRT** on its panel (T-3907), its lanes put in the blueprint and built with Construct (T-3944): its buses never move under 35 km/h, and the road in town (where a plain bus is slower than that) costs US$5M a km more and street tram track's upkeep; BRT lines on one road share its lanes, paid for once and their upkeep split (T-3378). A **BRT station**, placed with the Station tool's BRT station kind beside a road, snapping to a bus route near it (US$2M, a tram stop's upkeep, T-3999), serves BRT lines only: they stop 18 s there with no dwell in place of 28, a wait there counts 0.8 as in a waiting room, and people reach it as any station, where a plain bus stop draws only homes beside the route (T-3378). A **busway**, the track tool's fourth track type, is a road for buses only, drawn and built as off-street tram track is (curves, levels, bridges, blueprint and Construct, no snap to streets), US$25M a km at ground and off-street tram track's upkeep; it joins only busways and holds no station (a BRT station goes beside it). Construct on a bus line builds the planned busway segments it was drawn along, and the line waits for them. Bus routes follow busways as roads, and any bus on a constructed one runs 60 km/h (out of town up to 93.5, as on a trunk road, T-5565) with 7 s more a stop, needing no BRT lane there (T-3378). A Standard bus is 7/24 of a train car (47 riders at the rated load, 70 at crush, T-2919, T-5950), an Articulated one half a car, so its crowding reads as a train's. Trips by bus count as rail.
 A route that ends where it starts is a loop (T-2899), and so is a ferry line whose last port is its first: it runs around and around as a train circle does, one way unless the player sets both ways (T-2981).
 
 
 Ferry lines (T-2193, design notes/T-2177.md) run on water between ports, stations of their own kind
 with a landing on the shore and a berth in the water. The route is free, found in the app over the
-basemap's water between two ports (T-2192): at least 5 m off land, keeping 400 m off where that costs
+basemap's water between two ports (T-2192): at least 5 m off land (3 m in canals where that saves 15% of the path or more), keeping 400 m off where that costs
 under 1.3 times the shortest, with bends up to 300 m and a speed each point by its room and bend. A line's boats
 are one of three sizes, picked on its panel (T-3892, docs/track-and-service.md 6.8): Small (160 riders, 65 km/h,
 US$15M, US$30 a boat-km), Medium (320, 45 km/h, US$8M, US$30) or Large (1,280, 45 km/h, US$50M, US$75, 5 minutes
@@ -331,8 +340,8 @@ versioned snapshots. The page opens on a start menu (New game, then the saved ga
 start with the pick (T-677). A loaded game holds only its clock, behind a loading card, until its
 fresh demand solve's final result lands (T-347), or until its network is in when the last final
 result kept beside the save is for that very network (T-328, T-2560: the game plays on it while the
-same network is solved again; T-4202: after an update, the last version's result stands in until the
-new figures are calculated); input is never blocked. Another game opened from the saves
+same network is solved again; T-4202, T-4586: after an update or a country run, the kept result stands in
+until the new figures are calculated); input is never blocked. Another game opened from the saves
 panel reloads the page into it, which frees the last game's memory (T-1196). City packs come from an offline Python pipeline. The simulation is a pure
 function of (save, pack versions, game time); a save made just after a service edit carries the
 change over [T-206, T-1071].
@@ -347,7 +356,9 @@ saved games button and the Settings gear, with the inspector under them, whose t
 moves. The top bar holds the mode split (the goal number) of the city in view, or zoomed far out the world's train trips a day ("11.8M trips/day", T-1440), the cash, the local time and date beside or over
 a moving sky and a band in the demand level's colours (T-861), pause, slower and faster. **Panels show what can change**: labels, numbers and states,
 no explanatory notes [T-253]. **Everything drawn that encodes a number has a hover**, always the
-game's own tag, never a browser tooltip [T-194, T-210]. Motion is allowed where it helps, never
+game's own tag, never a browser tooltip [T-194, T-210]. **A click picks what is drawn on top**, stations first, then
+the small badges whatever lies under them (a flat junction's mark picks its junction, a bus stop its stop), then trains,
+lines, junctions and track [T-486, T-6167; docs/ui-map.md "Picking"]. Motion is allowed where it helps, never
 slowing a control (Anita 2026-10-29). A new normal game shows a **Tutorial card**, a post-it
 under the search button with steps ticked as the player does them (a zoom into a city on a world
 start, track, stations, construct, a line, stops, a train, the crowding dot, trains at every level, unpausing: a new game starts paused, T-2142),
@@ -393,10 +404,13 @@ connects are kept as points with their names and connections, so they last throu
 near any more is forgotten at the next load [T-4080; docs/track-and-service.md 6.7]. The clock
 worker writes it to IndexedDB in named browser slots (one writing tab per slot) and to files. New
 game, Open a file and opening a backup as a copy each start a new slot; no slot is ever written over with
-another game [T-743]. A game is normal or a sandbox (nothing refused for money, the cash hidden;
+another game [T-743]. Beside the bytes, each stored record keeps its card's facts, among them the game version that
+wrote it, shown on the saves menu [T-5799]. The save header records that update too. On the first load in a newer
+update, stopped lines get one more repair attempt [T-6353]. The Select tool's pick can be copied into another saved game as blueprint, kept in this browser
+and added when that game next opens here [T-1447]. A game is normal or a sandbox (nothing refused for money, the cash hidden;
 a normal game can become one once, never back), starts in a city or on the world map, and a sandbox
 in one of 37 cities can start from its real network [T-728, T-731, T-3225; docs/ui-panels.md "Saved
-games"]. Each slot keeps backups reaching back about 10 minutes, an hour, a day and a week, and
+games"]. A sandbox's border multipliers are saved in the header [T-4617]. Each slot keeps backups reaching back about 10 minutes, an hour, a day and a week, and
 one from before the account's copy last replaced it, each restorable as a new slot [T-744,
 T-1826]. A damaged save (cut short, or unreadable) is never uploaded, written over a slot or kept as a
 backup; its card offers its last undamaged copy, from this browser or the account, opened as a new slot
@@ -407,7 +421,7 @@ database cleared under a running game is made again with the game in it [T-1829]
 or anything else this one cannot read) does not open, says it was saved on a newer version, and stays in its slot as
 it is, never marked damaged; nor does this build upload over an account copy a newer build saved, which the server
 refuses too [T-3948, T-4014]. Closing the page asks first only while a change cannot be saved. Beside each slot the page keeps its last final demand result, shown at once
-on reload when the network and packs match [T-328]; one from an older demand code stands in until the new solve's final replaces it [T-4202].
+on reload when the network and packs match [T-328]; one from an older demand code or older data for trips to other places stands in until the new solve's final replaces it [T-4202, T-4586].
 Keeping old saves loading is a nicety: only Anita has saves. An optional account, noritetsu's on
 `shonei-server` (one sign-in for both pages), lists a signed-in player's normal games by points on
 a world leaderboard and one per city and country, and by weekday profit (fares minus running costs and upkeep) on the

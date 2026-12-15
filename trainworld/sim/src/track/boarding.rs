@@ -17,22 +17,22 @@
 //! queue carries round. Each game hour's slice (`Boarding::hour`) is then read from it for the
 //! trips drawn that hour.
 
+use super::moves;
 use super::net::Network;
 use super::params::*;
-use super::service::{LineSvc, Service, Trip};
+use super::service::{Era, LineSvc, Service, Trip};
 use super::span::{self, Mask};
 use super::timing::PROFILE_VARS;
+use crate::clock::now_ms;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Seats, riders at the rated load (100%) and at crush (150%, T-2186) per 20 m car: the demand
-/// kernel's `SEATS_PER_CAR`, `RATED_PER_CAR` and `CRUSH_PER_CAR` (sim/src/demand/api.rs).
-pub const SEATS_PER_CAR: f64 = 44.0;
-pub const RATED_PER_CAR: f64 = 160.0;
-pub const CRUSH_PER_CAR: f64 = 240.0;
+pub use crate::shared::{
+    shape_cum, shape_g, shape_strength, Shape, CRUSH_PER_CAR, PERIODS, RATED_PER_CAR, SEATS_PER_CAR, SHAPE,
+    WAIT_FOR_ROOM_S,
+};
 pub const DAY: f64 = 86400.0;
-pub const PERIODS: usize = PERIOD_HOURS.len();
 /// T-1067: a rider whom full trains have kept this long past the first train they came for goes
 /// another way (DECISIONS 2026-10-23).
 pub const GIVE_UP_S: f64 = 5400.0;
@@ -41,61 +41,11 @@ pub const GIVE_UP_S: f64 = 5400.0;
 /// another way. `WAITING_CAP` in app/src/game/boarding.ts.
 pub const WAITING_CAP: f64 = 5000.0;
 /// T-4052: the same at a bus stop, which has no platform: a bus's length of sidewalk (`BUS_LEN_M`) as deep,
-/// 200. A bus (80 at crush) never fills a platform's 5,000, so the stop would hold every rider the next
+/// 200. A bus (70 at crush) never fills a platform's 5,000, so the stop would hold every rider the next
 /// 30 minutes' buses take, dozens of busloads on a frequent line.
 pub const BUS_STOP_WAITING: f64 = super::bus::BUS_LEN_M * 5.0 / 0.3;
 /// T-4052: the same at a BRT station, along its platform (`BRT_STATION_PLATFORM`), about 667.
 pub const BRT_STATION_WAITING: f64 = BRT_STATION_PLATFORM as f64 * 5.0 / 0.3;
-/// T-1255: a rider comes and waits for a train with room only when the riders ahead all get on
-/// within this long (DECISIONS 2026-10-25); demand's cap (`kernel::capacity_fit`) is the same queue.
-pub const WAIT_FOR_ROOM_S: f64 = 1800.0;
-
-/// How each period's boardings spread over it: the peaks and midday rise to the middle and fall
-/// away (a tent), the evening falls from its start, the night is busiest at its two ends. Scaled so
-/// the busiest hour has the demand model's busiest-hour factor (T-087) times the period's mean.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Shape {
-    Tent,
-    Falling,
-    Valley,
-}
-pub const SHAPE: [Shape; PERIODS] = [Shape::Tent, Shape::Tent, Shape::Tent, Shape::Falling, Shape::Valley];
-
-/// The shape's deviation from flat, `g(x)` on [0, 1), mean 0, between -1 and 1.
-pub fn shape_g(s: Shape, x: f64) -> f64 {
-    let tent = 1.0 - (2.0 * x - 1.0).abs(); // 0 at the ends, 1 in the middle
-    match s {
-        Shape::Tent => 2.0 * tent - 1.0,
-        Shape::Falling => 1.0 - 2.0 * x,
-        Shape::Valley => 1.0 - 2.0 * tent,
-    }
-}
-
-/// `x + c * integral of g from 0 to x`: the share of a period's arrivals by fraction `x` of it.
-pub fn shape_cum(s: Shape, c: f64, x: f64) -> f64 {
-    let tent = if x <= 0.5 { 2.0 * x * x - x } else { 3.0 * x - 2.0 * x * x - 1.0 };
-    let g = match s {
-        Shape::Tent => tent,
-        Shape::Falling => x - x * x,
-        Shape::Valley => -tent,
-    };
-    x + c * g
-}
-
-/// How strongly a period's shape is applied: `c` such that the busiest clock hour is `factor`
-/// times the mean hour, at most 1 (no negative rates). `busiest` is the mean of `g` over that
-/// hour: a tent's middle hour (beside the middle on an even number of hours), the falling shape's
-/// first, the valley's first or last.
-pub fn shape_strength(s: Shape, hours: f64, factor: f64) -> f64 {
-    let even = (hours.round() as i64) % 2 == 0;
-    let busiest = match s {
-        Shape::Tent if even => 1.0 - 2.0 / hours,
-        Shape::Tent | Shape::Falling => 1.0 - 1.0 / hours,
-        Shape::Valley => 1.0 - 2.0 / hours,
-    };
-    if busiest <= 0.0 { 0.0 } else { ((factor - 1.0) / busiest).clamp(0.0, 1.0) }
-}
-
 /// The period at game time `t`.
 pub fn period_at(t: f64) -> usize {
     let h = (t / 3600.0).floor().rem_euclid(24.0);
@@ -231,8 +181,8 @@ pub struct LineRiders {
     /// `[(period * 2 + run) * n + stop]`
     pub board: Vec<f64>,
     pub alight: Vec<f64>,
-    /// T-1255: riders coming to each platform, laid out as `board` (at least its boardings: those
-    /// who would ride if the trains had room); empty when demand sent none, and then the boardings
+    /// T-1255: riders coming to each platform, laid out as `board` (at least its boardings: past them,
+    /// riders demand's hold turned away there, T-5901); empty when demand sent none, and then the boardings
     pub come: Vec<f64>,
 }
 
@@ -240,27 +190,15 @@ pub struct LineRiders {
 #[derive(Clone, Debug, Default)]
 pub struct RunAccount {
     pub n: usize,
-    /// Departures from the first stop, seconds into the day, sorted (one periodic day).
-    pub deps: Vec<f64>,
-    pub levels: Vec<u8>,
-    pub vars: Vec<u8>,
-    /// The departure times from each stop, from the trip's start, per slot and variant
-    /// (`slot * PROFILE_VARS + var`; empty for a variant the run has not). T-3346 stage 2: `vars`,
-    /// each departure's timetable variant (`Trip::var`).
-    pub stop_dep: Vec<Vec<f64>>,
+    /// The run's trains, which the service alone gives: the kinds of day that run the same trains hold one between
+    /// them (`Boarding::ensure_where`, T-3160).
+    pub trains: Arc<RunTrains>,
     /// `[trip * n + stop]`: riders aboard leaving the stop (0 at the last).
     pub load: Vec<f32>,
     /// `[trip * n + stop]`: riders left on the platform as the train leaves (`q_after`), riders who went another
     /// way then (T-1067: `GIVE_UP_S`, `WAITING_CAP`), never boarding (`gone`), and of those left, the ones who came
     /// since the train before (`left`, T-4052: each rider left behind counted once, at the first train they miss).
     pub queues: Queues,
-    /// Per stop, the trips in the order they leave it in a day (`stop * trips + k`); `stop_times`
-    /// gives the time of day each leaves it.
-    pub order: TripOrder,
-    /// Per departure, as `deps`, its time leaving the first stop not wrapped into the day: with
-    /// `stop_dep_of` the time it leaves each stop (`leaves`). T-3939: worked out where read rather
-    /// than kept per trip and stop, a third of the account's memory.
-    pub dep0: Vec<f64>,
     /// Per stop and hour of the day (`stop * 24 + hour`): riders who joined the queue and could not get on the
     /// first train to leave after they arrived (`Queues::left`; those turned away by a full platform never joined),
     /// and the longest anyone waited for a train leaving then.
@@ -283,10 +221,47 @@ pub struct RunAccount {
     pub stop_open: Vec<f64>,
     /// Per period and stop (`p * n + k`), the km a boarder there rides on this line (`ride_km`).
     pub ride_km: Vec<f64>,
+    /// Per stretch (stop k to k + 1), its metres (`seg_m`, T-5572), kept with the loads they weigh so what is
+    /// worked out from the account stands with it while the line's stops are being edited.
+    pub seg_m: Vec<f64>,
     /// Per stretch (stop k to k + 1 in this run's order) and hour of the day (`k * 24 + h`), the
     /// mean riders aboard the trains leaving its first stop in that hour, 0 with none
     /// (`hour_loads`, T-2236).
     pub hour_load: Vec<f32>,
+}
+
+/// `RunAccount::trains`: a run's departures over the account's day and when each leaves every stop.
+#[derive(Clone, Debug, Default)]
+pub struct RunTrains {
+    /// Departures from the first stop, seconds into the day, sorted (one periodic day).
+    pub deps: Vec<f64>,
+    pub levels: Vec<u8>,
+    pub vars: Vec<u8>,
+    /// The departure times from each stop, from the trip's start, per slot and variant
+    /// (`slot * PROFILE_VARS + var`; empty for a variant the run has not). T-3346 stage 2: `vars`,
+    /// each departure's timetable variant (`Trip::var`).
+    pub stop_dep: Vec<Vec<f64>>,
+    /// Per stop, the trips in the order they leave it in a day (`stop * trips + k`); `RunAccount::stop_times`
+    /// gives the time of day each leaves it.
+    pub order: TripOrder,
+    /// Per departure, as `deps`, its time leaving the first stop not wrapped into the day: with
+    /// `RunAccount::stop_dep_of` the time it leaves each stop (`leaves`). T-3939: worked out where read rather
+    /// than kept per trip and stop, a third of the account's memory.
+    pub dep0: Vec<f64>,
+}
+
+impl RunTrains {
+    /// Every number the same to the bit, so either can stand for the other.
+    fn same(&self, o: &RunTrains) -> bool {
+        let bits = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        self.levels == o.levels
+            && self.vars == o.vars
+            && bits(&self.deps, &o.deps)
+            && bits(&self.dep0, &o.dep0)
+            && self.order == o.order
+            && self.stop_dep.len() == o.stop_dep.len()
+            && self.stop_dep.iter().zip(&o.stop_dep).all(|(a, b)| bits(a, b))
+    }
 }
 
 /// T-3939: `RunAccount::queues`, kept only where a number is not 0 (most trains of most lines leave nobody behind): a
@@ -368,9 +343,9 @@ fn day_rem(x: f64) -> f64 {
     r
 }
 
-/// T-4184: `RunAccount::order`, each entry a departure's index in the account: 16 bits wide when the run has at most
+/// T-4184: `RunTrains::order`, each entry a departure's index in the account: 16 bits wide when the run has at most
 /// 65,536 departures a day (every line the game makes), else 32.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TripOrder {
     Short(Vec<u16>),
     Wide(Vec<u32>),
@@ -484,7 +459,14 @@ pub struct LineAccount {
     /// The line's local time ahead of the game clock (T-309, `LineSvc::shift`): the account's
     /// times of day are its local times, so game time `t` is `t + shift` here.
     pub shift: f64,
-    pub runs: [RunAccount; 2],
+    /// The day the trains actually run, around the line's latest change while it has eras: what happens at a moment (a
+    /// trip's loads, a platform's crowd, "today") reads it.
+    pub runs: Arc<[RunAccount; 2]>,
+    /// The whole day figures by hour and period read (`typical`): `runs` itself without eras, else the line's service as
+    /// it stands, or the last such day while `owed`; none before the first.
+    whole: Option<Arc<[RunAccount; 2]>>,
+    /// `typical_step` has yet to work out `whole` for this service.
+    owed: bool,
 }
 
 /// The account for the whole network, and the riders it was worked out from: one of each per
@@ -519,6 +501,13 @@ pub struct Boarding {
     cursor: usize,
     /// T-4240: where `ensure_service_some` goes on from, likewise
     svc_cursor: usize,
+    /// T-4456: the last hours' arrays kept per line (`hour_blocks`)
+    kept_hours: Vec<hour::HourKept>,
+    /// T-4456: the laps of the last `hour_kept_with` for the DEV timing: the trip memo's sync (the caller's), the account's
+    /// step, the shares' keys, the shares worked out again, the array put together (ms), then how many shares and
+    /// accounts were made again
+    pub lap: [f64; 7],
+    hour_clock: u64,
     /// T-2707: per line id, the service key (`key`) its arrival masks were made for, and per run
     /// the masks (`line_masks`), which every kind of day's account shares
     masks: Vec<Option<(u64, [RunMasks; 2])>>,
@@ -550,11 +539,10 @@ impl Hash {
     fn new() -> Self {
         Hash(0xcbf29ce484222325)
     }
+    /// a word at a time (T-4456: byte by byte, the scan of every line's key on each call cost 8 steps a number)
     fn add(&mut self, v: u64) {
-        for b in v.to_le_bytes() {
-            self.0 ^= b as u64;
-            self.0 = self.0.wrapping_mul(0x100000001b3);
-        }
+        self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 ^= self.0 >> 32;
     }
     /// To the microsecond (or millionth of a train an hour): a plain joint cut into a line's track
     /// moves its times by about 1e-10 s, which must not redo its account (T-1780).
@@ -608,8 +596,8 @@ impl Boarding {
 
     /// The riders coming to each platform on a kind of day (T-1255), after `set_riders_day`: per
     /// line its id, stop count `n`, then for each period the riders at each route node (run 0's
-    /// stops, then run 1's, in travel order: `2n`). Those beyond the boardings are riders who would
-    /// ride if the trains had room; the account turns away whoever finds the queue too long.
+    /// stops, then run 1's, in travel order: `2n`). Those beyond the boardings are riders demand's hold
+    /// turned away there (T-5901); the account turns away whoever finds the queue too long.
     pub fn set_arrivals_day(&mut self, packed: &[f32], day: usize) {
         let day = day.min(DAY_KINDS - 1);
         self.generation[day] += 1;
@@ -696,7 +684,7 @@ impl Boarding {
         }
     }
 
-    fn kind(&self, day: usize) -> usize {
+    pub(crate) fn kind(&self, day: usize) -> usize {
         let day = day.min(DAY_KINDS - 1);
         if !self.riders[day].is_empty() {
             day
@@ -742,6 +730,12 @@ impl Boarding {
                 }
             }
         }
+        // T-4510: and the slots held on weekends, which run their own times whatever the rates
+        if net.any_offset_rest(l as u32) {
+            for p in net.weekend_phase_of(l as u32) {
+                h.f(p as f64);
+            }
+        }
         // T-1925: the departure phases
         for p in net.line_phase_of(l as u32) {
             h.f(p as f64);
@@ -757,7 +751,10 @@ impl Boarding {
             h.f(e.lat.lead);
             h.f(e.lat.shift);
             for v in e.lat.hours.words() { h.add(v); }
+            for v in moves::words(&e.moves) { h.add(v); }
         }
+        // T-4544: the moved departures (nothing without)
+        for v in moves::words(&svc.moves_of(l)) { h.add(v); }
         for r in 0..2 {
             for lev in net.slots() {
                 let p = &ls.runs[r].prof[lev];
@@ -787,7 +784,7 @@ impl Boarding {
     /// `ensure`, working out at most `max_lines` lines again; true if more are out of date. The
     /// clock worker calls it a few lines at a time after new riders, so it never blocks long.
     pub fn ensure_some(&mut self, net: &Network, svc: &Service, max_lines: usize) -> bool {
-        self.ensure_where(net, svc, max_lines, false)
+        self.ensure_where(net, svc, max_lines, false, None)
     }
 
     /// T-4240: `ensure_some` for the accounts whose line's service changed since they were made (an edit's), none out of
@@ -795,16 +792,24 @@ impl Boarding {
     /// them. A line with riders and no account yet is left to `ensure_some` too (new riders for a kind of day give
     /// every line none). True if more are left.
     pub fn ensure_service_some(&mut self, net: &Network, svc: &Service, max_lines: usize) -> bool {
-        self.ensure_where(net, svc, max_lines, true)
+        self.ensure_where(net, svc, max_lines, true, None)
     }
 
-    fn ensure_where(&mut self, net: &Network, svc: &Service, max_lines: usize, service_only: bool) -> bool {
+    /// T-3550: `ensure_service_some` for only the kinds of day the hours starting at `epochs` read (each line's at its
+    /// local time, `kind_at`), which is all an hour's loads wait for: a line's other kinds of day keep their accounts
+    /// until `ensure_service_some` or `ensure_some` reaches them. True if more such accounts are left.
+    pub fn ensure_hours_some(&mut self, net: &Network, svc: &Service, max_lines: usize, epochs: &[f64]) -> bool {
+        self.ensure_where(net, svc, max_lines, true, Some(epochs))
+    }
+
+    fn ensure_where(&mut self, net: &Network, svc: &Service, max_lines: usize, service_only: bool, hours: Option<&[f64]>) -> bool {
         let nl = svc.lines.len();
         for day in 0..DAY_KINDS {
             self.accounts[day].resize(nl, None);
             self.accounts[day].truncate(nl);
             self.lost[day].resize(nl, false);
         }
+        self.masks.resize(nl, None);
         // T-2699: the scan goes on from where the last call stopped, wrapping round, so a round of
         // steps hashes each line about once (from the start every call it hashed lines squared);
         // only a call that finds nothing out of date looks at every line. A line's service hash is
@@ -817,6 +822,9 @@ impl Boarding {
             let at = (from + i) % total;
             let (day, l) = (at / nl, at % nl);
             let ls = &svc.lines[l];
+            if hours.is_some_and(|es| !es.iter().any(|&e| self.kind_at(e + ls.shift, l) == day)) {
+                continue;
+            }
             let lr = self.riders[day].get(l).and_then(|r| r.as_ref());
             let ok = ls.running && l < net.line_count() && lr.map_or(false, |r| r.n == ls.stops.len() && r.n >= 2);
             if !ok {
@@ -826,11 +834,7 @@ impl Boarding {
                 continue;
             }
             let base = *svc_key[l].get_or_insert_with(|| Self::key(net, svc, l));
-            let key = {
-                let mut h = Hash(base);
-                h.add(self.generation[day]);
-                h.0
-            };
+            let key = self.account_key(base, day);
             match &self.accounts[day][l] {
                 Some(a) if a.key == key || (service_only && a.base == base) => continue,
                 None if service_only && !self.lost[day][l] => continue,
@@ -845,25 +849,14 @@ impl Boarding {
                 return true;
             }
             done += 1;
-            let lr = lr.unwrap();
-            if self.masks.len() < nl {
-                self.masks.resize(nl, None);
-            }
-            if self.masks[l].as_ref().map_or(true, |m| m.0 != base) {
-                self.masks[l] = Some((base, [0, 1].map(|r| line_masks(net, svc, l, r))));
-            }
-            let masks = &self.masks[l].as_ref().unwrap().1;
-            // One day from the quiet of the night; a platform still waiting at its end means a
-            // queue that carries round, so that direction is run again from a day earlier.
-            let runs = [0, 1].map(|r| {
-                let m = masks[r].as_deref();
-                let row = Some(Self::kind_row(day));
-                let a = simulate_with(net, svc, l, r, lr, &self.peak, false, m, row);
-                if a.leftover > 0.5 { simulate_with(net, svc, l, r, lr, &self.peak, true, m, row) } else { a }
-            });
+            let runs = Arc::new(self.simulate_day(net, svc, l, day, base, svc.eras_of(l)));
+            // a whole day beside `runs` is left to `typical_step`, so no edit waits for it
+            let owed = !svc.eras_of(l).is_empty();
+            let last = self.accounts[day][l].take().and_then(|a| a.whole).filter(|w| w[0].n == runs[0].n);
+            let whole = if owed { last } else { Some(runs.clone()) };
             self.made += 1;
             self.lost[day][l] = false;
-            self.accounts[day][l] = Some(LineAccount { key, base, id: self.made, shift: ls.shift, runs });
+            self.accounts[day][l] = Some(LineAccount { key, base, id: self.made, shift: ls.shift, runs, whole, owed });
             self.redone += 1;
         }
         if service_only {
@@ -877,6 +870,38 @@ impl Boarding {
             }
         }
         false
+    }
+
+    fn account_key(&self, base: u64, day: usize) -> u64 {
+        let mut h = Hash(base);
+        h.add(self.generation[day]);
+        h.0
+    }
+
+    /// Line `l`'s two runs on kind of day `day` (`base`: its service's `key`), over `eras` as `simulate_with`'s.
+    fn simulate_day(&mut self, net: &Network, svc: &Service, l: usize, day: usize, base: u64, eras: &[Era]) -> [RunAccount; 2] {
+        let lr = self.riders[day][l].as_ref().unwrap();
+        if self.masks[l].as_ref().map_or(true, |m| m.0 != base) {
+            self.masks[l] = Some((base, [0, 1].map(|r| line_masks(net, svc, l, r))));
+        }
+        let masks = &self.masks[l].as_ref().unwrap().1;
+        // One day from the quiet of the night; a platform still waiting at its end means a
+        // queue that carries round, so that direction is run again from a day earlier.
+        let mut runs = [0, 1].map(|r| {
+            let m = masks[r].as_deref();
+            let row = Some(Self::kind_row(day));
+            let a = simulate_with(net, svc, l, r, lr, &self.peak, false, m, row, eras);
+            if a.leftover > 0.5 { simulate_with(net, svc, l, r, lr, &self.peak, true, m, row, eras) } else { a }
+        });
+        // T-3160: a weekday's, a Saturday's and a Sunday's accounts mostly run the same trains (a line's own weekend
+        // apart): an equal copy already held stands for this one
+        for (r, ra) in runs.iter_mut().enumerate() {
+            let held = self.accounts.iter().filter_map(|a| a.get(l)?.as_ref()).flat_map(|a| [&a.runs[r].trains, &a.typical()[r].trains]).find(|t| t.same(&ra.trains));
+            if let Some(t) = held {
+                ra.trains = t.clone();
+            }
+        }
+        runs
     }
 
     /// Lines worked out again since the last call (checks and the debug readout).
@@ -900,170 +925,50 @@ impl Boarding {
     /// A queue is one platform: one stop of one direction of one line: node, line, run, its
     /// offset along run 0 (m), riders arriving steadily a second at the middle of the hour,
     /// riders left behind by a full train this hour, the longest wait for a train leaving this
-    /// hour (s), riders arriving this hour, first event, event count, first pulse, pulse count.
+    /// hour (s), riders arriving this hour, first event, event count, first pulse, pulse count,
+    /// then the riders waiting when the hour starts (T-5903: `hour::waiting_at_start`).
     /// Its events are the trains leaving it from the last one before the hour to the first one
     /// after: seconds from `epoch`, and riders left on the platform as it went. Its pulses are
     /// riders changing from other lines' trains (`pulses`): seconds from `epoch` and riders.
-    /// Between two events, the crowd grows at the steady rate plus the pulses.
+    /// Inside the hour, the crowd grows at the steady rate plus the pulses.
     pub fn hour(&mut self, net: &Network, svc: &Service, epoch: f64) -> Vec<f32> {
         self.ensure(net, svc);
-        self.hour_as_is(net, svc, epoch)
+        self.hour_blocks(net, svc, epoch, &svc.trips(net, epoch, epoch + 3600.0), None)
     }
 
-    /// T-4240: `hour`, bringing up to date only the accounts whose line's service changed (`ensure_service_some`): a
-    /// line out of date for new riders alone gives the loads of the riders its account was made from, lined up with
-    /// its trips all the same (its service is the one they were worked out on).
+    /// `hour` with the hour's trips as `Service::trips` gives them, already worked out (T-4456: the model keeps them), and
+    /// each line's trips number (`TripMemo`), by which a line's share of the array is kept while its trips stand.
+    pub fn hour_with(&mut self, net: &Network, svc: &Service, epoch: f64, trips: &[Trip], vers: &[u32]) -> Vec<f32> {
+        self.ensure(net, svc);
+        self.hour_blocks(net, svc, epoch, trips, Some(vers))
+    }
+
+    /// T-4240: `hour`, bringing up to date only the accounts whose line's service changed, of the kind of day the hour
+    /// reads (`ensure_hours_some`, T-3550): a line out of date for new riders alone gives the loads of the riders its
+    /// account was made from, lined up with its trips all the same (its service is the one they were worked out on).
     pub fn hour_kept(&mut self, net: &Network, svc: &Service, epoch: f64) -> Vec<f32> {
-        self.ensure_service_some(net, svc, usize::MAX);
-        self.hour_as_is(net, svc, epoch)
+        self.ensure_hours_some(net, svc, usize::MAX, &[epoch]);
+        self.hour_blocks(net, svc, epoch, &svc.trips(net, epoch, epoch + 3600.0), None)
     }
 
-    /// `hour` from the accounts as they are.
-    fn hour_as_is(&mut self, net: &Network, svc: &Service, epoch: f64) -> Vec<f32> {
-        let game = epoch;
-        let mut pulses: Vec<(f32, f32, f32, f32)> = vec![];
-        // the hour's kind of day (T-260) in each line's local time (T-309): every trip and
-        // platform of the line reads that day's account, at its local hour
-        let shift = |l: usize| svc.lines.get(l).map_or(0.0, |ls| ls.shift);
-        let trips = svc.trips(net, epoch, epoch + 3600.0);
-        let mut offs: Vec<f32> = Vec::with_capacity(trips.len() * 2);
-        let mut loads: Vec<f32> = vec![];
-        for t in &trips {
-            let day = self.kind_at(epoch + shift(t.line as usize), t.line as usize);
-            offs.push(self.trip_loads(t, day, &mut loads));
-            offs.push(svc.lines[t.line as usize].prof_of(t.run as usize, t.level as usize, t.var).duration as f32);
-        }
-        let mut queues: Vec<f32> = vec![];
-        let mut events: Vec<f32> = vec![];
-        let mut arrive: Vec<f32> = vec![];
-        let nl = self.accounts.iter().map(|a| a.len()).max().unwrap_or(0);
-        for l in 0..nl {
-            // the hour in the line's local time
-            let epoch = epoch + shift(l);
-            let day = self.kind_at(epoch, l);
-            let Some(Some(acc)) = self.accounts[day].get(l) else { continue };
-            let h0 = epoch.rem_euclid(DAY);
-            let hour = ((h0 / 3600.0).floor() as usize).min(23);
-            let ls = &svc.lines[l];
-            // a bus stop has no platform (T-1464); a port has (T-2193)
-            if ls.is_bus() && !ls.ferry {
-                continue;
-            }
-            for (r, ra) in acc.runs.iter().enumerate() {
-                let m = ra.deps.len();
-                if m == 0 {
-                    continue;
-                }
-                for k in 0..ra.n {
-                    let arr = &ra.arrivals[k];
-                    if arr.day <= 0.0 {
-                        continue;
-                    }
-                    let ts = ra.stop_times(k);
-                    let first = ts.partition_point(|t| t < h0);
-                    let end = ts.partition_point(|t| t < h0 + 3600.0);
-                    let start = events.len() / 2;
-                    // the last train before the hour, the hour's, and the first after it
-                    let at = |j: isize| -> (f64, usize) {
-                        let jj = j.rem_euclid(m as isize) as usize;
-                        let wrap = j.div_euclid(m as isize) as f64 * DAY;
-                        (ts.at(jj) + wrap - h0, ts.ord.get(jj))
-                    };
-                    // T-1123: each train's arrival too, when its riders get off and on: its stand
-                    // there before it leaves (the closing stand at a first stop), never before
-                    // the train ahead left
-                    let close = ls.close_stand(net, l as u32);
-                    let a0 = arrive.len();
-                    for j in first as isize - 1..=end as isize {
-                        let (t, i) = at(j);
-                        events.push(t as f32);
-                        events.push(ra.queues.q_after(i * ra.n + k));
-                        let stand = if k == 0 { close } else { Some(ls.prof_of(r, ra.levels[i] as usize, ra.vars[i])).and_then(|p| Some(p.dep.get(k)? - p.arr.get(k)?)).unwrap_or(0.0) };
-                        arrive.push((t - stand.max(0.0)) as f32);
-                    }
-                    // T-680: empty when the line's trains started, and no train before then
-                    let open_k = ra.stop_open.get(k).copied().unwrap_or(ra.open);
-                    let open = open_k - epoch;
-                    if (events[start * 2] as f64) < open {
-                        let after = (start..events.len() / 2).find(|&e| events[e * 2] as f64 >= open).unwrap_or(events.len() / 2);
-                        events.splice(start * 2..after * 2, [open as f32, 0.0]);
-                        arrive.splice(a0..a0 + (after - start), [open as f32]);
-                    }
-                    for e in a0 + 1..arrive.len() {
-                        arrive[e] = arrive[e].max(events[(e - 1) * 2]).min(events[e * 2]);
-                    }
-                    let Some(node) = ls.stop_node(r, k) else { continue };
-                    let d0 = if r == 0 { ls.runs[0].stop_s[k] } else { ls.runs[0].stop_s[ra.n - 1 - k] };
-                    let mid = epoch + 1800.0;
-                    let p0 = pulses.len();
-                    let carried = self.pulses(net, svc, game, (l, r, k), arr, node, &mut pulses);
-                    // before the hour, only those still waiting when it starts
-                    let since = events[start * 2];
-                    let kept = p0 + pulses[p0..].partition_point(|p| p.0 <= since);
-                    pulses.drain(p0..kept);
-                    queues.extend_from_slice(&[
-                        node as f32,
-                        l as f32,
-                        r as f32,
-                        d0 as f32,
-                        (arr.rate(mid) * (1.0 - carried)) as f32,
-                        ra.left_h[k * 24 + hour],
-                        ra.wait_h[k * 24 + hour],
-                        (arr.cum(epoch + 3600.0) - arr.cum(epoch.max(open_k).min(epoch + 3600.0))) as f32,
-                        start as f32,
-                        (events.len() / 2 - start) as f32,
-                        p0 as f32,
-                        (pulses.len() - p0) as f32,
-                    ]);
-                }
-            }
-        }
-        // T-2236: the crowded stretches, in run 0's numbering: those whose busiest hour's trains
-        // run at `CROWDED_FROM` of the rated load or more, either way; that load as a share of the
-        // rated, and the hour of the day it is in (the line's local time)
-        let (mut full, mut peaks, mut hours): (Vec<f32>, Vec<f32>, Vec<f32>) = (vec![], vec![], vec![]);
-        for l in 0..nl {
-            let day = self.kind_at(epoch + shift(l), l);
-            let (Some(Some(acc)), Some(ls)) = (self.accounts[day].get(l), svc.lines.get(l)) else { continue };
-            let sh = Self::stretch_hours(acc, ls);
-            for (s, by_hour) in sh.chunks(24).enumerate() {
-                let (h, &v) = by_hour.iter().enumerate().fold((0, &0.0), |b, x| if *x.1 > *b.1 { x } else { b });
-                if v >= CROWDED_FROM {
-                    full.extend([l as f32, s as f32]);
-                    peaks.push(v as f32);
-                    hours.push(h as f32);
-                }
-            }
-        }
-        let mut out = Vec::with_capacity(6 + offs.len() + loads.len() + queues.len() + events.len() + arrive.len() + pulses.len() * 4 + full.len());
-        out.extend_from_slice(&[trips.len() as f32, loads.len() as f32, (queues.len() / QUEUE_STRIDE) as f32, (events.len() / 2) as f32, pulses.len() as f32]);
-        out.extend_from_slice(&offs);
-        out.extend_from_slice(&loads);
-        out.extend_from_slice(&queues);
-        out.extend_from_slice(&events);
-        for p in &pulses {
-            out.extend([p.0, p.1]);
-        }
-        out.extend_from_slice(&arrive);
-        for p in &pulses {
-            out.extend([p.2, p.3]);
-        }
-        out.push((full.len() / 2) as f32);
-        out.extend_from_slice(&full);
-        out.extend_from_slice(&peaks);
-        out.extend_from_slice(&hours);
-        out
+    /// `hour_kept` with the hour's trips worked out already (`hour_with`).
+    pub fn hour_kept_with(&mut self, net: &Network, svc: &Service, epoch: f64, trips: &[Trip], vers: &[u32]) -> Vec<f32> {
+        let (t0, made) = (now_ms(), self.made);
+        self.ensure_hours_some(net, svc, usize::MAX, &[epoch]);
+        self.lap[1] = now_ms() - t0;
+        self.lap[6] = (self.made - made) as f64;
+        self.hour_blocks(net, svc, epoch, trips, Some(vers))
     }
 
     /// T-2236: per stretch in run 0's numbering and hour of the day (`t * 24 + h`), the mean load
     /// of the trains leaving its first stop in the hour as a share of the rated load, the fuller
     /// way's.
     fn stretch_hours(acc: &LineAccount, ls: &LineSvc) -> Vec<f64> {
-        let n = acc.runs.first().map_or(0, |r| r.n);
+        let n = acc.typical()[0].n;
         let s = n.saturating_sub(1);
         let rated = ls.rated();
         let mut out = vec![0.0f64; s * 24];
-        for (r, ra) in acc.runs.iter().enumerate() {
+        for (r, ra) in acc.typical().iter().enumerate() {
             if ra.n != n || ra.hour_load.len() != s * 24 {
                 continue;
             }
@@ -1095,6 +1000,18 @@ impl Boarding {
         out
     }
 
+    /// T-2337: per hour of the day, the load on the line's fullest stretch as a share of the rated load
+    /// (`stretch_hours`): the line's load by hour, 24 numbers (zeros for a line with no stretch).
+    fn hour_peaks(acc: &LineAccount, ls: &LineSvc) -> Vec<f64> {
+        let mut out = vec![0.0f64; 24];
+        for by_hour in Self::stretch_hours(acc, ls).chunks(24) {
+            for (o, &v) in out.iter_mut().zip(by_hour) {
+                *o = o.max(v);
+            }
+        }
+        out
+    }
+
     /// The riders changing onto platform `q` (line, run, stop) from other lines' trains (T-554),
     /// in the hour before game time `epoch` and the hour from it: each hour, a feeding
     /// platform's share of `q`'s boardings (demand's transfers a day over its boardings a day) of
@@ -1121,7 +1038,7 @@ impl Boarding {
             let fe = epoch + fls.shift;
             let Some(Some(acc)) = self.accounts[self.kind_at(fe, fl)].get(fl) else { continue };
             let ra = &acc.runs[(f.run as usize).min(1)];
-            let (m, n, kf) = (ra.deps.len(), ra.n, f.stop as usize);
+            let (m, n, kf) = (ra.trains.deps.len(), ra.n, f.stop as usize);
             // nobody arrives at a first stop
             if m == 0 || kf == 0 || kf >= n {
                 continue;
@@ -1129,13 +1046,13 @@ impl Boarding {
             let run = &fls.runs[(f.run as usize).min(1)];
             let Some(fnode) = fls.stop_node((f.run as usize).min(1), kf) else { continue };
             let fnode = fnode as usize;
-            let d = (net.node_x[fnode] - x0).hypot(net.node_y[fnode] - y0) / net.k_at(y0);
+            let d = crate::track::frame::wrap_dx(net.node_x[fnode] - x0).hypot(net.node_y[fnode] - y0) / net.k_at(y0);
             let walk = d * XFER_DETOUR / XFER_MPS;
             let ts = ra.stop_times(kf);
             let ord = ts.ord;
             let h0 = fe.rem_euclid(DAY);
             // T-1124: riders get off as the train stops, its stand before it leaves
-            let stand = |i: usize| Some(fls.prof_of((f.run as usize).min(1), ra.levels[i] as usize, ra.vars[i])).and_then(|p| Some(p.dep.get(kf)? - p.arr.get(kf)?)).unwrap_or(0.0).max(0.0);
+            let stand = |i: usize| Some(fls.prof_of((f.run as usize).min(1), ra.trains.levels[i] as usize, ra.trains.vars[i])).and_then(|p| Some(p.dep.get(kf)? - p.arr.get(kf)?)).unwrap_or(0.0).max(0.0);
             let most = run.prof.iter().chain(run.vars.iter().flatten().map(|x| &x.prof)).filter_map(|p| Some(p.dep.get(kf)? - p.arr.get(kf)?)).fold(0.0f64, f64::max);
             for a in [-3600.0, 0.0] {
                 // the trains whose riders reach `q` in [a, a + 3600), weighed by riders aboard
@@ -1199,9 +1116,9 @@ impl Boarding {
         let cap = ls.crush();
         let (mut fullest, mut left, mut wait) = (0.0f64, 0.0f64, 0.0f64);
         let mut full: Vec<f64> = vec![];
-        for ra in &acc.runs {
+        for ra in acc.runs.iter() {
             let n = ra.n;
-            for j in 0..ra.deps.len() {
+            for j in 0..ra.trains.deps.len() {
                 let (mut best, mut at) = (0.0f64, 0usize);
                 for k in 0..n {
                     let v = ra.load[j * n + k] as f64;
@@ -1213,7 +1130,7 @@ impl Boarding {
                 fullest = fullest.max(best / cap);
                 if best >= cap - 0.5 {
                     let off = ra.stop_dep_of(j).get(at).copied().unwrap_or(0.0);
-                    full.push((ra.deps[j] + off).rem_euclid(DAY));
+                    full.push((ra.trains.deps[j] + off).rem_euclid(DAY));
                 }
             }
             left += ra.left_h.iter().map(|&v| v as f64).sum::<f64>();
@@ -1243,8 +1160,9 @@ impl Boarding {
     /// line's own stop order (both directions), then its trains in service at `t` and how many
     /// of them are packed full on their trip (`DayKept::under_way`, T-472), then the trips counted, the
     /// number the full ones are out of (T-481), then for the period now on `t`'s kind of day the
-    /// rider-seconds waited after full trains, riders arriving and rider-seconds aboard
-    /// (`crowding`, T-491), 0, and the busiest hour's load in the period on the fullest stretch as
+    /// rider-seconds waited after full trains, riders arriving and the trips' riders aboard by distance
+    /// (`crowding`, T-491), the riders who came to the stops in the window, turned away and left behind included, each
+    /// once (`day::Stop::came`, T-4232), and the busiest hour's load in the period on the fullest stretch as
     /// a share of the rated load (`period_peaks`, T-2236).
     ///
     /// A stop's boardings since midnight telescope: the riders who have arrived by its last
@@ -1262,11 +1180,12 @@ impl Boarding {
     /// likewise (T-1255), then per period the rider-seconds waited after full trains at the first
     /// stop of each of the `n - 1` stretches, and the riders arriving there, each the fuller way's
     /// (T-1926), then per period the busiest hour's load on each stretch as a share of the rated
-    /// load (`period_peaks`, T-2236: the line panel's crowding). Empty without an account.
+    /// load (`period_peaks`, T-2236: the line panel's crowding), then the line's load by hour of the day, 24 numbers
+    /// (`hour_peaks`, T-2337). Empty without an account, or before its first whole day.
     pub fn line_periods(&self, svc: &Service, l: usize, day: usize) -> Vec<f64> {
         let kind = self.kind(day);
         let Some(Some(acc)) = self.accounts[kind].get(l) else { return vec![] };
-        let Some(ls) = svc.lines.get(l) else { return vec![] };
+        let Some(ls) = svc.lines.get(l).filter(|_| acc.has_whole()) else { return vec![] };
         // T-4149: kept while its account (made once, never changed) and the loads it is measured against stand
         let key = [acc.id, ls.crush().to_bits(), ls.rated().to_bits()];
         if let Some((k, v)) = self.periods_memo.borrow().get(&(l, kind)) {
@@ -1282,19 +1201,19 @@ impl Boarding {
     /// T-4149: `line_periods` worked out, nothing kept used (`?patch=check`).
     pub fn line_periods_whole(&self, svc: &Service, l: usize, day: usize) -> Vec<f64> {
         let Some(Some(acc)) = self.accounts[self.kind(day)].get(l) else { return vec![] };
-        let Some(ls) = svc.lines.get(l) else { return vec![] };
+        let Some(ls) = svc.lines.get(l).filter(|_| acc.has_whole()) else { return vec![] };
         Self::line_periods_of(acc, ls)
     }
 
     fn line_periods_of(acc: &LineAccount, ls: &LineSvc) -> Vec<f64> {
         let mut out = Self::crowding(acc, ls).concat();
-        let n = acc.runs[0].n;
+        let n = acc.typical()[0].n;
         let mut stretch_here = vec![0.0f64; PERIODS * n.saturating_sub(1)];
         let mut stretch_came = vec![0.0f64; PERIODS * n.saturating_sub(1)];
         let mut at = vec![0.0f64; PERIODS * n];
         // T-1255: per period and stop, the riders arriving there, both directions
         let mut came = vec![0.0f64; PERIODS * n];
-        for (r, ra) in acc.runs.iter().enumerate() {
+        for (r, ra) in acc.typical().iter().enumerate() {
             if ra.n == n {
                 for k in 0..n {
                     let s = if r == 0 { k } else { n - 1 - k };
@@ -1303,7 +1222,7 @@ impl Boarding {
                     }
                 }
             }
-            let m = ra.deps.len();
+            let m = ra.trains.deps.len();
             if ra.n != n {
                 continue;
             }
@@ -1343,6 +1262,7 @@ impl Boarding {
         out.extend(stretch_here);
         out.extend(stretch_came);
         out.extend(Self::period_peaks(acc, ls));
+        out.extend(Self::hour_peaks(acc, ls));
         out
     }
 
@@ -1350,7 +1270,8 @@ impl Boarding {
     /// arriving at the line's platforms, riders a full train left behind, rider-seconds spent
     /// waiting for a later train after a full one (each left behind waits the gap to the next
     /// departure; T-1255: each rider who went another way counts `WAIT_FOR_ROOM_S`), and
-    /// rider-seconds aboard (T-491: the ride the wait is weighed against); then the waiting
+    /// each trip's riders aboard averaged over the distance between its stops, summed over the trips
+    /// (T-5572: the line panel's Average load); then the waiting
     /// rider-seconds and the riders arriving each times the km they ride (`ride_km`), so the app
     /// can weigh riders by the fare they pay (T-818); then the riders who went another way; then
     /// the waiting rider-seconds and the riders arriving at the platforms where trains come full
@@ -1358,21 +1279,23 @@ impl Boarding {
     fn crowding(acc: &LineAccount, ls: &LineSvc) -> [[f64; PERIOD_STRIDE]; PERIODS] {
         let cap = ls.crush();
         let mut out = [[0.0f64; PERIOD_STRIDE]; PERIODS];
-        for ra in &acc.runs {
-            let (n, m) = (ra.n, ra.deps.len());
+        for ra in acc.typical() {
+            let (n, m) = (ra.n, ra.trains.deps.len());
             if m == 0 {
                 continue;
             }
+            // T-5572: by the stretches' km, as fares and running costs go, not their minutes
+            let seg_m = &ra.seg_m;
+            let trip_m: f64 = seg_m.iter().sum();
             for j in 0..m {
-                let p = &mut out[period_at(ra.deps[j])];
+                let p = &mut out[period_at(ra.trains.deps[j])];
                 p[0] += 1.0;
                 let load = &ra.load[j * n..(j + 1) * n];
                 if load.iter().any(|&v| v as f64 >= cap - 0.5) {
                     p[1] += 1.0;
                 }
-                let sd = &ra.stop_dep_of(j);
-                for k in 0..n.saturating_sub(1).min(sd.len().saturating_sub(1)) {
-                    p[5] += load[k] as f64 * (sd[k + 1] - sd[k]).max(0.0);
+                if trip_m > 0.0 {
+                    p[5] += seg_m.iter().zip(load).map(|(&d, &v)| d * v as f64).sum::<f64>() / trip_m;
                 }
             }
             let km = |p: usize, k: usize| ra.ride_km.get(p * n + k).copied().unwrap_or(0.0);
@@ -1434,6 +1357,7 @@ impl Boarding {
         use std::mem::size_of;
         let v = |c: usize, s: usize| c * s;
         let mut seen = std::collections::HashSet::new();
+        let mut trains_seen = std::collections::HashSet::new();
         let mut out: Vec<(&'static str, usize)> = vec![];
         let mut add = |k: &'static str, b: usize| match out.iter_mut().find(|x| x.0 == k) {
             Some(x) => x.1 += b,
@@ -1446,13 +1370,17 @@ impl Boarding {
             }
             add("accounts", v(self.accounts[d].capacity(), size_of::<Option<LineAccount>>()));
             for acc in self.accounts[d].iter().flatten() {
-                for ra in &acc.runs {
-                    add("deps, levels, stop_dep", v(ra.deps.capacity(), 8) + 2 * ra.levels.capacity() + ra.stop_dep.iter().map(|x| x.capacity() * 8).sum::<usize>());
+                let beside = acc.whole.iter().filter(|w| !Arc::ptr_eq(w, &acc.runs));
+                for ra in acc.runs.iter().chain(beside.flat_map(|w| w.iter())) {
+                    let t = &ra.trains;
+                    if trains_seen.insert(Arc::as_ptr(t)) {
+                        add("deps, levels, stop_dep", size_of::<RunTrains>() + v(t.deps.capacity(), 8) + 2 * t.levels.capacity() + v(t.stop_dep.capacity(), size_of::<Vec<f64>>()) + t.stop_dep.iter().map(|x| x.capacity() * 8).sum::<usize>());
+                        add("order, dep0", t.order.heap_bytes() + v(t.dep0.capacity(), 8));
+                    }
                     add("load", v(ra.load.capacity(), 4));
                     add("queues", ra.queues.heap_bytes());
-                    add("order, dep0", ra.order.heap_bytes() + v(ra.dep0.capacity(), 8));
                     add("left_h, wait_h, hour_load", v(ra.left_h.capacity() + ra.wait_h.capacity() + ra.hour_load.capacity(), 4));
-                    add("stop_open, ride_km", v(ra.stop_open.capacity() + ra.ride_km.capacity(), 8));
+                    add("stop_open, ride_km, seg_m", v(ra.stop_open.capacity() + ra.ride_km.capacity() + ra.seg_m.capacity(), 8));
                     add("arrivals", v(ra.arrivals.capacity(), size_of::<Arrivals>()));
                     for a in &ra.arrivals {
                         if let Some(x) = &a.masked {
@@ -1491,35 +1419,35 @@ impl Boarding {
     }
 }
 
-pub const QUEUE_STRIDE: usize = 12;
+pub const QUEUE_STRIDE: usize = 13;
 /// Numbers per period in `Boarding::line_periods` (T-491).
 pub const PERIOD_STRIDE: usize = 11;
 
 impl RunAccount {
     /// Departure `j`'s times leaving each stop, from its start (its variant's, T-3346 stage 2).
     pub fn stop_dep_of(&self, j: usize) -> &[f64] {
-        self.stop_dep.get(self.levels[j] as usize * PROFILE_VARS + self.vars.get(j).copied().unwrap_or(0) as usize).map_or(&[], |v| &v[..])
+        self.trains.stop_dep.get(self.trains.levels[j] as usize * PROFILE_VARS + self.trains.vars.get(j).copied().unwrap_or(0) as usize).map_or(&[], |v| &v[..])
     }
 
     /// The time of day departure `j` leaves stop `k` (the same sum `simulate_carry` orders by).
     #[inline]
     pub fn leaves(&self, j: usize, k: usize) -> f64 {
-        day_rem(self.dep0[j] + self.stop_dep_of(j).get(k).copied().unwrap_or(0.0))
+        day_rem(self.trains.dep0[j] + self.stop_dep_of(j).get(k).copied().unwrap_or(0.0))
     }
 
     /// Stop `k`'s departures in the order they leave it in a day.
     pub fn stop_times(&self, k: usize) -> StopTimes<'_> {
-        let m = self.deps.len();
-        StopTimes { ra: self, k, ord: self.order.slice(k * m, (k + 1) * m) }
+        let m = self.trains.deps.len();
+        StopTimes { ra: self, k, ord: self.trains.order.slice(k * m, (k + 1) * m) }
     }
 
     /// The account's index of a trip leaving its first stop at game time `dep` (any day).
     pub fn find(&self, dep: f64) -> Option<usize> {
         let rel = dep.rem_euclid(DAY);
-        let j = self.deps.partition_point(|&d| d < rel);
+        let j = self.trains.deps.partition_point(|&d| d < rel);
         let mut best: Option<(usize, f64)> = None;
         for c in [j.wrapping_sub(1), j] {
-            if let Some(&d) = self.deps.get(c) {
+            if let Some(&d) = self.trains.deps.get(c) {
                 let e = (d - rel).abs();
                 if e < 0.5 && best.map_or(true, |b| e < b.1) {
                     best = Some((c, e));
@@ -1532,12 +1460,12 @@ impl RunAccount {
     /// T-2236: per stretch and hour of the day (`k * 24 + h`), the mean riders aboard the trains
     /// leaving its first stop in that hour, 0 with none.
     pub fn hour_loads(&self) -> Vec<f32> {
-        let (n, m) = (self.n, self.deps.len());
+        let (n, m) = (self.n, self.trains.deps.len());
         let s = n.saturating_sub(1);
         let (mut sum, mut trains) = (vec![0.0f64; s * 24], vec![0u32; s * 24]);
         for k in 0..s {
             for i in 0..m {
-                let Some(j) = self.order.try_get(k * m + i) else { continue };
+                let Some(j) = self.trains.order.try_get(k * m + i) else { continue };
                 let t = self.leaves(j as usize, k);
                 let h = ((t.rem_euclid(DAY) / 3600.0) as usize).min(23);
                 sum[k * 24 + h] += self.load.get(j as usize * n + k).copied().unwrap_or(0.0) as f64;
@@ -1593,18 +1521,21 @@ fn alight_shares(lr: &LineRiders, r: usize, wrap: bool) -> Vec<f64> {
 /// Per period and stop (`p * n + k`), the km a rider boarding there rides on average (T-818): each
 /// stop lets off its share of whoever is aboard, as `simulate` does, so a boarder rides on past
 /// stop j with the chance `1 - alpha` of every stop before it.
-fn ride_km(alpha: &[f64], stop_s: &[f64], n: usize) -> Vec<f64> {
+fn ride_km(alpha: &[f64], seg_m: &[f64], n: usize) -> Vec<f64> {
     let mut out = vec![0.0; PERIODS * n];
-    if stop_s.len() < n {
-        return out;
-    }
     for p in 0..PERIODS {
         for k in (0..n.saturating_sub(1)).rev() {
             let on = if k + 2 < n { (1.0 - alpha[p * n + k + 1]) * out[p * n + k + 1] } else { 0.0 };
-            out[p * n + k] = (stop_s[k + 1] - stop_s[k]).max(0.0) / 1000.0 + on;
+            out[p * n + k] = seg_m[k] / 1000.0 + on;
         }
     }
     out
+}
+
+/// `RunAccount::seg_m`: the metres of each of the `n - 1` stretches along the run's `stop_s`, all 0
+/// when it has fewer than `n` stops.
+fn seg_m(stop_s: &[f64], n: usize) -> Vec<f64> {
+    (0..n.saturating_sub(1)).map(|k| if stop_s.len() < n { 0.0 } else { (stop_s[k + 1] - stop_s[k]).max(0.0) }).collect()
 }
 
 /// The account's day starts at this hour, when platforms are usually empty.
@@ -1624,7 +1555,7 @@ pub const BUSY_PLATFORM_S: f64 = 60.0;
 /// still waiting when the day ended (then the warm run is the right one).
 #[allow(clippy::too_many_arguments)]
 pub fn simulate(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRiders, peak: &[f64; PERIODS], warm: bool) -> RunAccount {
-    simulate_with(net, svc, l, r, lr, peak, warm, line_masks(net, svc, l, r).as_deref(), None)
+    simulate_with(net, svc, l, r, lr, peak, warm, line_masks(net, svc, l, r).as_deref(), None, svc.eras_of(l))
 }
 
 /// Per stop of run `r` (in its travel order), when riders arrive by the tolerance (T-842b): by
@@ -1632,20 +1563,21 @@ pub fn simulate(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRider
 pub type RunMasks = Option<Vec<Arc<Mask>>>;
 pub fn line_masks(net: &Network, svc: &Service, l: usize, r: usize) -> RunMasks {
     let ls = &svc.lines[l];
-    let deps = span::stop_deps(ls, &svc.lattice(net, l)?, r);
+    let deps = span::stop_deps(ls, &svc.lattice(net, l)?, &svc.moves_of(l), r);
     Some(deps.iter().map(|d| Arc::new(span::stop_mask(d))).collect())
 }
 
-/// `simulate` with each stop's arrival mask (`line_masks`), and the trains of kind of day `row` when
-/// given (`Service::run_deps_as`), else the line's calendar's.
+/// `simulate` with each stop's arrival mask (`line_masks`), the trains of kind of day `row` when
+/// given (`Service::run_deps_as`), else the line's calendar's, over `eras`: the line's own, whose old trains the day then
+/// holds, or none for its service as it stands.
 #[allow(clippy::too_many_arguments)]
-pub fn simulate_with(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRiders, peak: &[f64; PERIODS], warm: bool, masks: Option<&[Arc<Mask>]>, row: Option<usize>) -> RunAccount {
+pub fn simulate_with(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRiders, peak: &[f64; PERIODS], warm: bool, masks: Option<&[Arc<Mask>]>, row: Option<usize>, eras: &[Era]) -> RunAccount {
     // T-798: on a circle the riders still aboard at the last stop ride on round: a second pass
     // queues them at the first stop when their train arrives there, ahead of later arrivals
     let wrap = svc.lines[l].kind == crate::track::net::LoopKind::Circle;
     let masks = masks.filter(|m| m.len() == lr.n);
     let mut through = vec![];
-    let mut acc = simulate_carry(net, svc, l, r, lr, peak, warm, wrap, masks, row, &[], &mut through);
+    let mut acc = simulate_carry(net, svc, l, r, lr, peak, warm, wrap, masks, row, eras, &[], &mut through);
     if wrap && !through.is_empty() {
         through.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut sum = 0.0;
@@ -1653,7 +1585,7 @@ pub fn simulate_with(net: &Network, svc: &Service, l: usize, r: usize, lr: &Line
             sum += x.1;
             x.1 = sum;
         }
-        acc = simulate_carry(net, svc, l, r, lr, peak, warm, wrap, masks, row, &through, &mut vec![]);
+        acc = simulate_carry(net, svc, l, r, lr, peak, warm, wrap, masks, row, eras, &through, &mut vec![]);
     }
     acc.hour_load = acc.hour_loads();
     acc
@@ -1670,17 +1602,17 @@ impl Cum<'_> {
 /// `simulate`, with `carry_in` (time, riders so far, in time order) joining the first stop's queue,
 /// and on a circle (`wrap`) the riders staying aboard at the last stop pushed to `carry_out`.
 #[allow(clippy::too_many_arguments)]
-fn simulate_carry(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRiders, peak: &[f64; PERIODS], warm: bool, wrap: bool, masks: Option<&[Arc<Mask>]>, row: Option<usize>, carry_in: &[(f64, f64)], carry_out: &mut Vec<(f64, f64)>) -> RunAccount {
+fn simulate_carry(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRiders, peak: &[f64; PERIODS], warm: bool, wrap: bool, masks: Option<&[Arc<Mask>]>, row: Option<usize>, eras: &[Era], carry_in: &[(f64, f64)], carry_out: &mut Vec<(f64, f64)>) -> RunAccount {
     let ls = &svc.lines[l];
     let n = lr.n;
     let cap = ls.crush();
-    let t0 = svc.account_start(l, START_HOUR);
+    let t0 = svc.account_start(l, eras, START_HOUR);
     let from = if warm { t0 - DAY } else { t0 };
     let mut trips: Vec<Trip> = vec![];
-    svc.run_deps_as(net, l, r, from, t0 + DAY, row, &mut trips);
+    svc.run_deps_over(net, l, r, from, t0 + DAY, row, eras, &mut trips);
     // T-680: a change from a pattern with no trains is when the line's trains started; nobody
     // waited for them before it
-    let open = svc.eras_of(l).iter().rev().find(|e| e.lat.tph.iter().all(|&t| t <= 0.0)).map(|e| e.until).filter(|&u| u > t0);
+    let open = eras.iter().rev().find(|e| e.lat.tph.iter().all(|&t| t <= 0.0)).map(|e| e.until).filter(|&u| u > t0);
     let open = open.map_or(f64::NEG_INFINITY, |u| u + ls.shift);
     // T-309: from here on, times are the line's local time (its periods, hours and days)
     let t0 = t0 + ls.shift;
@@ -1704,7 +1636,8 @@ fn simulate_carry(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRid
         })
         .collect();
     let alpha = alight_shares(lr, r, wrap);
-    let ride_km = ride_km(&alpha, &ls.runs[r].stop_s, n);
+    let seg_m = seg_m(&ls.runs[r].stop_s, n);
+    let ride_km = ride_km(&alpha, &seg_m, n);
     let time = |i: usize, k: usize| trips[i].dep + stop_dep(&trips[i]).get(k).copied().unwrap_or(0.0);
     // the last day's trips are the account, by time of day
     let kept = |i: usize| trips[i].dep >= t0;
@@ -1715,16 +1648,19 @@ fn simulate_carry(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRid
         slot[i] = j as u32;
     }
     let mk = keep.len();
-    let mut acc = RunAccount {
-        n,
+    let mut trains = RunTrains {
         deps: keep.iter().map(|&i| trips[i].dep.rem_euclid(DAY)).collect(),
         levels: keep.iter().map(|&i| trips[i].level).collect(),
         vars: keep.iter().map(|&i| trips[i].var).collect(),
         stop_dep: (0..SLOTS * PROFILE_VARS).map(|x| { let (lev, v) = (x / PROFILE_VARS, x % PROFILE_VARS); if v == 0 || v <= ls.runs[r].vars[lev].len() { ls.prof_of(r, lev, v as u8).dep.clone() } else { vec![] } }).collect(),
-        load: vec![0.0; mk * n],
-        queues: Queues::default(),
         order: TripOrder::zeros(mk * n, mk),
         dep0: keep.iter().map(|&i| trips[i].dep).collect(),
+    };
+    let mut acc = RunAccount {
+        n,
+        trains: Arc::default(),
+        load: vec![0.0; mk * n],
+        queues: Queues::default(),
         left_h: vec![0.0; n * 24],
         wait_h: vec![0.0; n * 24],
         arrivals: vec![],
@@ -1736,6 +1672,7 @@ fn simulate_carry(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRid
         open,
         stop_open: vec![f64::NEG_INFINITY; n],
         ride_km,
+        seg_m,
         hour_load: vec![],
     };
     let (mut q_kept, mut gone_kept, mut left_kept) = (vec![0.0f32; mk * n], vec![0.0f32; mk * n], vec![0.0f32; mk * n]);
@@ -1851,14 +1788,17 @@ fn simulate_carry(net: &Network, svc: &Service, l: usize, r: usize, lr: &LineRid
         let mut day: Vec<(f64, u32)> = order.iter().filter(|&&i| kept(i)).map(|&i| (time(i, k).rem_euclid(DAY), slot[i])).collect();
         day.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (j, (_, s)) in day.into_iter().enumerate() {
-            acc.order.set(k * mk + j, s);
+            trains.order.set(k * mk + j, s);
         }
     }
     acc.arrivals = arrivals;
     acc.queues = Queues::new(&q_kept, &gone_kept, &left_kept);
+    acc.trains = Arc::new(trains);
     acc
 }
 
 mod day;
+mod hour;
+mod typical;
 #[cfg(test)]
 mod tests;

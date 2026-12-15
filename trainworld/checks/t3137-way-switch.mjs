@@ -4,7 +4,7 @@
 // From the maps root, on a Vite of your own (node trainworld/checks/dev-nowatch.mjs 6203):
 //   node trainworld/checks/t3137-way-switch.mjs [dev url]
 import { join } from 'node:path';
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 
 const BASE = process.argv.slice(2).find((a) => /^https?:/.test(a)) ?? 'http://localhost:6203/';
 let fail = 0;
@@ -20,7 +20,7 @@ collectErrors(page, errors);
 const shot = (name) => page.screenshot({ path: join(ARTIFACTS, `t3137-way-${name}.png`) });
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
   await page.evaluate(([c]) => {
     const tw = window.tw, o = tw.lngLatToPack(c[0], c[1]);
@@ -28,12 +28,12 @@ try {
   }, [RC]);
   const stub = await page.evaluate(async () => {
     const tw = window.tw, cl = tw.client, { P } = window.__w;
-    await cl.edit({ op: 'route', from: { kind: 'free', ...P(-3000, 0), level: 0 }, to: { kind: 'free', ...P(3000, 0), level: 0 }, pis: [], single: false });
+    await cl.edit({ op: 'route', from: { kind: 'free', ...P(-3000, 0), level: 0 }, to: { kind: 'free', ...P(3000, 0), level: 0 }, pis: [], tracks: 2 });
     await new Promise((d) => setTimeout(d, 600));
     const w0 = tw.world.value, y0 = P(0, 0).y, X = P(-900, 0).x;
     const main = w0.edges.find((e) => { const a = w0.nodes.get(e.a), b = w0.nodes.get(e.b); return e.tracks === 2 && Math.abs(a.y - y0) < 1 && Math.abs(b.y - y0) < 1 && Math.min(a.x, b.x) < X && X < Math.max(a.x, b.x); })?.id;
     const before = new Set(w0.edges.map((e) => e.id)), j = P(-900, 2);
-    const r = await cl.edit({ op: 'route', from: { kind: 'edge', edge: main, ...P(-900, 0) }, to: { kind: 'free', ...P(-600, 250), level: 0 }, pis: [], single: true, design: 60, join: [j.x, j.y, null, null] });
+    const r = await cl.edit({ op: 'route', from: { kind: 'edge', edge: main, ...P(-900, 0) }, to: { kind: 'free', ...P(-600, 250), level: 0 }, pis: [], tracks: 1, design: 60, join: [j.x, j.y, null, null] });
     await new Promise((d) => setTimeout(d, 800));
     const s = tw.world.value.edges.find((e) => e.tracks === 1 && !before.has(e.id));
     return { ok: r.ok, id: s?.id, a: s?.a };

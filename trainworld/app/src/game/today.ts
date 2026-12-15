@@ -10,7 +10,7 @@ import { t } from "../i18n";
 import { computed, signal } from "@preact/signals";
 import { useEffect } from "preact/hooks";
 import { clock, lineSeconds } from "./clock";
-import { linesById, stationsById, world } from "./world";
+import { stationsById, world } from "./world";
 import { queryClock } from "../workers/clockClient";
 import { accountVersion, type CrowdedStretch } from "./boarding";
 import { demandView } from "./demand";
@@ -19,9 +19,10 @@ import { moneyState } from "./money";
 import { lineRunFactor } from "./regionMoney";
 import { clockTime, trainKind } from "./format";
 import { boatOf, boatRunKm } from "./boats";
-import { hourSpan, PERIODS, periodAt } from "./periods";
-import { crowdColour, rgb } from "./palette";
-import { tipEnds, tipStrip } from "../ui/tip";
+import { busRunKm, busSizeOf } from "./buses";
+import { hourSpan, hourText, PERIODS, periodAt } from "./periods";
+import { CROWD_STOPS, crowdColour, crowdRgb } from "./palette";
+import { tipBars, tipEnds, tipStrip } from "../ui/tip";
 import { holidayOn, kindIn, lineCountry } from "./holidays";
 import type { Demand, LineInput, LineStats } from "./types";
 import type { Vehicle } from "./vehicle";
@@ -40,12 +41,17 @@ export interface LineToday {
   fullTrains: number;
   trains: number;
   leftBehind: number;
+  /** T-4232: the riders who came to the line's stops, those turned away and left behind included, each once (what "left of
+   * wanted" is out of: boarded plus left behind counts a rider who boards a later vehicle twice) */
+  came: number;
   /** T-472: trains in service now, and how many of them are packed full somewhere on their trip */
   trainsNow: number;
   fullNow: number;
   /** T-2236: the period now on today's kind of day: the busiest hour's load on the line's fullest
    * stretch as a share of the rated load (`period_peaks` in boarding.rs) */
   crowdLoad: number;
+  /** T-3335: boardings per station id when a quad share stops at other stations than the line's own */
+  byStation?: Map<string, number>;
 }
 
 /** T-2236: grades of a load as a share of the rated load (`CROWD_STOPS`): 0 within it, 1 past 100%
@@ -67,13 +73,16 @@ export const peakLoadText = (c: CrowdedStretch) => t("today.peakAt", { load: loa
 /** Numbers per period in `TrackApi.line_periods` (`PERIOD_STRIDE` in boarding.rs). */
 export const PERIOD_STRIDE = 11;
 
+/** T-2337: the line's load by hour of the day ends a line's `line_periods` numbers (`hour_peaks` in boarding.rs). */
+export const HOURS = 24;
+
 /** Where the busiest hour's load per period and stretch starts in a line's `line_periods` numbers
- * `v` (T-2236, `period_peaks` in boarding.rs: `p * (stops - 1) + k`), whole or as the clock
- * worker's `linesPeriods` cuts it (the per-period block and the loads), or -1 where `v` has none (a
- * line of one stop, an older WASM build). */
+ * `v` (T-2236, `period_peaks` in boarding.rs: `p * (stops - 1) + k`; the line's load by hour follows them),
+ * whole or as the clock worker's `linesPeriods` cuts it (the per-period block, the loads and the hours),
+ * or -1 where `v` has none (a line of one stop, an older WASM build). */
 function peaksAt(v: ArrayLike<number>, stops: number): number {
   const s = stops - 1, n = PERIODS.length;
-  return s >= 1 && (v.length === n * (PERIOD_STRIDE + 2 * stops + 3 * s) || v.length === n * (PERIOD_STRIDE + s)) ? v.length - n * s : -1;
+  return s >= 1 && (v.length === n * (PERIOD_STRIDE + 2 * stops + 3 * s) + HOURS || v.length === n * (PERIOD_STRIDE + s) + HOURS) ? v.length - HOURS - n * s : -1;
 }
 
 /** T-2279, T-3476: a line's load from its stretches' loads (shares of the rated load): their straight
@@ -105,10 +114,18 @@ function skewedLoad(per: ArrayLike<number>): number {
  * blue each, every stretch counting the same since the bar draws them equal) and 30% (`CROWD_SKEW`) the
  * colour of the skewed load, `skewedLoad`. */
 export function stretchColour(per: ArrayLike<number>): string {
-  const sum = [0, 0, 0], sk = rgb(crowdColour(skewedLoad(per)));
-  for (let k = 0; k < per.length; k++) rgb(crowdColour(per[k])).forEach((c, i) => (sum[i] += c));
-  return "#" + sum.map((c, i) => Math.round((1 - CROWD_SKEW) * c / Math.max(1, per.length) + CROWD_SKEW * sk[i]).toString(16).padStart(2, "0")).join("");
+  const sum = SUM_RGB, sk = SKEW_RGB, one = ONE_RGB;
+  sum[0] = sum[1] = sum[2] = 0;
+  crowdRgb(skewedLoad(per), sk);
+  for (let k = 0; k < per.length; k++) {
+    crowdRgb(per[k], one);
+    sum[0] += one[0]; sum[1] += one[1]; sum[2] += one[2];
+  }
+  let out = "#";
+  for (let i = 0; i < 3; i++) out += Math.round((1 - CROWD_SKEW) * sum[i] / Math.max(1, per.length) + CROWD_SKEW * sk[i]).toString(16).padStart(2, "0");
+  return out;
 }
+const SUM_RGB = [0, 0, 0], SKEW_RGB = [0, 0, 0], ONE_RGB = [0, 0, 0];
 
 /** T-2279: the Lines list's trains cell's load in period `p` from a line's `line_periods` numbers
  * (`stretchLoad` over each stretch's busiest hour then); null where `v` has no loads. */
@@ -154,9 +171,30 @@ export function crowdIn(v: ArrayLike<number>, periods: readonly number[], stops:
   const tip = `${t("today.peak", { load: loadText(peak) })}\n${tipStrip((flip ? per.slice().reverse() : per).map(crowdColour), true)}`
     + (ends ? `
 ${flip ? tipEnds(ends[1], ends[0]) : tipEnds(ends[0], ends[1])}` : "")
+    + hourPlot(v, periods)
     + (lines.length > 1 ? lines.map((x) => `\n${x}`).join("") : "")
     + (short ? "\n" + t("today.shortStretch", { vehicle }) : "");
   return { fill: stretchColour(per), peak, tip };
+}
+
+/** T-5406: a schedule row's dot. A row that runs vehicles (`runs`) always has one: its crowding (`crowdIn`) once the
+ * line's figures `v` count departures in its periods, else "waiting" (grey in the same place) while figures are still
+ * to come (`coming`); a row that runs none has none. `v`: null while the line has no figures. */
+export function rowDot(runs: boolean, coming: boolean, v: ArrayLike<number> | null, periods: readonly number[], stops: number, flip = false, ends?: readonly [string, string], vehicle: Vehicle = "train"): { fill: string; peak: number; tip: string } | "waiting" | null {
+  if (!runs) return null;
+  return (v && crowdIn(v, periods, stops, flip, ends, vehicle)) || (coming ? "waiting" : null);
+}
+
+/** T-2337: the hover's plot of the line's load by hour of the day (the last `HOURS` of `v`), the hours of `periods`
+ * bright and the rest faded, a dashed line at the rated load; the bars reach crush's 150%. */
+function hourPlot(v: ArrayLike<number>, periods: readonly number[]): string {
+  const full = CROWD_STOPS[CROWD_STOPS.length - 1][0], at = v.length - HOURS;
+  const cells = Array.from({ length: HOURS }, (_, h) => ({
+    h: v[at + h] / full,
+    colour: crowdColour(v[at + h]),
+    dim: !periods.some((i) => h >= PERIODS[i].from && h < PERIODS[i].to),
+  }));
+  return `\n${t("today.byHour")}\n${tipBars(cells, 1 / full)}\n${tipEnds(hourText(0), hourText(HOURS))}`;
 }
 
 /** T-2772: the names of a line's first and last station, for the ends of `crowdLevel`'s bar; undefined when unknown */
@@ -198,21 +236,15 @@ export function runningToday(l: LineInput, st: LineStats): number {
   for (let h = Math.floor(t0); h < t; h++) {
     const p = periodAt(h * 3600);
     // T-1464: a bus line's buses cost a bus-km each
-    const perKm = st.bus?.ferry ? boatRunKm(m, boatOf(st.bus)) : st.bus ? m.runCostBusKm : k.runCostTrainKm + cars * k.runCostCarKm;
+    const perKm = st.bus?.ferry ? boatRunKm(m, boatOf(st.bus)) : st.bus ? busRunKm(m, busSizeOf(st.bus)) : k.runCostTrainKm + cars * k.runCostCarKm;
     cost += tph[p] * (st.oneWay ? 1 : 2) * st.km * perKm * m.economy *(Math.min(h + 1, t) - Math.max(h, t0));
   }
-  // T-2669: at its countries' prices, as the clock worker drains it
-  return cost * lineRunFactor(l.num) + twinsToo(st, runningToday);
+  // T-2669: at its countries' prices, as the clock worker drains it (l.tphP / todayService already sum shares, T-5002)
+  return cost * lineRunFactor(l.num);
 }
 
-/** T-3333: a line run on both pairs adds its hidden twin's figure (`today` has the two folded, `foldTwins`). */
-function twinsToo(st: LineStats, f: (l: LineInput, st: LineStats) => number): number {
-  const w = world.peek(), tl = st.twin && w ? linesById(w).get(st.twin) : undefined, ts = tl && w!.lineStats[tl.id];
-  return tl && ts ? f(tl, ts) : 0;
-}
-
-/** A line's share of upkeep a day, US$, its hidden twin's added in (T-3333). */
-export const upkeepToday = (_l: LineInput, st: LineStats): number => st.upkeep + twinsToo(st, (_, s) => s.upkeep);
+/** A line's share of upkeep a day, US$: a line run on parallel tracks has its shares' in (the sim adds it). */
+export const upkeepToday = (_l: LineInput, st: LineStats): number => st.upkeep;
 
 /** T-2536: whether a line's profit has been worked out: it runs trains (or buses, boats) and a demand
  * result with an entry for it has landed. Before that its figures are only the upkeep. */
@@ -275,28 +307,33 @@ export function readToday(d: Float64Array): Map<string, LineToday> {
     const id = d[i], n = d[i + 1], nSpans = d[i + 6];
     const stops = Array.from(d.subarray(i + 7 + 2 * nSpans, i + 7 + 2 * nSpans + n));
     const e = i + 7 + 2 * nSpans + n;
-    const t: LineToday = { riders: d[i + 2], fullTrains: d[i + 3], leftBehind: d[i + 4], stops, fares: 0, dayFares: 0, trainsNow: d[e], fullNow: d[e + 1], trains: d[e + 2], crowdLoad: d[e + 7] };
+    const t: LineToday = { riders: d[i + 2], fullTrains: d[i + 3], leftBehind: d[i + 4], came: d[e + 6], stops, fares: 0, dayFares: 0, trainsNow: d[e], fullNow: d[e + 1], trains: d[e + 2], crowdLoad: d[e + 7] };
     at.push({ id: String(id), t });
     i = e + 8;
   }
   at.forEach((a, k) => { a.t.fares = (d[i + k] ?? 0) * 1e6; a.t.dayFares = (d[i + count + k] ?? 0) * 1e6; out.set(a.id, a.t); });
+  let j = i + 2 * count;
+  if (j < d.length) {
+    const nBy = d[j++];
+    for (let k = 0; k < nBy && j + 1 < d.length; k++) {
+      const id = String(d[j++]), m = d[j++];
+      const map = new Map<string, number>();
+      for (let q = 0; q < m && j + 1 < d.length; q++) map.set(String(d[j++]), d[j++]);
+      const line = out.get(id);
+      if (line) line.byStation = map;
+    }
+  }
   return out;
 }
 
-/** T-3333: a line run on both pairs counts its hidden twin's riders, trains and fares as its own: the
- * twin's stop k is the station beside the line's stop k. The twins' entries go. */
-export function foldTwins(days: Map<string, LineToday>, twins: ReadonlyMap<string, string>) {
-  for (const [t, p] of twins) {
-    const a = days.get(p), b = days.get(t);
-    if (b) {
-      days.delete(t);
-      days.set(p, a ? {
-        riders: a.riders + b.riders, stops: a.stops.map((x, k) => x + (b.stops[k] ?? 0)), fares: a.fares + b.fares, dayFares: a.dayFares + b.dayFares,
-        fullTrains: a.fullTrains + b.fullTrains, trains: a.trains + b.trains, leftBehind: a.leftBehind + b.leftBehind, trainsNow: a.trainsNow + b.trainsNow, fullNow: a.fullNow + b.fullNow,
-        crowdLoad: Math.max(a.crowdLoad, b.crowdLoad),
-      } : b);
-    }
-  }
+/** Boardings onto line `l` at station `station` in the past 24 hours: from `d.byStation` when a quad share
+ * stops at other stations than `l`'s own (T-3335), else `l`'s own stops at `station`. */
+export function lineBoardingsAt(l: LineInput, d: LineToday | undefined, station: string): number {
+  if (!d) return 0;
+  if (d.byStation) return d.byStation.get(station) ?? 0;
+  let s = 0;
+  for (let k = 0; k < l.stops.length; k++) if (l.stops[k] === station) s += d.stops[k] ?? 0;
+  return s;
 }
 
 /** Boardings in the past 24 hours per station id (stations with a counted line), summed once per answer. */
@@ -306,7 +343,12 @@ export const stationsToday = computed(() => {
   if (!w) return out;
   for (const l of w.save.lines) {
     const d = t.get(l.id);
-    if (d) l.stops.forEach((s, k) => out.set(s, (out.get(s) ?? 0) + (d.stops[k] ?? 0)));
+    if (!d) continue;
+    if (d.byStation) {
+      for (const [s, n] of d.byStation) out.set(s, (out.get(s) ?? 0) + n);
+    } else {
+      l.stops.forEach((s, k) => out.set(s, (out.get(s) ?? 0) + (d.stops[k] ?? 0)));
+    }
   }
   return out;
 });
@@ -337,7 +379,6 @@ function ask(force = false, soon = force) {
     const w = world.peek();
     readFor = new Map((w?.save.lines ?? []).map((l) => [l.id, l.stops]));
     const next = readToday(d), prev = today.peek();
-    if (w?.twins.size) foldTwins(next, w.twins);
     // A line's account is worked out again a while after its stops change (new riders, T-164);
     // until then its counts may be per the old stops. The ones moved to the new stops stand meanwhile.
     const pend = linesPending.peek();
@@ -353,7 +394,7 @@ function ask(force = false, soon = force) {
     // half-done answer's (a local solve reads a long line far low); the final one replaces them when it lands
     for (const [id, x] of next) {
       const s = settled.get(id);
-      if (pend.get(id) === "change" && s) next.set(id, { ...x, riders: s.riders, fullTrains: s.fullTrains, leftBehind: s.leftBehind, fares: s.fares, dayFares: s.dayFares, stops: s.stops.length === x.stops.length ? s.stops : x.stops });
+      if (pend.get(id) === "change" && s) next.set(id, { ...x, riders: s.riders, fullTrains: s.fullTrains, leftBehind: s.leftBehind, fares: s.fares, dayFares: s.dayFares, stops: s.stops.length === x.stops.length ? s.stops : x.stops, byStation: s.stops.length === x.stops.length ? s.byStation : x.byStation });
       else settled.set(id, x);
     }
     for (const id of settled.keys()) if (!next.has(id) && !pend.has(id)) settled.delete(id);

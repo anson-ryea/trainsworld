@@ -21,7 +21,7 @@ import type { LineInput, WorldView } from "../game/types";
 import { nameBeforeNoun, vehicleCars, vehicleOf } from "../game/vehicle";
 import { hasUpgrade, UPGRADE, UPGRADE_TEXT } from "../game/upgrades";
 import { display, purposeFilter, shownDayPhrase } from "../game/ui";
-import { tripAt } from "./network";
+import { tripAt } from "./networkEval";
 import type { Overlay } from "./overlay";
 import { circleColour, circleColours, circleList, stationCircles, type Circle } from "./stationCircles";
 import { factRow, lineBullet, lineBullets } from "./trackTagRows";
@@ -111,7 +111,7 @@ function waitRow(bullet: HTMLElement | null, label: string, count: string, full:
  * count red while that platform side is full (T-559). */
 function crowdLines(ov: Overlay, w: WorldView, id: string, i: number): TipLine[] {
   const r = ov.renderer, b = r.board;
-  if (!b || !r.crowdsShown) return [];
+  if (!b || !r.crowds.shown) return [];
   // zoomed out, the dot's pie (T-228, T-553): everyone waiting at it and its fullest platform
   const dot = r.dotCrowd(i);
   if (dot) {

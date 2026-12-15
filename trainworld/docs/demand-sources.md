@@ -43,7 +43,7 @@ T-700), each part of a zone counts as the zone in all of this: no merged cell sp
 every zone keeps all its parts, which the walk table's layout needs; a parent merged in two parts of
 one zone gives each its busiest child's index (T-725). A cell's land part (`part`, T-2213) counts the
 same way, so no merged cell spans two parts. The pack carries each zone's res-9 cell count (`zone_cells9`), which the sim takes as the
-zone's land. Enrichments and routes run on the res-9 pack, kept in `data/work/res9/`.
+zone's land. Enrichments and routes run on the res-9 pack, kept in `data/built/res9/`.
 
 **Jobs data is real job counts at the place of work**, not a proxy, where it exists:
 
@@ -134,7 +134,7 @@ The pipeline spreads original sector locations by the same block land-area metho
 office/headquarters commute corrections do not relocate these customer weights.
 
 Destination gravity is origin-constrained: zone attraction times exp(-distance/scale), normalized
-per origin zone, with one worldwide set of scales (T-637, `everyday::DECAY`): errands 1.0 km,
+per origin zone, with one worldwide set of scales (T-637, each row's `decay_m` in `purpose.rs`): errands 1.0 km,
 social 1.0 km, school 1.4 km, medical 2.0 km, university 3.5 km, airport 20 km, set for the share
 of short trips rather than the mean ([T-637](../notes/T-637.md)). Same-zone distance is 1.04 km.
 **Errands and social outings mix two draws** (T-1092, `everyday::CENTRAL_SHARE`,
@@ -152,16 +152,25 @@ with no budget for that purpose),
 then choose an actual destination cell by attraction weight. A cell's samples are not equal
 shares: each takes a factor uniform in 0.5-1.5, seeded from the cell's H3 index, the purpose and
 the sample's place, and the drawn samples are scaled together so the cell's total is what equal
-shares gave (T-1874). This is an approximation to
+shares gave (T-1874). **Each sample is then weighed by its own cells' distance** (T-5953): the zone
+was drawn at its centre's distance, so a sample's share is multiplied by exp(-cell distance/scale)
+over the zone pair's value, and divided by that part's (local, central) mean weight over 8 draws
+of its own (T-5984, T-6007), so the cell sends as many trips as before on average and they end nearer
+home. Draws under 500 m count in that mean, then drop, so the cut trips are lost and the kept
+destinations gain none of them (T-6031). The mean never comes from the cell's own samples, so a cell's expected trips to each
+destination are the same at any sample count: a zone opened coarse only adds noise. Airports and
+attractions are not weighed: each site keeps its own total exactly. This is an approximation to
 continuous demand, not sampled individual travellers. It is stable across networks and reloads.
 **The draw runs over the home's own pack**; the part of it that would land in a neighbouring pack
 (the same rule over both packs' zones, worked out offline) travels in the regional layer instead,
 and each zone's budget is multiplied by the share it keeps (`everyday_kept_<purpose>` per zone,
 T-1175, [zones.md](zones.md) 4a). Errands, social, school, university and medical cross; airports
 and attractions do not.
-**Everyday trips below 150 m cell-centre distance vanish entirely**, with no replacement or
-denominator contribution, including walking. The cutoff is limited by cell grain; real within-cell
-journeys are not separately represented. Existing commuting behavior stays unchanged.
+**Trips below 500 m straight line vanish entirely** (T-5980, her 12-09: "it basically just drops the
+adjacent bubbles trips"; `lengths::MIN_TRIP_KM`), with no replacement or denominator contribution, including
+walking. An everyday outing goes by its cell-centre distance; a commute by its zone pair's even
+spread (docs/demand-kernel.md 1). Real within-cell journeys are not separately represented.
+Cross-pack trips (the regional layer) are not cut.
 Local weight tapers smoothly from 1 at 40 km to 0 at 80 km; trips at 80 km or more disappear
 from this layer. Only within-pack everyday outings are generated here. The regional market's
 longer trips start at 25 km (docs/zones.md 5), so the two overlap from 25 to 80 km; the local
@@ -198,7 +207,7 @@ Each destination cell generates
 0.9 attendance outings per enrolled pupil on a typical school day. This attendance factor is
 provisional. Deterministic home samples per school cell (one per 30 attendance trips, 2 to 100, T-1874) use child weights and a 1.4 km
 distance-decay scale (T-637). Unlike customer trips, school demand is destination-constrained by
-enrollment. The same 150 m exclusion, local-distance taper and directional assignment apply.
+enrollment. The same 500 m exclusion, local-distance taper and directional assignment apply.
 
 School attendance joins bubbles, purpose/timing inspection, fares, loads and crowding as the
 model purpose School, shown to the player together with University as "School and university"
@@ -232,7 +241,7 @@ estimates; staff remain in Work. Universities in other countries need country/so
 
 **Airport ground trips (T-142, every city).** Air passengers travelling between an airport and
 their home or hotel. `pipeline/enrich_airports.py <city>` takes each airport with scheduled
-service in the pack's counties from OurAirports (global), its CY2024 boardings from the FAA
+service in the pack's counties (or, if in no zone's outline, the nearest zone of its country within 1 km, T-6245) from OurAirports (global), its CY2024 boardings from the FAA
 (national; Wikidata's patronage figure, halved, where the FAA lacks it), and sets its daily
 outings to boardings x O&D share x pack share / 366. The O&D share is the part of boardings that
 start the passenger's air journey there rather than connect (BTS DB1B Market, 2024 Q2,
@@ -243,14 +252,18 @@ military terminals left out by name; the airport's point where none is mapped). 
 trip to the terminal and one from it (a passenger leaving, a passenger arriving): boardings and
 alightings are about equal, so legs a day are twice the outings. The other end is half
 residents, a quarter jobs (business visitors) and a quarter leisure jobs (hotels, food,
-attractions), each normalised, none within 1.5 km of a terminal (its own jobs are not its
+attractions), each normalised (the demand views count the jobs and leisure jobs share, the visitors',
+with the terminal as the home end and their cell as the destination: T-4658), none within 1.5 km of a terminal (its own jobs are not its
 passengers' ends), drawn with a 20 km exponential decay and normalised per airport, so each
-airport keeps its total before the 150 m exclusion and the 40-80 km taper (an airport over 10M
+airport keeps its total before the 500 m exclusion and the 40-80 km taper (an airport over 10M
 O&D passengers a year has a longer decay and reach, up to 60 km and 150 km: docs/demand-worldwide.md
 "Big airports reach farther"). Two stratified
 destination samples a home cell, not sixteen: the destinations are a handful of airports, and
 each sample costs the same at opening. Airport staff are commuters already (LODES) and are not
-counted again. Connecting passengers are not modelled. In tier 0 packs (every world-run zone) the
+counted again. In a US pack the jobs of the census blocks holding an airport's point or terminals (at most its staff,
+800 a million passengers both ways) go to its terminal cells by footprint, the cells its trips use, instead of
+over the block's land (T-1933, `pipeline/airport_jobs.py`, in `build_city.py` before the spread); tier 0's jobs proxy gets
+staff put on the airport (docs/demand-worldwide.md "Airport staff"). Connecting passengers are not modelled. In tier 0 packs (every world-run zone) the
 people outside the pack reach the airport across the zone line through `cross_everyday` (T-2896,
 docs/zones.md 4a); the hand-built US and Ontario packs do not send theirs yet (Springfield to
 Bradley, Washington to BWI). Figures outside the US and Ontario: docs/demand-worldwide.md
@@ -293,7 +306,17 @@ views^0.5; times 5 in mainland China and 2.5 in South Korea, where Wikipedia is 
 not for an observation tower, a Ferris wheel or an opera house (T-1935, T-2666); at most 25M. A presidential palace or headquarters counts only with a figure. Kept from
 100,000. One that lies in another (location or part of, within 500 m) or within 100 m of
 a larger one is left to the larger, and a few the build names (passers-by, a resort beside its own
-parks) are left out. About 13,300 worldwide. At a pack's opening the demand worker hands its
+parks) are left out. About 13,300 from Wikidata worldwide.
+Plus places OpenStreetMap has and Wikidata lacks (T-2667, `pipeline/attractions_osm.py`, rows with a negative id and source 2):
+each shipped pack's Geofabrik extract is read once for a named `tourism` attraction, museum, theme park, zoo or aquarium,
+or a named `historic` castle, fort or archaeological site (not a settlement, street, station, park, stadium, hotel, shop or office)
+within 2 km of a pack cell, with no Wikidata place within 300 m and not a Wikidata candidate by its `wikidata` tag;
+two within 100 m keep the one named in more languages. It has no article to count, so it stands for 4,000 views
+a year for each language it is named in (`name:xx` tags, 1 to 4), then shares the same residents' pool as above. It has no share of the
+tourists pool, and Wikidata's places are sized without it. Kept from 100,000: about 18,500, mostly China, India, Southeast Asia,
+Brazil and Africa. Packs with no attraction within reach: 50% to 19% of built people; Nigeria, China, India,
+Brazil, the Philippines and Vietnam reach 1 to 7 a million people (notes/T-2667.md). The 41 Japan packs and a few
+hand-built ones have no extract in the world plan and add nothing (Japan is at 1% without already). At a pack's opening the demand worker hands its
 everyday layer the attractions in its box (`EverydayApi.beside_with`); each goes to the nearest cell
 within 2 km (`ATTRACTION_REACH_M`, trip.rs; a mountain's point is its summit, a park's centre is off the
 built-up cells; T-2666), so an attraction off every cell (in water, outside the zones) draws nobody. Visits a
@@ -301,14 +324,14 @@ weekday are the year's over 365 days, set so the weekend's factors (social's, be
 back to them; each visit is an outward and a return leg. The other end is half residents and half
 leisure jobs (where visitors eat and stay), each normalised, drawn with a 14.4 km exponential decay
 (the chance halves every 10 km) and normalised per attraction, as airports are, so each keeps its
-visits before the 150 m exclusion and the 40-80 km taper; two destination samples a home cell. No
+visits before the 500 m exclusion and the 40-80 km taper; two destination samples a home cell. No
 clearance as round a terminal: with dozens of attractions in a centre it would take the centre's
 hotels out. Visits come on top of social outings, not out of them (0.1-0.5% of a city's trips).
 An attraction's staff draw no social outings (T-1932, `social_leisure` in everyday.rs): within
 1 km of it, a cell's leisure jobs above 2,000, up to one per 1,000 visitors a year, nearest cells
 first, are left out of social's leisure-jobs half (its visitors come by this purpose); the other
 uses of leisure jobs keep them.
-The attractions entry of `RATE` in everyday.rs (1.0) is the one multiplier. Measured: notes/T-263.md "Stage 2 as built".
+`ATTRACTIONS_ROW.rate` in purpose.rs (1.0) is the one multiplier. Measured: notes/T-263.md "Stage 2 as built".
 
 Unmodelled purposes are labelled explicitly. Activity chains, visitor origins and cross-pack everyday outings
 remain later work. Research: [T-138](../notes/T-138.md); implementation and checks:

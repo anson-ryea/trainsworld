@@ -2,10 +2,18 @@
 // account's hour for the renderer's crowd fills (map/renderer.ts) and the hover tags.
 
 import { platformRoom, QUEUE_STRIDE, waitingAt, type BoardHour } from "../game/boarding";
-import { lineAt, type NetworkBuffers } from "./network";
+import { lineAt } from "./networkEval";
+import type { NetworkBuffers } from "./networkTypes";
 import type { Hall } from "./buildingFloors";
+import type { GameTimeLayer } from "./rendererParts";
 
-export class PlatformCrowds {
+/** T-1640: the game seconds a platform's crowd is drawn in steps of while the camera is still */
+const CROWD_STEP_S = 5;
+
+export class PlatformCrowds implements GameTimeLayer {
+  /** whether the renderer's last draw drew the crowds (on, riders known, zoomed in to CROWD_ZOOM): the crowd hover and
+   * the still wait go by it */
+  shown = false;
   /** per station: how full its + and - side are (0-1), whether that side is full (T-219); 4 each */
   readonly crowds: Float32Array;
   /** per station, zoomed out (T-228): its dot's fullest platform side (0-1) and whether a side is
@@ -19,7 +27,7 @@ export class PlatformCrowds {
    * per station which sides have platforms (1 the + side, 2 the - side) */
   private placed: { station: Int32Array; side: Int8Array; sides: Uint8Array; board: BoardHour; net: NetworkBuffers } | null = null;
   /** T-2219: each station building's hall as last worked out, in the network's order */
-  hall: (Hall & { room: number; members: number })[] = [];
+  hall: (Omit<Hall, "spill"> & { spill: Set<number>; room: number; members: number })[] = [];
   private memberOf: { net: NetworkBuffers; of: Int32Array } | null = null;
   /** the time and hour the crowds were last worked out for */
   private at = { t: NaN, board: null as BoardHour | null };
@@ -31,6 +39,10 @@ export class PlatformCrowds {
     this.wait = new Float32Array(n * 2);
     this.dotCrowds = new Float32Array(n * 2);
     this.dotWait = new Float32Array(n);
+  }
+
+  stillWaitMs(_zoom: number, speed: number): number {
+    return this.shown ? (1000 * CROWD_STEP_S) / speed : Infinity;
   }
 
   /** Each platform's station in the station buffer, for the hour last worked out; null before one. */
@@ -63,7 +75,13 @@ export class PlatformCrowds {
     // building; a side shows red only once the hall is full too
     const bs = n.buildings ?? [];
     const memberOf = this.membersOf(n);
-    const hall = bs.map((b) => ({ id: b.id, waiting: 0, full: false, spill: new Set<number>(), room: b.room, members: b.members.length }));
+    // (the halls are kept from update to update while the buildings stay the same, emptied here)
+    const hall = this.hall.length === bs.length ? this.hall : (this.hall = bs.map((b) => ({ id: b.id, waiting: 0, full: false, spill: new Set<number>(), room: b.room, members: b.members.length })));
+    for (let k = 0; k < bs.length; k++) {
+      const h = hall[k], b = bs[k];
+      h.id = b.id; h.waiting = 0; h.full = false; h.room = b.room; h.members = b.members.length;
+      h.spill.clear();
+    }
     const sideRoom = (s: number) => (sides[s] === 3 ? platformRoom(n.stationLength?.[s] ?? 0) : 2 * platformRoom(n.stationLength?.[s] ?? 0));
     for (let s = 0; s < n.stationCount; s++) {
       const k = memberOf[s];
@@ -75,7 +93,6 @@ export class PlatformCrowds {
       }
     }
     for (const h of hall) h.full = h.waiting >= h.room;
-    this.hall = hall;
     for (let s = 0; s < n.stationCount; s++) {
       if (!sides[s]) continue;
       const room = platformRoom(n.stationLength?.[s] ?? 0), inHall = memberOf[s] >= 0, hallFull = inHall ? hall[memberOf[s]].full : true;
@@ -87,7 +104,7 @@ export class PlatformCrowds {
       } else {
         // trains on one side only (a terminal): the whole platform is theirs
         const f = Math.min(1, (w[s * 2] + w[s * 2 + 1]) / (2 * room)), bad = f >= 1 && hallFull ? 1 : 0;
-        c.set([f, f, bad, bad], s * 4);
+        c[s * 4] = f; c[s * 4 + 1] = f; c[s * 4 + 2] = bad; c[s * 4 + 3] = bad;
       }
     }
     // each dot's (T-228): its station's platforms; in a building, its fullest side against its own

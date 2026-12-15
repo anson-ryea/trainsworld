@@ -7,13 +7,13 @@
 
 import { t } from "../i18n";
 import { shareOf } from "./corridorShares";
-import { computed, signal } from "@preact/signals";
+import { computed, effect, signal, type Signal } from "@preact/signals";
 import { activeCity, CITIES, cityById, REGISTRY, viewedZone, type CityId } from "./cities";
-import { carryLoads, type StopKey } from "./carryLoads";
 import { DEMAND_DAYS, type DemandDay } from "./days";
 import type { TripLengths } from "./tripLengths";
 import type { Fares } from "./fareCurve";
-import { shownDay } from "./ui";
+import { marketOff, shownDay } from "./ui";
+import { figuresStopped } from "./figuresStopped";
 import type { PurposeFilter, PurposeKey } from "./purposes";
 import { splitOf, type ModeSplit } from "./types";
 
@@ -34,7 +34,7 @@ export interface LineDemand {
   board?: Float32Array[];
   alight?: Float32Array[];
   /** T-1255: the riders coming to each platform, laid out as `board` and at least it; those beyond
-   * it would ride if the trains had room, and a full platform turns them away */
+   * it demand's hold turned away there, this line's trains full (T-5901), and a full platform turns them away */
   arrive?: Float32Array[];
   /** per period, US$: what the fare curve adds beyond its first stretch's base and rate on the
    * trips that ride this line, by km (T-1143, T-1516, the sim's `fare_extra`); absent or 0 while the curve is a
@@ -111,24 +111,7 @@ export function lineFiguresIn(dv: DemandView | null, lineId: string, stops: numb
   return !!loads?.length && stops >= 2 && loads.every((p) => p.length === 2 * (stops - 1));
 }
 
-/** A line's riders per segment and period as the map draws them: one purpose's, or all. With
- * `now`, the line's stops as they are, and figures for other stops than those, the figures carried
- * onto `now` (T-1419, `carryLoads`) while demand solves for the edit; `key` makes a station and its
- * complex one place. */
-export function lineLoadsFor(dv: DemandView | null, lineId: string, purpose: PurposeFilter = "all", now?: readonly string[], key?: StopKey): Float32Array[] | undefined {
-  if (!dv) return undefined;
-  const d = dv.lines.get(lineId);
-  // a purpose with no riders anywhere has no entry: zeros, not "unknown"
-  const loads = purpose === "all" ? d?.loads : dv.purposes?.get(purpose)?.lines.get(lineId)?.loads ?? d?.loads.map((p) => new Float32Array(p.length));
-  if (!now || !d?.stops || !loads?.length || loads.every((p) => p.length === 2 * (now.length - 1))) return loads;
-  const id = now.join(",");
-  const had = carried.get(loads);
-  if (had?.now === id) return had.out ?? undefined;
-  const out = carryLoads(loads, d.stops, now, key);
-  carried.set(loads, { now: id, out });
-  return out ?? undefined;
-}
-const carried = new WeakMap<Float32Array[], { now: string; out: Float32Array[] | null }>();
+export { lineLoadsFor } from "./carryLoads";
 
 /** The regional layer (T-117, T-276): trips a day include the commutes between zones; each
  * corridor's trips and rail are both parts together, `commutes` and `commuteRail` the commute legs;
@@ -222,6 +205,18 @@ export function eachCorridor(c: Corridors, r: CorridorRows, keep: (from: number,
  * the market); null with none of the book's market open there. */
 let rowsSource: ((key: string, place: number) => Promise<CorridorRows | null>) | null = null;
 export const setRowsSource = (f: typeof rowsSource) => { rowsSource = f; };
+/** T-4610: where a zone place's everyday outings by partner place come from (the demand client's `everydayPartners`) */
+let everydaySource: ((place: number) => Promise<Float64Array | null>) | null = null;
+export const setEverydaySource = (f: typeof everydaySource) => { everydaySource = f; };
+/** `place`'s everyday outings across its lines by partner place, on the weekday and the network of the result in hand:
+ * four numbers a partner (place, legs, rail legs, walking legs); null when no worker answered. */
+export const askEverydayPartners = (place: number): Promise<Float64Array | null> => everydaySource?.(place) ?? Promise.resolve(null);
+/** T-4753: where a market zone near a point comes from (the demand client's `zoneNear`) */
+let zoneSource: ((place: number, x: number, y: number, max: number) => Promise<number | null>) | null = null;
+export const setZoneSource = (f: typeof zoneSource) => { zoneSource = f; };
+/** The global id of the open 6 km zone of market place `place` nearest pack point (x, y) within `max` m; -1 when none is
+ * that near; null while no worker answers. */
+export const askZoneNear = (place: number, x: number, y: number, max: number): Promise<number | null> => zoneSource?.(place, x, y, max) ?? Promise.resolve(null);
 /** bumped as asked rows land, so the views that read `rowsOf` work out again */
 export const rowsLanded = signal(0);
 /** the places' rows asked for lately, by book key and place; a place's are about 80 kB on the New York
@@ -354,6 +349,13 @@ export function zoneView(d: DayDemand | undefined, id: CityId): DemandView | und
 /** T-3509: day `d` has the market's result (its corridor book), so `zoneView` holds the trips between
  * a zone's own parts. A load shows final local figures before it: a goal waits for it. */
 export const marketIn = (d: DayDemand | undefined): boolean => (d?.intercity?.corridors?.book.n ?? 0) > 0;
+/** T-3509, T-3699: wait for the market's result on day `d` before earning goals or achievements, while
+ * intercity trips are on and a solve with a market pack is still on its way; fall back to local figures
+ * once no market is coming (broken pack, stopped pool, hung solve, or a final solve finished without one). */
+export function marketWaiting(d: DayDemand | undefined): boolean {
+  if (marketIn(d) || marketOff()) return false;
+  return marketComing.value && demandUpdating.value && !figuresStopped.value;
+}
 /** `zoneView` of every zone with a view on day `d`. */
 export function zoneViews(d: DayDemand | undefined): Map<CityId, DemandView> {
   const out = new Map<CityId, DemandView>();
@@ -376,6 +378,9 @@ export const demandUpdating = signal(false);
  * second reaches it. -1 before any. */
 export const networkWorld = signal(-1);
 export const finalWorld = signal(-1);
+/** T-5494: moved when a whole game's network reaches demand reading the same as the one in hand, whose figures are then
+ * that game's with none published for it (a reload of the same save, a second empty new game) */
+export const figuresKept = signal(0);
 /** T-2409: the game minute (world time) of the oldest edit no final result covers yet, or null */
 export const demandBehindFrom = signal<number | null>(null);
 /** How far that solve has got: results published so far (the free-flow estimate, then each
@@ -386,28 +391,13 @@ export const demandStep = signal({ done: 0, of: 4 });
  * other solves) */
 export type WorkPart = { stage: 0 | 1; busy: boolean; done: [number, number]; of: [number, number]; unitMs: [number, number]; at: number;
   /** T-3599 (demandProtocol.ts `work`) */
-  left: [number, number]; blind: [number, number]; cur: number | null; curSize: number; sizeMs: [number, number]; blindLate?: [number, number]; viewBlindLate?: [number, number]; curLate?: boolean; sizeMsLate?: [number, number]; sizedLate?: [number, number]; ran: [number, number]; ranExp: [number, number]; ranN: [number, number]; viewLeft: [number, number]; viewBlind: [number, number]; curView: boolean; leftQ: number[]; ranQ: number[]; expQ: number[]; nQ: number[]; curQ: number };
+  left: [number, number]; blind: [number, number]; cur: number | null; curSize: number; sizeMs: [number, number]; blindLate?: [number, number]; viewBlindLate?: [number, number]; curLate?: boolean; sizeMsLate?: [number, number]; sizedLate?: [number, number]; ran: [number, number]; ranExp: [number, number]; ranN: [number, number]; viewLeft: [number, number]; viewBlind: [number, number]; curView: boolean; leftQ: number[]; ranQ: number[]; expQ: number[]; nQ: number[]; curQ: number; gapLeft?: [number, number]; viewGapLeft?: [number, number] };
 export const demandWork = signal<WorkPart[] | null>(null);
 /** T-3599: a newer network waits for the running edit's solve to end (T-1734), and that solve was sent at
  * `sentAt` (performance.now()); null otherwise */
 export const editHeld = signal<{ sentAt: number } | null>(null);
 /** T-3925: counts the edits' solves stopped part way by a newer network: the calculating bar starts again */
 export const solveRestarted = signal(0);
-/** before any unit has been measured, the time over which the unit in hand goes 63% of the way to 90%
- * of a unit, ms: it slows rather than stops, since a first unit can take 15 s (New York's real save) */
-const UNIT_MS = 4000;
-/** The share of stage `stage` done at `now`: units finished, and the unit in hand by the time it has
- * taken against the stage's mean (to 90% of it); null where the stage has no units. */
-export function workShare(parts: WorkPart[], stage: 0 | 1, now: number): number | null {
-  let done = 0, of = 0;
-  for (const p of parts) {
-    of += p.of[stage];
-    done += p.done[stage];
-    const t = now - p.at, mean = p.unitMs[stage];
-    if (p.busy && p.stage === stage) done += mean ? Math.min(0.9, t / mean) : 0.9 * (1 - Math.exp(-t / UNIT_MS));
-  }
-  return of > 0 ? Math.min(1, done / of) : null;
-}
 /** T-1904: how many zones the running solve covers (a load's, or an edit's whole solve), or 0 for
  * a solve of the zone in view alone (a rough solve, an edit's local solve): the status tag says
  * which, since a whole solve of a big game takes much longer */
@@ -430,8 +420,8 @@ export const demandHeld = signal(false);
  * has its last round: settled, which counts as final until the load's whole solve replaces it */
 export const focusZones = signal<ReadonlyMap<CityId, boolean>>(new Map());
 /** T-2453: counts the times a view's questions change where they go while the shown version and round
- * stay (a load's whole solve sent, a round of a cluster solved ahead or of the focus pool shown): a
- * panel that asks once per shown round asks again */
+ * stay (a load's whole solve sent, a round of a cluster solved ahead or of the focus pool shown, a solve
+ * done after answers came back out of date): a panel that asks once per shown round asks again */
 export const demandAskTurn = signal(0);
 /** A solve is running that will still change the figures of the zone in view. */
 export const viewUpdating = computed(() => demandUpdating.value && !focusZones.value.get(activeCity.value) && (demandSolving.value?.has(activeCity.value) ?? true));
@@ -560,17 +550,23 @@ export interface Flows {
   rail: number;
   walk: number;
   drive: number;
+  none: number;
   /** cells at the other end with commuters from (or to) the selection, pack order */
   cells: Uint32Array;
   /** per far-end cell, commuters a day */
   farRail: Float32Array;
   farWalk: Float32Array;
   farDrive: Float32Array;
+  farNone: Float32Array;
   /** commuters in the far cells left out (the smallest, together 1% of the selection), by mode:
-   * the far cells plus these add up to rail, walk, drive */
+   * the far cells plus these add up to rail, walk, drive, none */
   cutRail: number;
   cutWalk: number;
   cutDrive: number;
+  cutNone: number;
+  /** Of the local trips above, those with the far end in the selection too, by rail,
+   * walking, driving and no route: a Total selection has them in both its ends */
+  inside: [number, number, number, number];
   /** Same local trip legs as the bubbles, separated by activity and departure direction. */
   purposes: PurposeTrips[];
   /** The far end and totals of each local purpose on its own, for the map's purpose filter
@@ -578,7 +574,7 @@ export interface Flows {
   byPurpose?: Map<PurposeKey, FarEnd>;
 }
 
-export type FarEnd = Pick<Flows, "rail" | "walk" | "drive" | "cells" | "farRail" | "farWalk" | "farDrive" | "cutRail" | "cutWalk" | "cutDrive">;
+export type FarEnd = Pick<Flows, "rail" | "walk" | "drive" | "none" | "cells" | "farRail" | "farWalk" | "farDrive" | "farNone" | "cutRail" | "cutWalk" | "cutDrive" | "cutNone" | "inside">;
 
 export interface PurposeTrips {
   name: string;
@@ -702,19 +698,38 @@ export interface DemandQueries {
   transfers(members: string[]): Promise<ComplexTransfers | null>;
   platformTransfers(): Promise<Float32Array | null>;
   cityCells(city?: CityId): Promise<CityCells | null>;
-  cellModes(purpose?: PurposeFilter, city?: CityId): Promise<CellModes | null>;
+  cellModes(purpose?: PurposeFilter, city?: CityId, terminals?: boolean): Promise<CellModes | null>;
   stationRiders(stationId: string, top?: number, members?: string[]): Promise<StationRiders | null>;
   flows(end: "home" | "work", cells: Uint32Array): Promise<Flows | null>;
   intercitySelection(end: "home" | "work", cells: Uint32Array, still?: () => boolean): Promise<IntercitySelection | null>;
   intercityStation(stationId: string, members?: string[]): Promise<IntercityStation | null>;
   tripLengths(zone?: CityId): Promise<TripLengths | null>;
   legsKey(zone?: CityId): string;
+  askedStale(p: Promise<unknown>): boolean;
 }
 
 let queries: DemandQueries | null = null;
 /** Set by workers/demandClient.ts when the pool starts. */
 export function setDemandQueries(q: DemandQueries) {
   queries = q;
+}
+/** A view's question (`flows`, `intercitySelection`, `cellModes`): when its answer is empty only because the workers had moved
+ * past the result asked about, `retry` moves at the first `demandAskTurn` since the ask (at once if it moved while the
+ * answer was on its way), if the answer is still `wanted`. An answer with nothing to give is not asked again. */
+export function retryStale<T>(p: Promise<T>, retry: Signal<number>, wanted: () => boolean): Promise<T> {
+  const turn = demandAskTurn.peek();
+  void p.then((v) => {
+    if (v || !queries?.askedStale(p)) return;
+    const stop = effect(() => {
+      if (demandAskTurn.value === turn) return;
+      // a turn already past runs this before `effect` has returned `stop`
+      queueMicrotask(() => {
+        stop();
+        if (wanted()) retry.value = demandAskTurn.peek();
+      });
+    });
+  });
+  return p;
 }
 /** The city's cells (null until the pool has opened the city). `city`: another zone's than the
  * focused one (a nearby zone's bubbles, T-276); it waits for that zone to open. */
@@ -723,8 +738,9 @@ export const cityCells = (city?: CityId): Promise<CityCells | null> => queries?.
 export const zoneTripLengths = (zone?: CityId): Promise<TripLengths | null> => queries?.tripLengths(zone) ?? Promise.resolve(null);
 /** Local trip legs a day per cell by mode, for the solve `demandView` shows. One 4.9 MB answer in
  * New York. `purpose`: one purpose's legs only (T-158); longer trips have no local legs (zeros).
- * `city`: a nearby zone's (T-276), not cached; null while that zone is not in the solve shown. */
-export const cellModes = (purpose: PurposeFilter = "all", city?: CityId): Promise<CellModes | null> => queries?.cellModes(purpose, city) ?? Promise.resolve(null);
+ * `city`: a nearby zone's (T-276), not cached; null while that zone is not in the solve shown. `terminals` (T-4658): the
+ * airport purpose with its terminals alone at the destination end, not its visitors' cells too. */
+export const cellModes = (purpose: PurposeFilter = "all", city?: CityId, terminals = false): Promise<CellModes | null> => queries?.cellModes(purpose, city, terminals) ?? Promise.resolve(null);
 /** T-2508: which solve `cellModes` would read the zone's legs from now (bubbles built from another are stale) */
 export const legsKey = (city?: CityId): string => queries?.legsKey(city) ?? "";
 /** A station's catchment and where its riders go, for the solve `demandView` shows; `top` zones

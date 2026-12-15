@@ -1,5 +1,7 @@
 import { copyFileSync, createReadStream, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execSync } from "node:child_process";
+import type { ServerResponse } from "node:http";
+import { pipeline } from "node:stream";
 import { createHash } from "node:crypto";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,8 +11,27 @@ const here = dirname(fileURLToPath(import.meta.url));
 // TW_PACKS: a frozen copy instead (pipeline/freeze.py build, T-928)
 const PACKS = process.env.TW_PACKS ? resolve(process.env.TW_PACKS) : resolve(here, "../data/packs");
 /** The packs the game opens: the registry's cities (T-125), and its regional market. Pipeline output, gitignored. */
-const REGISTRY = JSON.parse(readFileSync(resolve(here, "src/game/registry.json"), "utf8")) as { cities: { id: string }[]; market: { pack: string } };
+const REGISTRY = JSON.parse(readFileSync(resolve(here, "src/game/registry.json"), "utf8")) as { cities: { id: string; country?: string; realm?: string }[]; market: { pack: string } };
 const CITIES = REGISTRY.cities.map((c) => c.id);
+const REALMS_DEF = JSON.parse(readFileSync(resolve(here, "src/game/realms.json"), "utf8")) as { realms: { id: string; countries?: string[] }[] };
+const REALM_IDS = new Set(REALMS_DEF.realms.map((r) => r.id));
+const REALM_BY_COUNTRY = new Map(REALMS_DEF.realms.flatMap((r) => (r.countries ?? []).map((cc) => [cc, r.id] as const)));
+function splitOutlinesByRealm(src: string): Map<string, string> {
+  const doc = JSON.parse(readFileSync(src, "utf8")) as { tol: number; q: number; zones: Record<string, number[][]>; water?: Record<string, number[][]> };
+  const grouped = new Map<string, { tol: number; q: number; zones: Record<string, number[][]>; water: Record<string, number[][]> }>();
+  for (const c of REGISTRY.cities) {
+    const z = doc.zones[c.id], w = doc.water?.[c.id];
+    if (!z && !w) continue;
+    const rid = (c.realm && REALM_IDS.has(c.realm)) ? c.realm : (REALM_BY_COUNTRY.get(c.country ?? "") ?? "_other");
+    let bucket = grouped.get(rid);
+    if (!bucket) grouped.set(rid, (bucket = { tol: doc.tol, q: doc.q, zones: {}, water: {} }));
+    if (z) bucket.zones[c.id] = z;
+    if (w) bucket.water[c.id] = w;
+  }
+  const out = new Map<string, string>();
+  for (const [rid, rdoc] of grouped) out.set(`${rid}.json`, JSON.stringify(rdoc));
+  return out;
+}
 /** T-2901: the terrain classes of the world's land, one file per degree block (pipeline/world_terrain.py), at
  * `packs/terrain-world/`; TW_TERRAIN_WORLD: another copy. A build holds them as hard links (0.7 GB, 19k files), and
  * tools/deploy.py publishes them on their own, not with each release. */
@@ -19,6 +40,9 @@ const TERRAIN_WORLD = process.env.TW_TERRAIN_WORLD ? resolve(process.env.TW_TERR
 const WORLD_WATER = process.env.TW_WORLD_WATER ? resolve(process.env.TW_WORLD_WATER) : resolve(here, "../data/terrain/world.water");
 /** T-279: the market's routed drives (pipeline/market_drives.py), served at `packs/market-drives.bin`; TW_MARKET_DRIVES: another copy. */
 const MARKET_DRIVES = process.env.TW_MARKET_DRIVES ? resolve(process.env.TW_MARKET_DRIVES) : join(PACKS, "market-drives.bin");
+/** T-3958: TW_PACKS_REAL, the dev server's real network starts (`packs/real/<id>.save`) from another folder: rebuilt
+ * starts tried before they replace data/packs/real. */
+const PACKS_REAL = process.env.TW_PACKS_REAL ? resolve(process.env.TW_PACKS_REAL) : null;
 
 /** TW_LINK_PACKS=1 (snapbuild.cmd): a build holds the packs as hard links to the data files instead of copies, 6 GB in
  * 5 s instead of 35. Safe because every pipeline writer replaces a pack (a .part renamed over it), never rewrites it in
@@ -34,6 +58,12 @@ function put(src: string, dst: string): void {
     if (existsSync(dst)) throw e;
     copyFileSync(src, dst);
   }
+}
+
+/** Every served data file goes through here: a bare `.pipe(res)` leaves the file open when the browser aborts, which
+ * blocks the pipeline's rename over it (T-6190); pipeline() closes it on any end. The error is the abort itself. */
+function sendFile(res: ServerResponse, file: string, range?: { start: number; end: number }): void {
+  pipeline(createReadStream(file, range), res, () => {});
 }
 
 /**
@@ -56,8 +86,17 @@ function packs(): Plugin {
         }
         res.setHeader("Content-Type", "application/octet-stream");
         res.setHeader("Content-Length", statSync(MARKET_DRIVES).size);
-        createReadStream(MARKET_DRIVES).pipe(res);
+        sendFile(res, MARKET_DRIVES);
       });
+      if (PACKS_REAL) {
+        server.middlewares.use("/packs/real", (req, res, next) => {
+          const file = join(PACKS_REAL, (req.url ?? "").split("?")[0].replace(/^\/+/, ""));
+          if (!file.startsWith(PACKS_REAL) || !existsSync(file)) return next();
+          res.setHeader("Content-Type", "application/octet-stream");
+          res.setHeader("Content-Length", statSync(file).size);
+          sendFile(res, file);
+        });
+      }
       server.middlewares.use("/packs/terrain-world", (req, res) => {
         const file = join(TERRAIN_WORLD, (req.url ?? "").split("?")[0].replace(/^\/+/, ""));
         // never a 200 with the page for a file that is not there: the clock worker reads a failure as a failure
@@ -68,7 +107,35 @@ function packs(): Plugin {
         }
         res.setHeader("Content-Type", "application/octet-stream");
         res.setHeader("Content-Length", statSync(file).size);
-        createReadStream(file).pipe(res);
+        sendFile(res, file);
+      });
+      let outlinesCache: { mtime: number; files: Map<string, string> } | null = null;
+      server.middlewares.use("/packs/outlines", (req, res, next) => {
+        // Connect matches `/packs/outlines.json` here too (rewriting `req.url` to `"/.json"`); let `/packs` serve it.
+        if (!(req.originalUrl ?? "").split("?")[0].includes("/packs/outlines/")) return next();
+        const name = (req.url ?? "").split("?")[0].replace(/^\/+/, "");
+        const dir = join(PACKS, "outlines");
+        const disk = join(dir, name);
+        if (name && disk.startsWith(dir) && existsSync(disk) && statSync(disk).isFile()) {
+          res.setHeader("Content-Type", "application/json");
+          res.setHeader("Content-Length", statSync(disk).size);
+          sendFile(res, disk);
+          return;
+        }
+        const whole = join(PACKS, "outlines.json");
+        if (name && existsSync(whole)) {
+          const mtime = statSync(whole).mtimeMs;
+          if (!outlinesCache || outlinesCache.mtime !== mtime) outlinesCache = { mtime, files: splitOutlinesByRealm(whole) };
+          const body = outlinesCache.files.get(name);
+          if (body !== undefined) {
+            res.setHeader("Content-Type", "application/json");
+            res.setHeader("Content-Length", Buffer.byteLength(body));
+            res.end(body);
+            return;
+          }
+        }
+        res.statusCode = 404;
+        res.end();
       });
       server.middlewares.use("/packs", (req, res, next) => {
         const file = join(PACKS, (req.url ?? "").split("?")[0].replace(/^\/+/, ""));
@@ -82,10 +149,10 @@ function packs(): Plugin {
           res.statusCode = 206;
           res.setHeader("Content-Range", `bytes ${a}-${b}/${size}`);
           res.setHeader("Content-Length", b - a + 1);
-          createReadStream(file, { start: a, end: b }).pipe(res);
+          sendFile(res, file, { start: a, end: b });
         } else {
           res.setHeader("Content-Length", size);
-          createReadStream(file).pipe(res);
+          sendFile(res, file);
         }
       });
       server.middlewares.use("/packs/world.water", (_req, res) => {
@@ -97,7 +164,7 @@ function packs(): Plugin {
         }
         res.setHeader("Content-Type", "application/octet-stream");
         res.setHeader("Content-Length", statSync(WORLD_WATER).size);
-        createReadStream(WORLD_WATER).pipe(res);
+        sendFile(res, WORLD_WATER);
       });
     },
     writeBundle(opts) {
@@ -124,10 +191,22 @@ function packs(): Plugin {
       else this.warn("world water mask missing: run pipeline/world_water.py build");
       if (existsSync(MARKET_DRIVES)) put(MARKET_DRIVES, join(out, "market-drives.bin"));
       else this.warn("market drives missing: run pipeline/market_drives.py build");
-      // T-800: every zone's coarse outline (pipeline/zone_outlines.py); without it every zone shows (T-1006)
+      // T-800, T-984: coarse zone outlines, whole (fallback / release tools) and per-realm (packs/outlines/<realm>.json)
       const outlines = join(PACKS, "outlines.json");
       if (existsSync(outlines)) put(outlines, join(out, "outlines.json"));
       else this.warn("coarse zone outlines missing: run pipeline/zone_outlines.py");
+      const outlinesDir = join(PACKS, "outlines");
+      const outRealms = join(out, "outlines");
+      if (existsSync(outlinesDir)) {
+        const files = readdirSync(outlinesDir).filter((f) => f.endsWith(".json"));
+        if (files.length) {
+          mkdirSync(outRealms, { recursive: true });
+          for (const f of files) put(join(outlinesDir, f), join(outRealms, f));
+        }
+      } else if (existsSync(outlines)) {
+        mkdirSync(outRealms, { recursive: true });
+        for (const [name, body] of splitOutlinesByRealm(outlines)) writeFileSync(join(outRealms, name), body);
+      }
       // T-731: the real networks a sandbox can start from (pipeline/realnet.py ship)
       const real = join(PACKS, "real");
       if (existsSync(real)) {
@@ -172,6 +251,12 @@ const BUILD = Date.now().toString(36);
 const VERSION = version();
 /** T-3707: a build from the public repo (tools/opensource adds this file there) marks its games modded. */
 const UNOFFICIAL = existsSync(resolve(here, "unofficial-build.txt"));
+/** T-5044: the save level (sim/src/track/save.rs `LEVEL`): sim/save-levels/BASE plus one for each `*.level` file there, so a change
+ * that raises it adds a file and no two trees edit the same number. The sim's build.rs counts the same way. */
+function saveLevel(): number {
+  const dir = resolve(here, "../sim/save-levels");
+  return Number(readFileSync(join(dir, "BASE"), "utf8").trim()) + readdirSync(dir).filter((f) => f.endsWith(".level")).length;
+}
 
 function buildStamp(): Plugin {
   return {
@@ -266,6 +351,31 @@ function demandKey(): Plugin {
   };
 }
 
+/** T-3160: V8 keeps every script's source text for the life of its context, one byte a character when every character
+ * is Latin-1 and two when even one is not. Place names, translations and a few typographic marks put a character above
+ * U+00FF into most chunks, so each of them (and the same data bundled into every worker) was held at twice its size:
+ * 4.7 MB for the 2.4 MB page chunk, 5.7 MB for the clock worker, 4.9 MB for each demand worker. Written as \uXXXX
+ * escapes, a chunk with few such characters is held at one byte each. Chunks that are mostly such text (a language's
+ * translations) grow by about a third where escaped, a few hundred KB for one language the player picked. */
+const ASCII_JS = { compress: true, mangle: true, codegen: { asciiOnly: true } };
+
+/** T-3160: MapLibre's worker file is copied as an asset, so the minifier's `asciiOnly` never sees it: its 141 characters above
+ * U+00FF (the vertical-writing forms and a few Arabic ligatures) kept 0.5 MB of source held at two bytes a character in
+ * each of the map's three workers. The same escape, over string, template and regular expression literals and object keys. */
+function asciiWorkerAssets(): Plugin {
+  return {
+    name: "tw-ascii-worker-assets",
+    apply: "build",
+    generateBundle(_o, bundle) {
+      for (const f of Object.values(bundle)) {
+        if (f.type !== "asset" || !/maplibre-gl-worker.*\.mjs$/.test(f.fileName)) continue;
+        const text = typeof f.source === "string" ? f.source : Buffer.from(f.source).toString("utf8");
+        f.source = text.replace(/[^\0-\xff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+      }
+    },
+  };
+}
+
 /**
  * trainsworld public copy: the game's data (city packs, terrain, outlines, real networks) is 6 GB and is not in git.
  * With no local `data/packs` folder, the dev server answers every `/packs/...` and `/noritetsu/...` request itself
@@ -315,12 +425,13 @@ function dataFallback(): Plugin {
 export default defineConfig({
   // Served under /trainworld/ by maps/serve.py, so every URL in the build must be relative.
   base: "./",
-  worker: { format: "es", plugins: () => [demandWorkerGraph()] },
+  worker: { format: "es", plugins: () => [demandWorkerGraph()], rolldownOptions: { output: { minify: ASCII_JS } } },
   // TW_CHANNEL=track: the track branch's build on 8800 (T-4126, game/trackBuild.ts, tools/ops/snaptrack.py)
-  define: { __TW_BUILD__: JSON.stringify(BUILD), __TW_VERSION__: JSON.stringify(VERSION), __TW_UNOFFICIAL__: JSON.stringify(UNOFFICIAL), __TW_TRACK__: JSON.stringify(process.env.TW_CHANNEL === "track") },
-  build: { outDir: "dist", target: "es2022" },
+  // TW_CHANNEL=beta: the 0.5 beta channel (/trainsworld/beta/, T-5215, deploy.py --channel beta)
+  define: { __TW_SAVE_LEVEL__: JSON.stringify(saveLevel()), __TW_BUILD__: JSON.stringify(BUILD), __TW_VERSION__: JSON.stringify(VERSION), __TW_UNOFFICIAL__: JSON.stringify(UNOFFICIAL), __TW_TRACK__: JSON.stringify(process.env.TW_CHANNEL === "track"), __TW_BETA__: JSON.stringify(process.env.TW_CHANNEL === "beta") },
+  build: { outDir: "dist", target: "es2022", rolldownOptions: { output: { minify: ASCII_JS } } },
   // T-682: the real-network layer reads noritetsu's tiles beside the game (map/realNetwork.ts); 8800 serves them
   // at /noritetsu/ and sends no CORS headers, so the dev server passes the path through
   server: { proxy: { "/noritetsu": "http://localhost:8800" } },
-  plugins: [dataFallback(), packs(), buildStamp(), demandKey()],
+  plugins: [dataFallback(), packs(), buildStamp(), demandKey(), asciiWorkerAssets()],
 });

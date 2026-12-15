@@ -9,125 +9,15 @@
 // stages; NOGC=1 forces no collection anywhere (the natural figures, with a lazy collector's leftovers). Writes ../artifacts/trainworld/t2802/LABEL.json.
 import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { ARTIFACTS, GL, launchChrome, collectErrors, playwright } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, GL, launchChrome, collectErrors, playwright } from './lib.mjs';
+import { chromeMemory, contexts, graphics, MB, memoryDump, rawCdp } from './lib/memory.mjs';
 
 const BASE = process.argv[2] ?? 'http://127.0.0.1:6211/';
 const LABEL = process.env.LABEL ?? 'run', QS = process.env.QS ?? '', NOGC = !!process.env.NOGC;
 // DESKTOP=1 (T-3160): a 1400 x 900 desktop window, no phone emulation, 3 solving workers (DW= to change)
 const DESKTOP = !!process.env.DESKTOP, DW = process.env.DW ?? (DESKTOP ? '3' : '1');
 const OUT = join(ARTIFACTS, 't2802');
-const MB = 1048576;
 const PORT = 9300 + Math.floor(Math.random() * 500);
-const run = promisify(execFile);
-const mb = (x) => Math.round(x / MB);
-
-async function chromeMemory(profile) {
-  const needle = profile.replace(/'/g, "''");
-  const ps = `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${needle}*' } | ForEach-Object { $t = if ($_.CommandLine -match '--type=(\\S+)') { $matches[1] } else { 'browser' }; '{0} {1}' -f $t, $_.PrivatePageCount }`;
-  const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps]);
-  const by = {};
-  let total = 0;
-  for (const l of stdout.trim().split(/\r?\n/).filter(Boolean)) {
-    const [type, priv] = l.trim().split(' ');
-    by[type] = (by[type] ?? 0) + mb(+priv);
-    total += mb(+priv);
-  }
-  return { total, renderer: by.renderer ?? 0, gpu: by['gpu-process'] ?? 0 };
-}
-
-/** a raw CDP connection to the browser, so a worker's session can be spoken to (Playwright's CDPSession can't) */
-async function rawCdp(port) {
-  let v;
-  for (let k = 0; k < 50 && !v; k++) v = await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json()).catch(() => new Promise((r) => setTimeout(r, 200)));
-  const ws = new WebSocket(v.webSocketDebuggerUrl);
-  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-  let id = 0;
-  const wait = new Map();
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
-    const w = m.id && wait.get(m.id);
-    if (!w) return;
-    wait.delete(m.id);
-    if (m.error) w.j(new Error(m.error.message)); else w.r(m.result);
-  };
-  const send = (method, params = {}, sessionId) => new Promise((r, j) => {
-    const i = ++id;
-    wait.set(i, { r, j });
-    ws.send(JSON.stringify({ id: i, method, params, ...(sessionId ? { sessionId } : {}) }));
-    setTimeout(() => { if (wait.delete(i)) j(new Error('timeout ' + method)); }, 15000);
-  });
-  return { send, close: () => ws.close() };
-}
-
-const sessions = new Map();
-const shortName = (url) => url.replace(/^.*\/(.*?)(\?.*)?$/, '$1').replace(/-[A-Za-z0-9_-]{8}\.js$/, '.js') || url;
-/** a context's WASM memories, MB (they are not in its backing stores): every WebAssembly.Memory it holds, by
- * queryObjects, which collects garbage first, so only at the stages */
-async function wasmOf(cdp, s) {
-  try {
-    const { result: proto } = await cdp.send('Runtime.evaluate', { expression: 'WebAssembly.Memory.prototype' }, s);
-    const { objects } = await cdp.send('Runtime.queryObjects', { prototypeObjectId: proto.objectId }, s);
-    const { result } = await cdp.send('Runtime.callFunctionOn', { objectId: objects.objectId, functionDeclaration: 'function () { return this.reduce((a, m) => a + m.buffer.byteLength, 0); }', returnByValue: true }, s);
-    return mb(result.value);
-  } catch { return -1; }
-}
-
-/** each context's heap: [name, used MB, ArrayBuffer backing MB] */
-async function contexts(cdp, withWasm = false) {
-  const { targetInfos } = await cdp.send('Target.getTargets', { filter: [{}] });
-  const out = [];
-  for (const t of targetInfos) {
-    if (t.type !== 'page' && t.type !== 'worker') continue;
-    if (t.type === 'page' && !t.url.startsWith(BASE)) continue;
-    try {
-      let s = sessions.get(t.targetId);
-      if (!s) {
-        s = (await cdp.send('Target.attachToTarget', { targetId: t.targetId, flatten: true })).sessionId;
-        sessions.set(t.targetId, s);
-      }
-      const h = await cdp.send('Runtime.getHeapUsage', {}, s);
-      const row = [t.type === 'page' ? 'page' : shortName(t.url), mb(h.usedSize), mb(h.backingStorageSize ?? 0)];
-      if (withWasm) row.push(await wasmOf(cdp, s));
-      out.push(row);
-    } catch { /* a worker that just ended */ }
-  }
-  return out.sort((a, b) => b[1] + b[2] - a[1] - a[2]);
-}
-
-/** Chrome's own accounting (memory-infra) for the renderer: the biggest allocators by effective size, in MB */
-async function memoryDump(cdp, where) {
-  const done = new Promise((r) => cdp.once('Tracing.tracingComplete', r));
-  await cdp.send('Tracing.start', { transferMode: 'ReturnAsStream', traceConfig: { recordMode: 'recordAsMuchAsPossible', includedCategories: ['disabled-by-default-memory-infra'], memoryDumpConfig: { triggers: [] } } });
-  await new Promise((r) => setTimeout(r, 1000));
-  await cdp.send('Tracing.requestMemoryDump', { deterministic: true, levelOfDetail: 'detailed' });
-  await cdp.send('Tracing.end');
-  const { stream } = await done;
-  let text = '';
-  for (;;) { const c = await cdp.send('IO.read', { handle: stream, size: 1 << 22 }); text += c.base64Encoded ? Buffer.from(c.data, 'base64').toString() : c.data; if (c.eof) break; }
-  await cdp.send('IO.close', { handle: stream });
-  const events = JSON.parse(text).traceEvents ?? [];
-  const names = new Map(events.filter((e) => e.ph === 'M' && e.name === 'process_name').map((e) => [e.pid, e.args.name]));
-  const report = {};
-  for (const e of events) {
-    const a = e.ph === 'v' && e.args?.dumps?.allocators;
-    if (!a || !Object.keys(a).length || !/Renderer/i.test(names.get(e.pid) ?? '')) continue;
-    const keys = Object.keys(a), leaf = keys.filter((k) => !keys.some((o) => o.startsWith(k + '/')));
-    const by = {};
-    for (const k of leaf) {
-      const v = parseInt(a[k].attrs?.effective_size?.value ?? '0', 16);
-      if (!v) continue;
-      const p = k.split('/'), g = p[0] === 'v8' ? p.slice(0, p[1] === 'workers' ? 3 : 2).join('/') : p[0] === 'partition_alloc' ? p.slice(0, 3).join('/') : ['gpu', 'canvas', 'webgl', 'blink_gc', 'malloc'].includes(p[0]) ? p.slice(0, 2).join('/') : p[0];
-      by[g] = (by[g] ?? 0) + v;
-    }
-    const raw = (prefix) => keys.filter((k) => k.startsWith(prefix) && k.split('/').length === prefix.split('/').length + 1).map((k) => [k.slice(prefix.length), mb(parseInt(a[k].attrs?.size?.value ?? '0', 16))]).filter(([, v]) => v >= 2);
-    by.raw = { partitions: raw('partition_alloc/partitions/'), malloc: raw('malloc/'), v8: raw('v8/'), v8workers: raw('v8/workers/'), blink_gc: raw('blink_gc/') };
-    report[`${names.get(e.pid)} ${e.pid}`] = Object.entries(by).map(([k, v]) => [k, k === 'raw' ? v : mb(v)]).filter(([, v]) => typeof v === 'object' || v >= 2).sort((x, y) => (+y[1] || -1) - (+x[1] || -1));
-  }
-  console.log('   dump', where, JSON.stringify(report));
-  return report;
-}
 
 await mkdir(OUT, { recursive: true });
 const { devices } = await playwright();
@@ -143,7 +33,7 @@ const t0 = Date.now();
 const sampler = (async () => {
   while (sampling) {
     try {
-      const [proc, ctx] = await Promise.all([chromeMemory(chrome.profile), contexts(raw)]);
+      const [proc, ctx] = await Promise.all([chromeMemory(chrome.profile), contexts(raw, BASE)]);
       const s = { s: Math.round((Date.now() - t0) / 1000), stage, ...proc, ctx };
       timeline.push(s);
       if (!peak || s.renderer > peak.renderer) peak = s;
@@ -163,22 +53,16 @@ try {
     if (!NOGC) await cdp.send('HeapProfiler.collectGarbage').catch(() => {});
     await new Promise((r) => setTimeout(r, 500));
     // each demand worker's WASM memory and its allocator's live and peak bytes, MB
-    const wasm = await page.evaluate(() => window.twDemand?.client?.mem?.map((m) => m && [m.wasm, ...(m.heap ?? [])].map((x) => Math.round(x / 1048576)).join('/'))).catch(() => null);
-    // T-3497: the page's canvases (class and backing size) and each MapLibre source's tiles in view and in its cache
-    const gfx = await page.evaluate(() => {
-      const canvases = [...document.querySelectorAll('canvas')].map((c) => `${c.className || '?'} ${c.width}x${c.height}`);
-      const ms = window.tw?.map?.style?.tileManagers ?? {};
-      const tiles = Object.entries(ms).map(([id, m]) => [id, m._inViewTiles?.getAllIds?.().length ?? -1, m._outOfViewCache?.order?.length ?? -1, m._outOfViewCache?.max ?? -1]).filter((t) => t[1] > 0 || t[2] > 0);
-      return { canvases, tiles };
-    }).catch(() => null);
-    const r = { where, ...(await chromeMemory(chrome.profile)), ctx: await contexts(raw, !NOGC), demandWasm: wasm, gfx };
+    const wasm = await page.evaluate(() => window.twDemand?.client?.memCtrl?.mem?.map((m) => m && [m.wasm, ...(m.heap ?? [])].map((x) => Math.round(x / 1048576)).join('/'))).catch(() => null);
+    const gfx = await graphics(page);
+    const r = { where, ...(await chromeMemory(chrome.profile)), ctx: await contexts(raw, BASE, !NOGC), demandWasm: wasm, gfx };
     stages.push(r);
     console.log(where, `renderer ${r.renderer} gpu ${r.gpu} total ${r.total} demand wasm/live/peak ${wasm}`);
     console.log('    used+backing+wasm', r.ctx.map(([n, u, b, w]) => `${n} ${u}+${b}+${w}`).join(', '));
     if (gfx) console.log('    canvases', gfx.canvases.join(', '), '| tiles in view/cached/max', gfx.tiles.map((t) => t.join(' ')).join(', '));
     if (process.env.DUMP && !NOGC) dumps[where] = await memoryDump(cdp, where);
   };
-  await page.goto(`${BASE}?debug=1&demandWorkers=${DW}${QS}&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&demandWorkers=${DW}${QS}&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForSelector('.start-menu .new-game', { timeout: 180000 });
   await page.waitForTimeout(3000);
   await measure('menu');
@@ -205,8 +89,8 @@ try {
     const pts = [[-73.99, 40.73], [-73.98, 40.75], [-73.97, 40.77], [-73.955, 40.79]].map(([a, b]) => { const p = tw.lngLatToPack(a, b); return [p.x, p.y]; });
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p[0], n.y - p[1]); if (d < bd) { bd = d; best = n.id; } } return best; };
     const pause = (ms) => new Promise((d) => setTimeout(d, ms));
-    await c.edit({ op: 'route', from: { kind: 'free', x: pts[0][0], y: pts[0][1], level: -1 }, to: { kind: 'free', x: pts[1][0], y: pts[1][1], level: -1 }, pis: [], single: false });
-    for (let k = 2; k < pts.length; k++) { await pause(400); await c.edit({ op: 'route', from: { kind: 'node', node: near(pts[k - 1]) }, to: { kind: 'free', x: pts[k][0], y: pts[k][1], level: -1 }, pis: [], single: false }); }
+    await c.edit({ op: 'route', from: { kind: 'free', x: pts[0][0], y: pts[0][1], level: -1 }, to: { kind: 'free', x: pts[1][0], y: pts[1][1], level: -1 }, pis: [], tracks: 2 });
+    for (let k = 2; k < pts.length; k++) { await pause(400); await c.edit({ op: 'route', from: { kind: 'node', node: near(pts[k - 1]) }, to: { kind: 'free', x: pts[k][0], y: pts[k][1], level: -1 }, pis: [], tracks: 2 }); }
     await pause(700);
     for (const p of pts.slice(0, 3)) { await c.edit({ op: 'addStation', at: { kind: 'node', node: near(p) }, platform: 200, name: '' }); await pause(300); }
     await c.edit({ op: 'constructAll' });

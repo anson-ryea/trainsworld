@@ -11,8 +11,8 @@
 
 import { inkOn } from "../game/palette";
 import { isLineShape, type LineShape } from "../game/lineShape";
-import { bulletNode } from "./bullet";
-import { hoverHeld, isModifierKey } from "./blurHold";
+import { bulletNode } from "../game/bullet";
+import { hoverHeld, isModifierKey } from "../game/blurHold";
 import { mobileDevice } from "../workers/deviceMemory";
 
 /** T-1817: a line's bullet inside a hover's text, drawn as a small chip (`tipBullet`), in its shape (T-3319). */
@@ -30,6 +30,11 @@ export const tipStrip = (colours: string[], stops = false, weights?: number[]) =
 /** T-2772: a line of its own under a strip with a name at each end, the first left, the second right, each cut short with an ellipsis */
 const ENDS = /^\u000e([^\u001f]*)\u001f([^\u001f]*)$/;
 export const tipEnds = (a: string, b: string) => `\u000e${a.replace(/[\u0000-\u001f]/g, " ")}\u001f${b.replace(/[\u0000-\u001f]/g, " ")}`;
+/** T-2337: a line of its own in a hover's text drawn as a small bar plot (`tipBars`), one bar per cell as tall as
+ * its share of a full plot, in its colour, faded where `dim`; a dashed line marks `mark` of the plot's height. */
+const BARS = /^\x10([\d.]+)\|([^\x11]*)\x11$/;
+export const tipBars = (cells: { h: number; colour: string; dim?: boolean }[], mark: number) =>
+  `\x10${mark.toFixed(3)}|${cells.map((c) => `${Math.max(0, Math.min(1, c.h)).toFixed(3)}~${c.colour}~${c.dim ? 1 : 0}`).join(";")}\x11`;
 const STOP_CELL_PX = 6;
 /** a station dot and the gaps either side of it, and the widest a hover's text runs (`.tool-tag`) */
 const STOP_DOT_PX = 9, TAG_TEXT_PX = 328;
@@ -82,25 +87,37 @@ function gridCells(d: HTMLElement, text: string) {
   }
 }
 
-/** T-4068: a line of its own in a hover's text drawn in grey (`tipMuted`), for a side note such as a
- * shortcut. A phone has no Shift key, so there the line is left out. */
-const MUTED = "\u0008";
-export const tipMutedLine = (text: string) => MUTED + text;
-export const tipMuted = (text: string) => "\n" + tipMutedLine(text);
+/** T-4068 (T-5157: via `data-tip-muted` attribute instead of an in-band control char): a grey side
+ * note line under the main hover text (e.g. a shortcut). Omitted on phones, which have no Shift key. */
+function mutedEl(line: string): HTMLElement {
+  const d = document.createElement("div");
+  d.className = "tip-muted";
+  appendText(d, line);
+  return d;
+}
 
 /** One line of a hover's text (or a table's cell): a strip, a table, or text with bullets. A bullet
  * with no letter is a plain square of its colour. */
 function lineEl(line: string): HTMLElement {
   const d = document.createElement("div");
-  if (line.startsWith(MUTED)) {
-    d.className = "tip-muted";
-    appendText(d, line.slice(MUTED.length));
-    return d;
-  }
   const strip = STRIP.exec(line);
   if (strip) {
     d.className = strip[1] ? "tip-strip stops" : "tip-strip"; // i18n-ignore (CSS)
     stripCells(d, strip[2].split(";"), !!strip[1]);
+    return d;
+  }
+  const bars = BARS.exec(line);
+  if (bars) {
+    d.className = "tip-bars";
+    d.style.setProperty("--mark", `${Number(bars[1]) * 100}%`); // i18n-ignore (CSS)
+    for (const c of bars[2].split(";")) {
+      const [h, colour, dim] = c.split("~");
+      const bar = document.createElement("i");
+      bar.style.height = `${Number(h) * 100}%`;
+      bar.style.background = colour;
+      if (dim === "1") bar.classList.add("dim");
+      d.append(bar);
+    }
     return d;
   }
   const ends = ENDS.exec(line);
@@ -151,9 +168,12 @@ function fitStrips(tag: HTMLElement) {
   }
 }
 
-/** T-1835: a key named in brackets at the end of a hover's name, "Track (T)", "Build (Shift+1)",
- * "Keep placing (Caps Lock)", is lettered in the theme's accent, the brackets and all faded as a hint (T-2157). */
-const KEY_HINT = /\(((?:Ctrl\+|Shift\+)?(?:[A-Z0-9/,.]|Esc|Enter|Delete|Space|Backspace|Caps Lock|Tab)|\/ or Ctrl\+F)\)/;
+/** T-1835 (T-4327: full-width brackets too, as ja and zh write them): a key named in brackets in the game's own hover text, "Track (T)", "Build (Shift+1)",
+ * "Keep placing (Caps Lock)", is lettered in the theme's accent, the brackets and all faded as a hint (T-2157).
+ * T-6151: only where `tipKeys` marked it, so a name a player typed ("to Beacon Hill (S)") or a count in brackets is shown as written. */
+const KEY_HINTS = /[(（](?:(?:Ctrl\+|Shift\+)?(?:[A-Z0-9/,.+=-]|Esc|Enter|Delete|Space|Backspace|Caps Lock|Tab)|\/ or Ctrl\+F)[)）]/g;
+export const tipKeys = (text: string) => text.replace(KEY_HINTS, "\u0012$&\u0013");
+const KEY_HINT = /\u0012([(（])([^\u0013]*)([)）])\u0013/;
 /** T-1851: a negative amount of money in a hover ("−$1.2M", the minus `money()` writes) is red, as in the panels. */
 const NEG_MONEY = /(−\$[\d.,]+[KMBT]?)/;
 function appendText(d: HTMLElement, text: string) {
@@ -168,17 +188,19 @@ function appendText(d: HTMLElement, text: string) {
   }
 }
 /** T-2863: a phone or tablet has no keys, so the hints go (and the space before each) */
-const KEY_HINT_GONE = new RegExp(" ?" + KEY_HINT.source, "g");
+const KEY_HINT_GONE = / ?\u0012[^\u0013]*\u0013/g;
 function appendWithKeys(d: HTMLElement, text: string) {
   if (mobileDevice()) text = text.replace(KEY_HINT_GONE, "");
   const parts = text.split(KEY_HINT);
-  for (let i = 0; i < parts.length; i++) {
-    if (i % 2 === 0) { appendText(d, parts[i]); continue; }
+  // split keeps the three groups of each match: opening bracket, key, closing bracket
+  for (let i = 0; i < parts.length; i += 4) {
+    appendText(d, parts[i]);
+    if (i + 3 >= parts.length) break;
     const hint = document.createElement("span"), k = document.createElement("span");
     hint.className = "tip-hint";
     k.className = "tip-key";
-    k.textContent = parts[i];
-    hint.append("(", k, ")");
+    k.textContent = parts[i + 2];
+    hint.append(parts[i + 1], k, parts[i + 3]);
     d.append(hint);
   }
 }
@@ -217,11 +239,15 @@ export function startTips() {
   };
   const fill = () => {
     const t = el?.getAttribute("data-tip") ?? "";
-    if (!t || !el?.isConnected) return hide();
-    const fresh = t !== text;
+    const m = mobileDevice() ? "" : (el?.getAttribute("data-tip-muted") ?? "");
+    if ((!t && !m) || !el?.isConnected) return hide();
+    const key = `${t}\0${m}`;
+    const fresh = key !== text;
     if (fresh) {
-      text = t;
-      tag.replaceChildren(...t.split("\n").filter((l) => !(l.startsWith(MUTED) && mobileDevice())).map(lineEl));
+      text = key;
+      const lines = t ? t.split("\n").map(lineEl) : [];
+      if (m) for (const l of m.split("\n")) lines.push(mutedEl(l));
+      tag.replaceChildren(...lines);
     }
     if (tag.style.display === "none") raise();
     tag.style.display = "";
@@ -245,7 +271,7 @@ export function startTips() {
     px = e.clientX;
     py = e.clientY;
     const target = e.target instanceof Element ? e.target : null;
-    const found = target?.closest("[data-tip], [title]") ?? null;
+    const found = target?.closest("[data-tip], [data-tip-muted], [title]") ?? null;
     if (found?.hasAttribute("title")) {
       const t = found.getAttribute("title");
       found.removeAttribute("title");
@@ -256,7 +282,7 @@ export function startTips() {
       el = found;
       text = "";
       if (!el) return hide();
-      watch.observe(el, { attributes: true, attributeFilter: ["data-tip"] });
+      watch.observe(el, { attributes: true, attributeFilter: ["data-tip", "data-tip-muted"] });
     }
     fill();
   };
@@ -282,7 +308,7 @@ export function startTips() {
     clearTimeout(linger);
     swallow = false; // a hold that ended without a click (a long press can end in none)
     if (e.pointerType !== "touch") return;
-    const found = e.target instanceof Element ? e.target.closest("[data-tip]") : null;
+    const found = e.target instanceof Element ? e.target.closest("[data-tip], [data-tip-muted]") : null;
     if (!found) return;
     const x = e.clientX, y = e.clientY;
     hold = { x, y, found, timer: setTimeout(() => {

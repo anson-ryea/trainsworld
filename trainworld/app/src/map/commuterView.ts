@@ -1,4 +1,4 @@
-// Commuter bubbles (T-097, SPEC 8), Anita's Subway Builder style view: where commuters live (or
+// Commuter bubbles (T-097, SPEC 8), Anita's view: where commuters live (or
 // work), as bubbles sized by people and coloured by how they travel, aggregated to H3 parents by
 // zoom. A click on a bubble, or a long press and a drag over several, selects them (a
 // `commuters` selection, so Escape and an empty click clear it): the map then shows the selected
@@ -17,14 +17,14 @@ import type { Map as MlMap } from "maplibre-gl";
 import { activeCity, cityById, getWorldFrame, viewedZone, worldFrameEpoch, type CityId } from "../game/cities";
 import { lngLatToPack } from "../game/coords";
 import { nearbyZones } from "../game/zones";
-import { cellModes, cityCells, demandAskTurn, demandUpdating, demandView, flows, legsKey, type CellModes, type CityCells, type DemandView, type FarEnd, type Flows, type PurposeTrips } from "../game/demand";
+import { cellModes, cityCells, demandAskTurn, demandUpdating, demandView, flows, legsKey, retryStale, type CellModes, type CityCells, type DemandView, type FarEnd, type Flows, type PurposeTrips } from "../game/demand";
 import { count, wholeDistance } from "../game/format";
 import { BUBBLE_ALPHA, bubbleSchemeKey, purposeColour3, purposeSchemeOn, setBubbleColours, setBubbleShade } from "../game/palette";
 import { dealFlows } from "../game/farChunks";
 import { GROUP_SAMPLE_SIDE, openFarTrip, tripOpenedFrom, type TripPlaces } from "../game/trip";
 import { compass, stationNameNear } from "../game/places";
 import { PURPOSE_CLASS, type PurposeFilter } from "../game/purposes";
-import { tripWords } from "../ui/inspector/tripText";
+import { tripWords } from "../game/tripText";
 import type { BubbleEnd, CommutersOneWay, Selection } from "../game/types";
 import { display, purposeFilter, selection, mapShade, selectMode, shownDayPhrase, tool } from "../game/ui";
 import { world } from "../game/world";
@@ -37,7 +37,8 @@ import { logShare, modeBar, purposeLines, type PurposeSplit } from "./modeBar";
 import { addFinder, discAt, pointerAt, type Pointer } from "./demandHover";
 import { bubbleLevel, LINE, type DemandOverlay } from "./demandOverlay";
 import { anchor, anchorShift, kAtY, toLocal, type Anchor } from "./geo";
-import { purposeRows, ROW_PURPOSES } from "./purposeRows";
+import { purposeRows, ROW_PURPOSES, rowModes } from "./purposeRows";
+import { totalFlows, type Shared } from "./selectionTotal";
 
 
 export interface Place {
@@ -45,8 +46,9 @@ export interface Place {
   riders: number;
 }
 /** A bubble selection as the inspector shows it. `far` is null while its far end is being asked for. */
-/** `totals`: the selection's trip legs by train, walking, driving and no route (T-2215) */
-export const commuterPick = signal<{ sel: Selection; totals: [number, number, number, number]; purposes?: PurposeTrips[]; far: { totals: [number, number, number]; places: Place[] } | null;
+/** `totals`: the selection's trip legs by train, walking, driving and no route (T-2215); null while a
+ * Total selection waits for its far end, which says what its two ends share */
+export const commuterPick = signal<{ sel: Selection; totals: [number, number, number, number] | null; purposes?: PurposeTrips[]; far: { totals: [number, number, number, number]; places: Place[] } | null;
   /** the map's purpose filter the totals and far end count (T-158) */
   purpose?: PurposeFilter;
   /** the selection's centre, longitude and latitude (T-323) */
@@ -100,30 +102,9 @@ const endTotal = (m: CellModes, end: BubbleEnd): Float32Array => {
 /** The far end of a selection at `end`: Total's far end is both ends too. */
 const otherEnd = (end: BubbleEnd): BubbleEnd => (end === "home" ? "work" : end === "work" ? "home" : "both");
 
-/** Two directions' far ends as one (T-1903: a Total selection's), cells merged. */
-function mergeFar(a: FarEnd, b: FarEnd): FarEnd {
-  const at = new Map<number, number>(), cells: number[] = [];
-  for (const f of [a, b]) for (const c of f.cells) if (!at.has(c)) (at.set(c, cells.length), cells.push(c));
-  const n = cells.length, rail = new Float32Array(n), walk = new Float32Array(n), drive = new Float32Array(n);
-  for (const f of [a, b]) for (let k = 0; k < f.cells.length; k++) {
-    const i = at.get(f.cells[k])!;
-    (rail[i] += f.farRail[k]), (walk[i] += f.farWalk[k]), (drive[i] += f.farDrive[k]);
-  }
-  return { rail: a.rail + b.rail, walk: a.walk + b.walk, drive: a.drive + b.drive, cells: Uint32Array.from(cells), farRail: rail, farWalk: walk, farDrive: drive,
-    cutRail: a.cutRail + b.cutRail, cutWalk: a.cutWalk + b.cutWalk, cutDrive: a.cutDrive + b.cutDrive };
-}
-function mergeFlows(h: Flows, w: Flows): Flows {
-  let byPurpose: Flows["byPurpose"];
-  if (h.byPurpose || w.byPurpose) {
-    byPurpose = new Map();
-    for (const k of new Set([...(h.byPurpose?.keys() ?? []), ...(w.byPurpose?.keys() ?? [])])) {
-      const x = h.byPurpose?.get(k), y = w.byPurpose?.get(k);
-      byPurpose.set(k, x && y ? mergeFar(x, y) : (x ?? y)!);
-    }
-  }
-  // the timing charts sum rows of one name (ui/inspector/PurposeBreakdown.tsx)
-  return { ...mergeFar(h, w), version: h.version, end: h.end, purposes: [...h.purposes, ...w.purposes], byPurpose };
-}
+/** A Total selection's two answers, and what they share (`totalFlows`). */
+type Parts = { home: Flows; work: Flows; shared: Shared };
+
 /** The discs (`DISC` floats each) whose centres are in the box between two pointers: their indices. */
 const discsIn = (discs: Float32Array, a: Anchor, p0: Pointer, p1: Pointer): number[] => {
   const [x0, y0] = toLocal(p0.lng, p0.lat, a), [x1, y1] = toLocal(p1.lng, p1.lat, a);
@@ -165,16 +146,16 @@ type PurposeSplitArrays = { work: Float32Array; other: Float32Array; errands: Fl
  * `f` is the far end as dealt, so every purpose's cells line up with `fe`'s (game/farChunks.ts). */
 function farPurposes(f: Flows, fe: FarEnd, purpose: PurposeFilter) {
   const n = fe.cells.length, work = new Float32Array(n), errands = new Float32Array(n), other = new Float32Array(n);
-  const total = Float32Array.from({ length: n }, (_, k) => fe.farRail[k] + fe.farWalk[k] + fe.farDrive[k]);
+  const total = Float32Array.from({ length: n }, (_, k) => fe.farRail[k] + fe.farWalk[k] + fe.farDrive[k] + fe.farNone[k]);
   if (purpose === "all") {
     const at = new Map<number, number>();
     fe.cells.forEach((c, k) => at.set(c, k));
     const add = (part: FarEnd | undefined, into: Float32Array) => {
-      if (part) part.cells.forEach((c, k) => { const i = at.get(c); if (i !== undefined) into[i] += part.farRail[k] + part.farWalk[k] + part.farDrive[k]; });
+      if (part) part.cells.forEach((c, k) => { const i = at.get(c); if (i !== undefined) into[i] += part.farRail[k] + part.farWalk[k] + part.farDrive[k] + part.farNone[k]; });
     };
     add(f.byPurpose?.get("work"), work);
     add(f.byPurpose?.get("school"), work);
-    add(f.byPurpose?.get("shopping"), errands);
+    add(f.byPurpose?.get("errands"), errands);
     add(f.byPurpose?.get("social"), errands);
   } else if (PURPOSE_CLASS[purpose] === "work") work.set(total);
   else if (PURPOSE_CLASS[purpose] === "errands") errands.set(total);
@@ -420,15 +401,15 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
             built = newBuilt(dv, k.built.purpose, k.built.modes);
             for (const [e, b] of k.built.done) { built.ends.set(e, Promise.resolve(b)); built.done.set(e, b); }
           }
-          else {
+          else if (!cityOverview.peek()) {
             // of an earlier result: shown while the result shown's are asked for, as a nearby zone's stay (T-1533); the
             // zone's cells are kept too (demandClient `cityCells`), so this asks the pool nothing
             const old = newBuilt(k.built.dv, k.built.purpose, k.built.modes), end = display.peek().commuterEnd, epoch = focusEpoch;
             for (const [e, b] of k.built.done) { old.ends.set(e, Promise.resolve(b)); old.done.set(e, b); }
             void (async () => {
-              if (!(await startWorker()) || epoch !== focusEpoch || shown || !worker) return;
+              if (!(await startWorker()) || epoch !== focusEpoch || shown || !worker || cityOverview.peek()) return;
               const b = await endBubbles(old, end, worker);
-              if (epoch !== focusEpoch || shown || display.peek().commuterEnd !== end || purposeFilter.peek() !== old.purpose) return;
+              if (epoch !== focusEpoch || shown || display.peek().commuterEnd !== end || purposeFilter.peek() !== old.purpose || cityOverview.peek()) return;
               showBubbles({ dv: old.dv, end, purpose: old.purpose, bubbles: b, modes: old.modes, src: k.src });
             })();
           }
@@ -442,9 +423,10 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const dv = demandView.value;
     const updating = demandUpdating.value;
     const sel = selection.value;
+    const overview = cityOverview.value;
     // the city's bubbles give way to a selection's own, and to the one bubble per city zoomed far
     // out (T-186)
-    view.setBubblesVisible(d.commuters && sel?.kind !== "commuters" && !cityOverview.value);
+    view.setBubblesVisible(d.commuters && sel?.kind !== "commuters" && !overview);
     // one purpose's legs only under the map's purpose filter (T-158)
     const purpose = purposeFilter.value;
     if (shown && shown.purpose !== purpose) {
@@ -454,7 +436,8 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       view.setBubbles([]);
       drawPick();
     }
-    if (!d.commuters || !dv) return;
+    // T-879: do not spawn bubble workers or recolour hidden local bubbles while the city overview is on show
+    if (!d.commuters || !dv || overview) return;
     const end = d.commuterEnd;
     // a solve's first estimate, and its refined result once the crowding rounds are done
     const settled = !!dv?.final;
@@ -495,10 +478,10 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       if (!(await startWorker())) return again(ask);
       // T-1544: the focus can move between the worker being ready and this, in the same task (a
       // loaded game's first state moves the draw anchor, then fits the camera): its worker is gone
-      if (epoch !== focusEpoch || !worker) return;
+      if (epoch !== focusEpoch || !worker || cityOverview.peek()) return;
       const w = worker;
       const b = await endBubbles(entry, end, w);
-      if (overtaken() || display.peek().commuterEnd !== end) return;
+      if (overtaken() || display.peek().commuterEnd !== end || cityOverview.peek()) return;
       showBubbles({ dv, end, purpose, bubbles: b, modes, src });
       if (selection.peek()?.kind === "commuters") refreshPick();
       buildRest(entry, w, () => built === entry && worker === w && epoch === focusEpoch);
@@ -529,9 +512,10 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const purpose = purposeFilter.value;
     anchorVersion.value; // again at a new draw anchor (T-317)
     demandAskTurn.value; // (T-4501: as the zone in view's)
+    const overview = cityOverview.value;
     // the focused zone's own entry is left for the focus change to take over (above)
     for (const id of [...zones.keys()]) if (!ids.includes(id) && id !== focus) dropZone(id);
-    if (!d.commuters || !dv) return;
+    if (!d.commuters || !dv || overview) return;
     const end = d.commuterEnd;
     for (const id of ids) {
       if (id === focus) continue;
@@ -628,7 +612,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       const errands = new Float32Array(n);
       const cls = PURPOSE_CLASS[purpose];
       if (purpose === "all") {
-        const [mw, mc, ms, ml] = await Promise.all([cellModes("work", zone), cellModes("school", zone), cellModes("shopping", zone), cellModes("social", zone)]);
+        const [mw, mc, ms, ml] = await Promise.all([cellModes("work", zone), cellModes("school", zone), cellModes("errands", zone), cellModes("social", zone)]);
         if (!mw || !mc || !ms || !ml) return false;
         work = endTotal(mw, end);
         const c = endTotal(mc, end), s = endTotal(ms, end), l = endTotal(ml, end);
@@ -818,7 +802,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const end = pairEnd(sel, (f) => {
       const e = farOf(f, shown!.purpose);
       let n = 0;
-      if (e) for (let k = 0; k < e.cells.length; k++) if (qs.has(g.groupOf[e.cells[k]])) n += e.farRail[k] + e.farWalk[k] + e.farDrive[k];
+      if (e) for (let k = 0; k < e.cells.length; k++) if (qs.has(g.groupOf[e.cells[k]])) n += e.farRail[k] + e.farWalk[k] + e.farDrive[k] + e.farNone[k];
       return n;
     });
     // each end's bubbles at the zoom on screen: their trips, and their busiest cell
@@ -832,11 +816,11 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const farSide: Side = new Map(), nearSide: Side = new Map();
     for (let k = 0; k < fe.cells.length; k++) {
       const c = fe.cells[k], q = g.groupOf[c];
-      if (qs.has(q)) tally(farSide, q, c, fe.farRail[k] + fe.farWalk[k] + fe.farDrive[k]);
+      if (qs.has(q)) tally(farSide, q, c, fe.farRail[k] + fe.farWalk[k] + fe.farDrive[k] + fe.farNone[k]);
     }
     const m = shown.modes;
-    const [mt, mw, md] = endModes(m, end);
-    for (const c of sel.cells) tally(nearSide, g.groupOf[c], c, mt[c] + mw[c] + md[c]);
+    const [mt, mw, md, mu] = endModes(m, end);
+    for (const c of sel.cells) tally(nearSide, g.groupOf[c], c, mt[c] + mw[c] + md[c] + mu[c]);
     const busiest = (side: Side) => [...side.values()].filter((s) => s.best >= 0).sort((a, b) => b.n - a.n);
     const farB = busiest(farSide), nearB = busiest(nearSide);
     const bestOf = (b: ReturnType<typeof busiest>) => b.reduce((x, s) => (s.bestN > x.bestN ? s : x), b[0]);
@@ -864,11 +848,11 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
         return sw > 0 ? stationNameNear(sx / sw, sy / sw, GROUP_NAME_M) : "";
       };
       const farN = new Map<number, number>();
-      for (let k = 0; k < fe.cells.length; k++) if (qs.has(g.groupOf[fe.cells[k]])) farN.set(fe.cells[k], fe.farRail[k] + fe.farWalk[k] + fe.farDrive[k]);
+      for (let k = 0; k < fe.cells.length; k++) if (qs.has(g.groupOf[fe.cells[k]])) farN.set(fe.cells[k], fe.farRail[k] + fe.farWalk[k] + fe.farDrive[k] + fe.farNone[k]);
       const samples = nearB.slice(0, GROUP_SAMPLE_SIDE).flatMap((a) => farB.slice(0, GROUP_SAMPLE_SIDE).map((b) => ({ ...pairOf(a.best, b.best), w: a.n * b.n })));
       places.group = {
         near: nearB.length, far: farB.length, samples,
-        nearName: centre(sel.cells, (c) => mt[c] + mw[c] + md[c]),
+        nearName: centre(sel.cells, (c) => mt[c] + mw[c] + md[c] + mu[c]),
         farName: centre(farN.keys(), (c) => farN.get(c) ?? 0),
       };
     }
@@ -1056,10 +1040,11 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
   let nearAnchor: Anchor = anchor(), farAnchor: Anchor = anchor();
   /** the far end summed into every level (in the worker: up to ~80k cells), relative to `farAnchor` */
   let farCells: Groups[] | null = null;
-  let flowAsk = 0, farTries = 0;
+  let flowAsk = 0;
   let lastFlowKey: unknown = null;
+  const flowRetry = signal(0);
   /** the selection's last far-end answer, every purpose in it (T-158) */
-  let lastFlows: { sel: Selection; dv: DemandView | null; f: Flows; parts?: { home: Flows; work: Flows } } | null = null;
+  let lastFlows: { sel: Selection; dv: DemandView | null; f: Flows; parts?: Parts } | null = null;
   /** what `farCells` was summed from */
   let farSource: { f: Flows; purpose: PurposeFilter } | null = null;
   /** T-2892: `of`, a `farCells`, summed again by purpose; only under the Purpose scheme */
@@ -1118,7 +1103,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       far = farCells[level];
       // sized among themselves: the biggest about the area of a bubble's hexagon
       let max = 0;
-      for (let i = 0; i < far.group.length; i++) max = Math.max(max, far.train[i] + far.walk[i] + far.drive[i]);
+      for (let i = 0; i < far.group.length; i++) max = Math.max(max, far.train[i] + far.walk[i] + far.drive[i] + far.none[i]);
       const perTrip = max > 0 ? (0.6 * RES_AREA_M2[level]) / max : 0;
       farDiscs = discs(far, perTrip, BUBBLE_ALPHA, 0, farAnchor);
       farByPurpose = purposeSchemeOn() && farPurp?.of === farCells ? farPurp.levels[level] : null;
@@ -1134,7 +1119,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
   };
   view.onLevel = () => drawPick();
   // ?debug=1 (T-586's check): the selection's far-end bubbles as drawn, with the anchor
-  commuterStats.farProbe = () => (far && farDiscs ? { anchor: farAnchor, discs: farDiscs, near: nearDiscs, group: far.group, train: far.train, walk: far.walk, drive: far.drive } : null);
+  commuterStats.farProbe = () => (far && farDiscs ? { anchor: farAnchor, discs: farDiscs, near: nearDiscs, group: far.group, train: far.train, walk: far.walk, drive: far.drive, none: far.none } : null);
 
   /** The far end's places, named by the station nearest them. */
   const places = (fc: Groups[], A: Anchor): Place[] => {
@@ -1151,7 +1136,8 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const byName = new Map<string, number>();
     // every area, not the biggest few: a row totals all the areas named for it (T-465)
     for (let i = 0; i < a.group.length; i++) {
-      if (a.train[i] + a.walk[i] + a.drive[i] <= 0) continue;
+      const tot = a.train[i] + a.walk[i] + a.drive[i] + a.none[i];
+      if (tot <= 0) continue;
       let best = Infinity, name = "";
       for (const s of st) {
         const dd = Math.hypot(s.at[0] - a.x[i], s.at[1] - a.y[i]);
@@ -1159,7 +1145,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       }
       const k = kAtY(a.y[i], A);
       if (best > 3000 * k) name = `${wholeDistance(Math.hypot(a.x[i] - cx, a.y[i] - cy) / k)} ${compass(a.x[i] - cx, -(a.y[i] - cy))}`;
-      byName.set(name, (byName.get(name) ?? 0) + a.train[i] + a.walk[i] + a.drive[i]);
+      byName.set(name, (byName.get(name) ?? 0) + tot);
     }
     return [...byName].map(([name, riders]) => ({ name, riders })).sort((p, q) => q.riders - p.riders);
   };
@@ -1169,18 +1155,29 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
    * while a solve is under way, when a purpose's regional part may lag all purposes' (each is kept
    * apart while the workers are busy) and the difference would show as inter-city trips: the rows
    * on show stay, and the result's final asks again (`refreshPick`) */
-  const regionalRows = async (sel: Extract<Selection, { kind: "commuters" }>, f: Flows): Promise<PurposeTrips[] | null> => {
+  const regionalRows = async (sel: Extract<Selection, { kind: "commuters" }>, f: Flows, parts: Parts | undefined): Promise<PurposeTrips[] | null> => {
     for (let tries = 0; tries < 5; tries++) {
       if (!demandView.peek()?.final || demandUpdating.peek()) return null;
       const [all, ...ms] = await Promise.all([cellModes("all"), ...ROW_PURPOSES.map(([k]) => cellModes(k))]);
       if (selection.peek() !== sel) return f.purposes;
       if (all && ms.every((m) => m && m.version === all.version && m.day === all.day)) {
         const by = new Map(ROW_PURPOSES.map(([k], i) => [k, ms[i]!]));
-        return purposeRows(f.purposes, sel.cells, (m) => endModes(m, sel.end), all, by, all.day);
+        const legs = (m: CellModes, key: PurposeFilter) => rowModes(selectionLegs(m, sel, key, parts));
+        return purposeRows(f.purposes, legs, all, by, all.day);
       }
       await new Promise((done) => setTimeout(done, 1500));
     }
     return f.purposes;
+  };
+
+  /** The selection's trip legs by train, walking, driving and no route from `purpose`'s cell legs
+   * `m`, each trip once: a Total selection's less what its two ends share (`parts`). */
+  const selectionLegs = (m: CellModes, sel: Extract<Selection, { kind: "commuters" }>, purpose: PurposeFilter, parts: Parts | undefined): [number, number, number, number] => {
+    const ends = endModes(m, sel.end);
+    const out: [number, number, number, number] = [0, 0, 0, 0];
+    for (let k = 0; k < 4; k++) for (const c of sel.cells) out[k] += ends[k][c];
+    parts?.shared(purpose).forEach((v, k) => (out[k] = Math.max(0, out[k] - v)));
+    return out;
   };
 
   const refreshPick = () => {
@@ -1188,9 +1185,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     if (sel?.kind !== "commuters" || !shown) return;
     const t0 = performance.now();
     const m = shown.modes;
-    const [mt, mw, md, mu] = endModes(m, sel.end);
-    const totals: [number, number, number, number] = [0, 0, 0, 0];
-    for (const c of sel.cells) (totals[0] += mt[c]), (totals[1] += mw[c]), (totals[2] += md[c]), (totals[3] += mu[c]);
+    const [mt, mw, md] = endModes(m, sel.end);
     // T-323: the selection's centre (longitude, latitude), its cells weighted by their trip legs, for
     // the panel's closest stations
     let at: [number, number] | undefined;
@@ -1204,52 +1199,55 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     }
     const prev = commuterPick.peek();
     const purpose = shown.purpose;
-    const keepFar = prev?.sel === sel && prev.purpose === purpose ? prev.far : null;
-    commuterPick.value = { sel, totals, far: keepFar, purposes: prev?.sel === sel ? prev.purposes : undefined, purpose, at };
+    const kept = prev?.sel === sel && prev.purpose === purpose ? prev : null;
+    // a Total's totals come only with its far end (below): `shown`'s legs may be of an earlier result
+    // than the one that says what its two ends share. Until then those on show stay
+    const totals = sel.end !== "both" ? selectionLegs(m, sel, purpose, undefined) : kept?.totals ?? null;
+    commuterPick.value = { sel, totals, far: kept?.far ?? null, purposes: prev?.sel === sel ? prev.purposes : undefined, purpose, at };
     drawPick();
     commuterStats.selectMs = performance.now() - t0;
     // the far end: asked again when the selection or the demand result changes, and summed
     // again for another purpose filter from the answer in hand (T-158)
     const dv = demandView.peek();
-    const key = [sel, dv, purpose, anchor().version]; // the far end is summed again at a new draw anchor (T-317)
+    const key = [sel, dv, purpose, anchor().version, flowRetry.peek()]; // the far end is summed again at a new draw anchor (T-317)
     if ((lastFlowKey as unknown[] | null)?.every((v, i) => v === key[i])) return;
     lastFlowKey = key;
-    if (prev?.sel !== sel) farTries = 0;
     const ask = ++flowAsk;
     const t1 = performance.now();
     commuterStats.pickAt = t1;
+    const one = (end: "home" | "work", cells: Uint32Array) => retryStale(flows(end, cells), flowRetry, () => ask === flowAsk);
     const both = async (cells: Uint32Array) => {
-      const [h, w] = await Promise.all([flows("home", cells), flows("work", cells)]);
-      return h && w ? { f: mergeFlows(h, w), parts: { home: h, work: w } } : null;
+      const [h, w] = await Promise.all([one("home", cells), one("work", cells)]);
+      if (!h || !w) return null;
+      const { f, shared } = totalFlows(h, w, cells);
+      return { f, parts: { home: h, work: w, shared } };
     };
     const answer = lastFlows?.sel === sel && lastFlows.dv === dv ? Promise.resolve({ f: lastFlows.f, parts: lastFlows.parts })
-      : sel.end === "both" ? both(Uint32Array.from(sel.cells)) : flows(sel.end, Uint32Array.from(sel.cells)).then((f) => (f ? { f, parts: undefined } : null));
-    void answer.then(async (got) => {
+      : sel.end === "both" ? both(Uint32Array.from(sel.cells)) : one(sel.end, Uint32Array.from(sel.cells)).then((f) => (f ? { f, parts: undefined } : null));
+    const asked = sel.end === "both" ? retryStale(cellModes(purpose), flowRetry, () => ask === flowAsk) : null;
+    void Promise.all([answer, asked]).then(async ([got, bothLegs]) => {
       if (ask !== flowAsk || selection.peek() !== sel || !worker) return;
       // null: the workers moved on, or (T-2523) hold no solve of the result shown yet (a cached result's, until
-      // its fresh solve is sent): while a solve runs it is asked again soon, else at the next demand result
-      if (!got) {
-        if (demandUpdating.peek()) window.setTimeout(() => { if (ask === flowAsk && selection.peek() === sel) { lastFlowKey = null; refreshPick(); } }, Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** farTries++));
-        return;
-      }
-      farTries = 0;
+      // its fresh solve is sent): asked again at the next result, or by `retryStale`
+      if (!got || (asked && !bothLegs)) return;
       const f = got.f;
       lastFlows = { sel, dv, f, parts: got.parts };
       commuterStats.flowsAt = performance.now();
       commuterStats.flowsMs = commuterStats.flowsAt - t1;
       const fe = farOf(dealtOf(f, purpose), purpose);
       commuterStats.farCells = fe?.cells.length ?? 0;
-      const ft: [number, number, number] = fe ? [fe.rail - fe.cutRail, fe.walk - fe.cutWalk, fe.drive - fe.cutDrive] : [0, 0, 0];
+      const ft: [number, number, number, number] = fe ? [fe.rail - fe.cutRail, fe.walk - fe.cutWalk, fe.drive - fe.cutDrive, fe.none - fe.cutNone] : [0, 0, 0, 0];
       // summed into the bubble levels in the worker, not here
       const id = nextId++;
       const summed = await new Promise<Summed>((done) => {
         pending.set(id, done);
         const none = new Float32Array(0);
-        const msg: ToCommuters = { kind: "sum", id, cells: fe?.cells ?? new Uint32Array(0), train: fe?.farRail ?? none, walk: fe?.farWalk ?? none, drive: fe?.farDrive ?? none };
+        const msg: ToCommuters = { kind: "sum", id, cells: fe?.cells ?? new Uint32Array(0), train: fe?.farRail ?? none, walk: fe?.farWalk ?? none, drive: fe?.farDrive ?? none, none: fe?.farNone ?? none };
         sync(worker!);
         worker!.postMessage(msg);
       });
-      if (ask !== flowAsk || selection.peek() !== sel) return;
+      const cur = commuterPick.peek();
+      if (ask !== flowAsk || selection.peek() !== sel || cur?.sel !== sel) return;
       const t2 = performance.now();
       commuterStats.summedAt = t2;
       farCells = summed.levels;
@@ -1257,9 +1255,8 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
       farAnchor = summed.anchor;
       // T-3510: the purpose rows with the trips with other places come after the far end (the rows
       // already shown for this selection stay meanwhile)
-      const shownRows = commuterPick.peek()?.sel === sel ? commuterPick.peek()?.purposes : undefined;
-      commuterPick.value = { sel, totals, purposes: shownRows, far: { totals: ft, places: places(farCells, farAnchor) }, purpose, at };
-      void regionalRows(sel, f).then((rows) => {
+      commuterPick.value = { ...cur, totals: bothLegs ? selectionLegs(bothLegs, sel, purpose, got.parts) : cur.totals, far: { totals: ft, places: places(farCells, farAnchor) } };
+      void regionalRows(sel, f, got.parts).then((rows) => {
         const cur = commuterPick.peek();
         if (ask !== flowAsk || selection.peek() !== sel || cur?.sel !== sel || (!rows && cur.purposes)) return;
         commuterPick.value = { ...cur, purposes: rows ?? f.purposes };
@@ -1275,6 +1272,7 @@ export function startCommuterView(map: MlMap, view: DemandOverlay) {
     const sel = selection.value;
     demandView.value;
     anchorVersion.value;
+    flowRetry.value;
     if (sel?.kind !== "commuters") {
       flowAsk++;
       farCells = null;

@@ -8,7 +8,8 @@
 
 use super::boarding::{shape_cum, shape_strength, PERIODS, SHAPE};
 use super::params::*;
-use super::service::{lattice_deps_local, Lattice, LineSvc};
+use super::moves::Move;
+use super::service::{lattice_deps_local_moved, Lattice, LineSvc};
 
 /// The shortest and longest wait any rider tolerates, seconds (Anita, 2026-10-21: "ramp from like
 /// 0.5-6 hrs"). Log-uniform between: a business rider and a leisure one differ by a factor.
@@ -17,6 +18,8 @@ pub const TOL_MAX_S: f64 = 6.0 * 3600.0;
 /// The step the tolerance ramp is summed in, seconds.
 const STEP_S: f64 = 60.0;
 const DAY: f64 = 86400.0;
+
+pub mod gaps;
 
 /// The share of riders who would wait `wait` seconds.
 pub fn within(wait: f64) -> f64 {
@@ -245,37 +248,7 @@ pub fn stop_mask(deps: &[f64]) -> Mask {
     mask
 }
 
-/// Demand's marks in a `line_span` beside a share in 0..1: a stop the run passes on the other track,
-/// where nobody boards or gets off (T-3332); one where riders only get off (T-4013); and one where
-/// they only board, stored as this plus the share (T-4013).
-pub const SPAN_PASS: f32 = -1.0;
-pub const SPAN_NO_BOARD: f32 = -2.0;
-pub const SPAN_NO_ALIGHT: f32 = 2.0;
-
-/// A `line_span` value read: the share of riders with a train due within their tolerance, whether
-/// riders may board there, and whether they may get off.
-#[inline]
-pub fn stop_span(v: f32) -> (f32, bool, bool) {
-    if v <= -1.5 {
-        (0.0, false, true)
-    } else if v < 0.0 {
-        (0.0, false, false)
-    } else if v >= 1.5 {
-        (v - SPAN_NO_ALIGHT, true, false)
-    } else {
-        (v, true, true)
-    }
-}
-
-/// A `line_span` value with its share held to 0..1 and its marks kept.
-pub fn span_clamped(v: f32) -> f32 {
-    match stop_span(v) {
-        (_, false, true) => SPAN_NO_BOARD,
-        (_, false, false) => SPAN_PASS,
-        (phi, true, false) => SPAN_NO_ALIGHT + phi.clamp(0.0, 1.0),
-        (phi, true, true) => phi.clamp(0.0, 1.0),
-    }
-}
+pub use crate::shared::{span_clamped, stop_span, SPAN_NO_ALIGHT, SPAN_NO_BOARD, SPAN_PASS};
 
 /// `phi` per period for one stop (`stop_mask`), rounded to hundredths so a share that does not
 /// move compares equal to the bit.
@@ -284,10 +257,10 @@ pub fn stop_phi(deps: &[f64]) -> [f32; PERIODS] {
 }
 
 /// Each stop's departures in a steady day of pattern `lat` for run `r`, local time, sorted.
-pub fn stop_deps(ls: &LineSvc, lat: &Lattice, r: usize) -> Vec<Vec<f64>> {
+pub fn stop_deps(ls: &LineSvc, lat: &Lattice, mv: &[Move], r: usize) -> Vec<Vec<f64>> {
     let mut first = vec![];
-    lattice_deps_local(lat, r, DAY, 2.0 * DAY, &mut first);
-    (0..ls.stops.len())
+    lattice_deps_local_moved(lat, mv, r, DAY, 2.0 * DAY, &mut first);
+    (0..ls.run_stop_count(r))
         .map(|k| {
             let mut deps: Vec<f64> = first.iter().map(|&(d, lev, _, _)| (d + ls.runs[r].prof[lev as usize].dep.get(k).copied().unwrap_or(0.0)).rem_euclid(DAY)).collect();
             deps.sort_by(f64::total_cmp);
@@ -296,21 +269,19 @@ pub fn stop_deps(ls: &LineSvc, lat: &Lattice, r: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
-/// A line's `phi`, `[(period * 2 + run) * n + stop]` with each run's stops in its travel order (the
-/// boarding account's layout), from its steady pattern `lat`, with demand's marks
-/// (`demand::network::stop_span`): `SPAN_PASS` at a stop the run passes on the other track (T-3332),
-/// where demand boards and alights nobody; at a stop of `LineSvc::only` (T-4013) `SPAN_NO_BOARD`, or
-/// `SPAN_NO_ALIGHT` plus the share.
-pub fn line_span(ls: &LineSvc, lat: &Lattice) -> Vec<f32> {
+/// A line's `phi`, `[(period * 2 + run) * n + stop]` (or `period * (n0 + n1) + run_off + stop` for
+/// an asymmetric exact line, T-4897) with each run's stops in its travel order (the boarding account's
+/// layout), from its steady pattern `lat`, with demand's marks (`demand::network::stop_span`):
+/// `SPAN_PASS` at a stop the run passes on the other track (T-3332), where demand boards and alights
+/// nobody; at a stop of `LineSvc::only` (T-4013) `SPAN_NO_BOARD`, or `SPAN_NO_ALIGHT` plus the share.
+pub fn line_span(ls: &LineSvc, lat: &Lattice, mv: &[Move]) -> Vec<f32> {
     use crate::track::net::{ALIGHT_ONLY, BOARD_ONLY};
-    let n = ls.stops.len();
-    let mut out = vec![0.0f32; PERIODS * 2 * n];
+    let mut out = vec![0.0f32; ls.span_len()];
     for r in 0..2 {
-        for (k, deps) in stop_deps(ls, lat, r).iter().enumerate() {
-            // run 1 lists its stops in its travel order, the line's backwards
-            let only = ls.only.get(if r == 0 { k } else { n - 1 - k }).copied().unwrap_or(0);
+        for (k, deps) in stop_deps(ls, lat, mv, r).iter().enumerate() {
+            let only = ls.stop_only_at(r, k);
             for (q, phi) in stop_phi(deps).into_iter().enumerate() {
-                out[(q * 2 + r) * n + k] = match only {
+                out[ls.span_slot(q, r, k)] = match only {
                     _ if ls.runs[r].passes(k) => SPAN_PASS,
                     ALIGHT_ONLY => SPAN_NO_BOARD,
                     BOARD_ONLY => SPAN_NO_ALIGHT + phi,
@@ -324,7 +295,7 @@ pub fn line_span(ls: &LineSvc, lat: &Lattice) -> Vec<f32> {
 
 /// What `line_span` reads, hashed (FNV-1a), so the clock worker works out again only lines whose
 /// departures changed.
-pub fn span_key(ls: &LineSvc, lat: &Lattice) -> u64 {
+pub fn span_key(ls: &LineSvc, lat: &Lattice, mv: &[Move]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     let mut add = |v: u64| {
         for b in v.to_le_bytes() {
@@ -333,6 +304,9 @@ pub fn span_key(ls: &LineSvc, lat: &Lattice) -> u64 {
         }
     };
     add(ls.stops.len() as u64);
+    if ls.asymmetric {
+        add(ls.run_stop_count(1) as u64 | (1 << 42));
+    }
     for lev in 0..SLOTS {
         add(lat.tph[lev].to_bits() as u64);
         add(lat.off[lev].to_bits());
@@ -341,6 +315,14 @@ pub fn span_key(ls: &LineSvc, lat: &Lattice) -> u64 {
     add(lat.lead.to_bits());
     // T-3542: moved hours (nothing at the default hours, so their keys stay as they were)
     for v in lat.hours.words() { add(v); }
+    // T-5116: exact daily schedule (nothing for period-mode lines)
+    if let Some(d) = &lat.daily {
+        let mut dw = vec![];
+        d.words(&mut dw);
+        for v in dw { add(v); }
+    }
+    // T-4544: nothing for a line without moves
+    for v in super::moves::words(mv) { add(v); }
     // T-4013: nothing for a line without, so its key stays as it was
     for (k, &o) in ls.only.iter().enumerate().filter(|x| *x.1 != 0) {
         add(k as u64 | (o as u64) << 32 | 1 << 41);

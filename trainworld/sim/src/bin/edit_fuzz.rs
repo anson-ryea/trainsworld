@@ -7,7 +7,8 @@
 //!
 //! The track bytes are a save's network part (after the gzip, magic and JSON header, as for edit_bench). An episode
 //! starts from the save and runs up to <steps> ops; one that panics writes <out dir>/panic-<seed>-<ep>.txt, its ops
-//! one per line ("name v0 v1 ...", the panic on the first line), which replay and shrink read.
+//! one per line ("name v0 v1 ...", the panic on the first line), which replay and shrink read. TW_SKIP_STALE=1 leaves
+//! out the stale-runs invariant, which a removed station or piece trips in nearly every episode on a big save (T-4127).
 
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -41,7 +42,7 @@ fn watchdog() {
 use trainworld_sim::track::wasm::TrackApi;
 
 thread_local! {
-    static LAST: RefCell<String> = RefCell::new(String::new());
+    static LAST: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 struct Rng(u64);
@@ -248,12 +249,7 @@ fn gen(a: &TrackApi, vw: &View, r: &mut Rng) -> Option<Op> {
         85 => Op::new("stationTracks", vec![f(st?.0), r.below(2) as f64]),
         86 => Op::new("reverseStation", vec![f(st?.0)]),
         87 => Op::new("stationWay", vec![f(st?.0), r.f() * std::f64::consts::TAU]),
-        88..=89 => {
-            let e = ed?;
-            let (x, y) = on_edge(a, e.0, 0.2 + 0.6 * r.f())?;
-            Op::new(if r.below(2) == 0 { "previewCrossover" } else { "crossover" }, vec![f(e.0), x, y])
-        }
-        90 => Op::new("pairs", vec![f(ln?), r.below(2) as f64]),
+        88..=89 => Op::new("addPoint", vec![f(ed?.0)]),
         91 => Op::new("lineOneWay", vec![f(ln?), r.below(2) as f64]),
         92 => Op::new("fast", vec![f(ln?), r.below(2) as f64]),
         93 => Op::new("trains", vec![f(ln?), r.below(6) as f64, r.below(6) as f64, r.below(4) as f64]),
@@ -261,8 +257,7 @@ fn gen(a: &TrackApi, vw: &View, r: &mut Rng) -> Option<Op> {
         95 => Op::new("blueprintOff", vec![f(ed?.0), r.below(2) as f64]),
         96 => Op::new("stationProps", vec![f(st?.0), [100.0, 200.0, 400.0][r.below(3)]]),
         97 => Op::new("flying", vec![f(nd?.0), r.below(2) as f64]),
-        98 => Op::new("sortStops", vec![f(ln?)]),
-        99..=101 => Op::new("lineLook", vec![f(ln?), (r.next() & 0xffffff) as f64, r.below(2) as f64]),
+        98..=101 => Op::new("lineLook", vec![f(ln?), (r.next() & 0xffffff) as f64, r.below(2) as f64]),
         _ => Op::new("constructLine", vec![f(ln?)]),
     })
 }
@@ -287,13 +282,13 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.set_route_hsr(v[11] == 4.0);
             a.set_route_ramp(v[11] == 2.0);
             a.set_route_beside(u32::MAX, u32::MAX);
-            a.set_route_join(&[f64::NAN; 4]);
+            a.set_route_pick(&[-1.0; 6]);
             let ends = &v[..10];
             if op.k == "route" {
                 a.add_route(ends, &[], v[10] as u8, v[11] == 2.0);
             } else {
                 a.preview_route(ends, &[], v[10] as u8, v[11] == 2.0);
-                let _ = (a.preview_marks(), a.preview_leg_curves(), a.route_joins(), a.route_arc(), a.route_flyovers_flat(), a.preview_ground());
+                let _ = (a.preview_marks(), a.preview_leg_curves(), a.route_ways(), a.route_arc(), a.route_flyovers_flat(), a.preview_ground());
             }
         }
         "stationEdge" => {
@@ -330,16 +325,16 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.delete_pieces(&[u(0)], &[]);
         }
         "addTrack" => {
-            
+            a.add_track(&[u(0)], v[1] as i32);
         }
         "deleteTrack" => {
-            
+            a.delete_tracks(&[u(0)], &[v[1] as u8]);
         }
         "edgesTracks" => {
             a.set_edges_tracks(&[u(0)], v[1] as u8);
         }
         "rebuild" => {
-            a.rebuild_pieces(&[u(0)], &[], v[1] as i32, v[2] as i32, v[3] as i32);
+            a.rebuild_pieces(&[u(0)], &[], v[1] as f64, v[2] as i32, v[3] as i32);
         }
         "construct" => {
             let e = u(0);
@@ -374,8 +369,8 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.turn_end(u(0), u(1));
         }
         "insertStopQ" => {
-            a.insert_stop(u(0), u(1));
-            a.stop_gap(u(0), u(1));
+            a.click_path(u(0), u(1));
+            a.route_faults(&[u(0)], &[u(1)]);
         }
         "dropStop" => {
             a.drop_stop(u(0), u(1));
@@ -397,9 +392,6 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             let s: Vec<u32> = v[1..].iter().map(|&x| x as u32).collect();
             a.set_stops(u(0), &s);
         }
-        "sortStops" => {
-            a.sort_stops(u(0));
-        }
         "lineLook" => {
             let name = a.line_name(u(0));
             if v[2] > 0.0 {
@@ -410,7 +402,7 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             }
         }
         "level" => {
-            a.set_edges_level(&[u(0)], v[1] as i8);
+            a.set_edges_level(&[u(0)], (v[1] as i8) as f64);
         }
         "kind" => {
             a.set_edges_kind(&[u(0)], v[1] as i32);
@@ -420,6 +412,9 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.set_edges_oneway(&[u(0)], &[v[1] as u8]);
         }
         "trackWay" => {
+            a.track_way_reach(&[u(0)], &[v[1] as u8]);
+            a.track_way_effects(&[u(0)], &[v[1] as u8], &[v[2] as u8]);
+            a.set_tracks_way(&[u(0)], &[v[1] as u8], &[v[2] as u8]);
         }
         "moveNode" => {
             a.set_design_speed(160.0);
@@ -451,16 +446,6 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
             a.flyover_cost(u(0));
             a.set_flying(u(0), v[1] > 0.0);
         }
-        "crossover" => {
-            a.add_crossover(u(0), v[1], v[2]);
-        }
-        "previewCrossover" => {
-            a.preview_crossover(u(0), v[1], v[2]);
-        }
-        "pairs" => {
-            a.line_pairs_why(u(0));
-            a.set_line_pairs(u(0), v[1] > 0.0);
-        }
         "lineOneWay" => {
             a.set_line_one_way(u(0), v[1] > 0.0);
         }
@@ -480,18 +465,31 @@ fn apply(a: &mut TrackApi, op: &Op, now: f64) {
 /// The reads the game makes after an edit (its state rows, the clock's trips and markers), for the changed lines
 /// and edges, or every line when all is set.
 fn reads(a: &mut TrackApi, now: f64, all: bool) {
-    let stale = a.stale_runs();
-    assert!(stale.is_empty(), "stale service runs (line, run, entry): {stale:?}");
-    let bad = a.bad_paths();
-    assert!(bad.is_empty(), "line paths naming no track (line, 9, entry): {bad:?}");
+    // an answered edit (a station, a delete) leaves its services owed until the follow-up works them out
+    // (`settle_owed`): until then the runs still name what it removed, and the readers must cope
+    if !a.owes() {
+        if std::env::var("TW_SKIP_STALE").is_err() {
+            let stale = a.stale_runs();
+            assert!(stale.is_empty(), "stale service runs (line, run, entry): {stale:?}");
+        }
+        let bad = a.bad_paths();
+        assert!(bad.is_empty(), "line paths naming no track (line, 9, entry): {bad:?}");
+        let untimed = a.untimed_lines();
+        assert!(untimed.is_empty(), "T-4810: lines whose trains no timetable places: {untimed:?}");
+    }
     let changed = a.take_changed_lines();
-    let lines: Vec<u32> = if all { a.lines_info().chunks(22).map(|c| c[0] as u32).collect() } else { changed };
-    let _ = (a.lines_info(), a.edges_info(), a.nodes_info(), a.crossings_info(), a.hsr_edges());
-    let _ = (a.crossover_edges(), a.crossover_partners(), a.join_edges(), a.oneway_edges(), a.off_edges(), a.off_stations());
+    let live: Vec<u32> = a.lines_info().chunks(22).map(|c| c[0] as u32).collect();
+    let lines: Vec<u32> = if all || changed.first() == Some(&u32::MAX) {
+        live
+    } else {
+        changed.into_iter().filter(|l| live.contains(l)).collect()
+    };
+    let _ = (a.edges_info(), a.nodes_info(), a.track_rows(), a.crossings_info(), a.edge_bundles(), a.planned_tracks(), a.hsr_edges());
+    let _ = (a.join_edges(), a.oneway_edges(), a.own_way_pieces(), a.off_edges(), a.off_stations());
     let _ = (a.one_track_stations(), a.one_platform_stations(), a.station_upgrades(), a.station_upgrade_upkeep(), a.named_stations(), a.unbound_stations());
     let _ = (a.edge_limits(), a.edge_ramps(), a.costs(), a.blueprint_piece_costs(), a.phases(), a.profile_meta(), a.guard_conflicts(), a.guard_singles());
     let _ = a.blueprint_cost_items();
-    let _ = (a.dirty_demand_lines(), a.station_links(), a.link_charge(), a.cars_needed(), a.take_name_changes());
+    let _ = (a.dirty_demand_lines(), a.demand_stations(), a.station_links(), a.link_charge(), a.cars_needed(), a.take_name_changes());
     for e in a.dirty_edges() {
         let _ = (a.edge_render(e), a.edge_render_speeds(e), a.edge_pis(e), a.edge_kind(e), a.edge_oneway(e), a.edge_way(e), a.edge_infer(e), a.edge_polyline(e, 2.0));
     }
@@ -500,7 +498,9 @@ fn reads(a: &mut TrackApi, now: f64, all: bool) {
         let _ = (a.markers_in(p), a.full_track_in(p));
     }
     for t in [now, now + 1800.0, now + 7200.0] {
-        let _ = a.trips(t);
+        // (T-4456: the trips kept by line are the whole walk's to the bit, after every edit)
+        let (kept, whole) = (a.trips(t), a.trips_whole(t));
+        assert!(kept.len() == whole.len() && kept.iter().zip(&whole).all(|(p, q)| p.to_bits() == q.to_bits()), "T-4456: the kept trips of {t} differ from the whole walk");
     }
     for &l in &lines {
         line_reads(a, l, now);
@@ -512,17 +512,16 @@ fn line_reads(a: &mut TrackApi, l: u32, now: f64) {
     let _ = a.line_stretch_speeds(l);
     let _ = a.passed_stations(l);
     // stop_tiers is left out: tens of seconds a line on Vienna's longest lines natively (T-4116 notes), which
-    // would stall the run; the line tool's single-station read (insert_stop) is an op of its own
+    // would stall the run; the line tool's single-station read (click_path) is an op of its own
     let _ = (a.line_loop(l), a.line_one_way(l), a.line_one_way_by_track(l), a.line_limit(l), a.line_fare_dist(l));
-    let _ = (a.line_reversals(l), a.line_stop_ways(l), a.line_end_turns(l), a.line_phases(l), a.line_held(l), a.line_row_held(l), a.line_marks(l), a.passing_spots(l));
-    let _ = (a.line_pairs(l), a.line_pairs_ok(l), a.line_pairs_why(l), a.line_twin(l), a.line_twin_of(l));
-    let _ = (a.line_hand(l), a.line_group(l), a.line_one_stops(l), a.line_stop_only(l), a.line_weekend(l), a.line_tph_rest(l), a.line_period_count(l), a.line_periods_own(l));
+    let _ = (a.line_reversals(l), a.line_stop_ways(l), a.line_stop_runs(l), a.line_end_turns(l), a.line_phases(l), a.line_held(l), a.line_row_held(l), a.line_marks(l));
+    let _ = (a.line_group(l), a.line_one_stops(l), a.line_stop_only(l), a.line_weekend(l), a.line_tph_rest(l), a.line_period_count(l), a.line_periods_own(l));
     let _ = (a.line_row_trains(l), a.line_row_headways(l), a.line_tph_by_period(l), a.line_demand_tph(l), a.line_hours(l), a.line_hours_own(l), a.line_rows(l), a.line_row_weekend(l));
-    let _ = (a.line_auto(l), a.line_stops(l), a.line_path(l), a.line_part(l), a.line_run_stops(l), a.line_run_path(l));
-    let _ = (a.line_back_path(l), a.line_back_stops(l), a.line_build_cost(l));
+    let _ = (a.line_auto(l), a.line_stop_picks(l), a.line_stops(l), a.line_path(l), a.line_path_windows(l));
+    let _ = (a.line_back_path(l), a.line_path_tracks(l), a.line_back_tracks(l), a.line_back_stops(l), a.line_fwd_stops(l), a.line_build_cost(l));
     let stops = a.line_stops(l);
     for run in 0..2 {
-        let _ = (a.line_stop_s(l, run), a.run_polyline(l, run, 50.0), a.stop_times_in(l, run, 0), a.stop_departures_in(l, run, 0));
+        let _ = (a.line_stop_s(l, run), a.run_samples(l, run, 50.0, 0.25, 0, usize::MAX), a.stop_times_in(l, run, 0), a.stop_departures_in(l, run, 0));
         for lev in 0..3 {
             let _ = a.stop_times(l, run, lev);
         }
@@ -532,7 +531,7 @@ fn line_reads(a: &mut TrackApi, l: u32, now: f64) {
     }
     let _ = a.line_trips(l, now, now + 3600.0);
     if let Some(&s) = stops.first() {
-        let _ = (a.station_departures(l, s, now, now + 3600.0), a.junction_info(s), a.station_own(s), a.station_one(s), a.station_one_heading(s));
+        let _ = (a.station_departures(l, s, now, now + 3600.0), a.station_picture(s), a.junction_info(s), a.station_own(s), a.station_one(s), a.station_one_heading(s));
     }
 }
 
@@ -573,6 +572,13 @@ fn step(a: &mut TrackApi, op: &Op, now: f64, all: bool) -> Result<(), String> {
         }
         LAST.with(|l| *l.borrow_mut() = "@reads".into());
         reads(a, now, all);
+        // the follow-up: the owed services worked out, then the state read again
+        if a.owes() {
+            LAST.with(|l| *l.borrow_mut() = "@settle".into());
+            a.settle_owed();
+            LAST.with(|l| *l.borrow_mut() = "@reads".into());
+            reads(a, now, all);
+        }
         if verbose {
             eprintln!("{:>8.1} ms + reads {:>8.1} ms  {}", ta, t.elapsed().as_secs_f64() * 1e3 - ta, op.line());
         }
@@ -629,7 +635,7 @@ fn main() {
         }
         LAST.with(|l| {
             let mut l = l.borrow_mut();
-            let phase = if l.as_str() == "@reads" { " (in the reads after)" } else { "" };
+            let phase = match l.as_str() { "@reads" => " (in the reads after)", "@settle" => " (in the owed settle)", _ => "" };
             *l = format!("{at} | {msg}{phase}");
         });
     }));

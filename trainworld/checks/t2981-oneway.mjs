@@ -8,7 +8,7 @@
 // From the maps root, on a Vite of your own:
 //   node trainworld/checks/t2981-oneway.mjs [dev url]
 // About 6 minutes (four demand solves).
-import { ARTIFACTS, collectErrors, importSave, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, importSave, launchChrome } from './lib.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -102,7 +102,7 @@ const panelShot = async (file) => {
 const out = { when: new Date().toISOString() };
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=2&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=2&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client && window.tw.tools?.bus, undefined, { timeout: 180000 });
 
   // ---------------------------------------------------------------- the train ring and the bus loop
@@ -115,15 +115,15 @@ try {
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p.x, n.y - p.y); if (d < bd) { bd = d; best = n.id; } } return best; };
     const lv = -1, pi = (p) => [{ x: p.x, y: p.y, level: lv }];
     const res = [];
-    res.push(await cl.edit({ op: 'route', from: { kind: 'free', x: mids[0].x, y: mids[0].y, level: lv }, to: { kind: 'free', x: mids[1].x, y: mids[1].y, level: lv }, pis: pi(corners[0]), single: false }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'free', x: mids[0].x, y: mids[0].y, level: lv }, to: { kind: 'free', x: mids[1].x, y: mids[1].y, level: lv }, pis: pi(corners[0]), tracks: 2 }));
     await pause(300);
     nodes.push(near(mids[0]), near(mids[1]));
     for (const k of [2, 3]) {
-      res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[k - 1] }, to: { kind: 'free', x: mids[k].x, y: mids[k].y, level: lv }, pis: pi(corners[k - 1]), single: false }));
+      res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[k - 1] }, to: { kind: 'free', x: mids[k].x, y: mids[k].y, level: lv }, pis: pi(corners[k - 1]), tracks: 2 }));
       await pause(300);
       nodes.push(near(mids[k]));
     }
-    res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[3] }, to: { kind: 'node', node: nodes[0] }, pis: pi(corners[3]), single: false }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[3] }, to: { kind: 'node', node: nodes[0] }, pis: pi(corners[3]), tracks: 2 }));
     await pause(500);
     for (const n of nodes) { res.push(await cl.edit({ op: 'addStation', at: { kind: 'node', node: n }, platform: 200, name: '' })); await pause(200); }
     res.push(await cl.edit({ op: 'constructAll' }));

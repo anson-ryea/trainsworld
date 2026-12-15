@@ -17,9 +17,10 @@ import zipfile
 
 import pandas as pd
 import requests
-from shapely import make_valid, union_all
+from shapely import make_valid
 from shapely.geometry import mapping, shape
 
+from geom import unite
 import build_city as b
 import england
 
@@ -70,7 +71,7 @@ def departements_boundary(city, deps):
     cs = communes(deps)
     feats = []
     for dep in deps:
-        g = union_all([c[3] for c in cs if c[2] == dep]).buffer(0)
+        g = unite([c[3] for c in cs if c[2] == dep]).buffer(0)
         feats.append({"type": "Feature", "properties": {"code": dep}, "geometry": mapping(g)})
     with open(out + ".part", "w", encoding="utf-8") as f:
         json.dump({"type": "FeatureCollection", "features": feats}, f)
@@ -114,9 +115,6 @@ def workplace_jobs():
 
 
 DEPS_URL = "https://geo.api.gouv.fr/departements?fields=nom,code"
-# Eurostat LFS lfsa_ehomp, France 2025, employed 15-64: 11.1% usually work from home, 24.4% sometimes;
-# judged at about 0.6 and 0.2 of their days (T-289)
-WFH = 0.12
 
 
 def _name_key(s):
@@ -146,7 +144,6 @@ def plan_hooks(row):
         "population": lambda city, boundary, sig: commune_population(city, boundary, sig, deps()),
         "jobs": lambda city, boundary, sig, w: insee_jobs(city, boundary, sig, w, deps()),
         "jobs_url": "https://www.insee.fr/fr/statistiques/8582949",
-        "wfh": WFH,
     }
 
 

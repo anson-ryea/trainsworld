@@ -32,9 +32,14 @@ impl Network {
     /// An empty network in the given frame kind.
     pub fn new_in(kind: FrameKind, origin_lon: f64, origin_lat: f64, right_hand: bool) -> Network {
         let mut n = Network::new(origin_lon, origin_lat, right_hand);
-        n.frame_kind = kind;
-        n.frame = Frame::new(kind, origin_lon, origin_lat);
+        n.set_frame(kind);
         n
+    }
+
+    /// Re-bind this network's coordinate frame (`save::convert_frame`, after re-projecting positions).
+    pub(crate) fn set_frame(&mut self, kind: FrameKind) {
+        self.frame_kind = kind;
+        self.frame = Frame::new(kind, self.origin_lon, self.origin_lat);
     }
 
     /// An empty network in the legacy equirectangular frame.
@@ -50,20 +55,16 @@ impl Network {
             node_y: vec![],
             node_level: vec![],
             node_flying: vec![],
-            node_platform: vec![],
-            node_name: vec![],
-            node_named: vec![],
-            node_built: vec![],
-            node_day: vec![],
-            node_off: vec![],
-            node_upgrades: vec![],
-            node_one: vec![],
-            node_fare: vec![],
-            node_own: vec![],
-            node_berth: vec![],
-            node_road: vec![],
+            stations: vec![],
+            station_free: vec![],
+            node_station: vec![],
+            platforms: vec![],
+            platform_free: vec![],
+            node_platforms: vec![],
             node_ports: vec![],
-            node_moves: vec![],
+            dg: Default::default(),
+            dedges: Default::default(),
+            stubs: Default::default(),
             node_heading: vec![],
             node_free: vec![],
             edge_alive: vec![],
@@ -75,13 +76,19 @@ impl Network {
             edge_off: vec![],
             edge_pis: vec![],
             edge_thru: vec![],
-            edge_crossover: vec![],
             edge_kind: vec![],
             edge_sep: vec![],
-            edge_oneway: vec![],
-            edge_join: vec![],
+            edge_recs: vec![],
             edge_limit: vec![],
             edge_ramp: vec![],
+            track_changes: None,
+            edge_bundle: vec![],
+            bundle_members: Default::default(),
+            next_bundle: 1,
+            bundles_known: true,
+            loaded_crossovers: vec![],
+            auto_turnbacks: vec![],
+            cycle_lenient: false,
             edge_infer: vec![],
             edge_len: vec![],
             edge_pieces: vec![],
@@ -100,17 +107,24 @@ impl Network {
             road_spans: Pool::default(),
             line_alive: vec![],
             line_day: vec![],
-            line_hand: vec![],
+            line_exact: vec![],
+            line_runs: vec![],
+            line_vias: vec![],
+            line_xo_drops: vec![],
+            line_legacy_ends: vec![],
             line_ones: vec![],
+            line_plats: vec![],
+            load_table: LoadTable::default(),
             line_only: vec![],
+            line_back: vec![],
             line_one_way: vec![],
+            line_kind: vec![],
             line_limit: vec![],
             line_fare_dist: vec![],
             line_weekend: vec![],
             line_tph_rest: vec![],
             rest_solved: false,
             settle_kept_rest: vec![],
-            line_twin: vec![],
             line_name: vec![],
             line_symbol: vec![],
             next_line_number: 1,
@@ -143,6 +157,13 @@ impl Network {
             line_phase_rest: vec![],
             line_split_rest: vec![],
             line_pace_rest: vec![],
+            line_offset: vec![],
+            line_offset_rest: vec![],
+            line_hold_rest: vec![],
+            line_moves: vec![],
+            line_autospace: vec![],
+            line_daily: vec![],
+            placing_rest: false,
             phases_placed: false,
             period_slot: PERIOD_SLOT_3,
             slot_list: slot_list(PERIOD_SLOT_3),
@@ -160,6 +181,8 @@ impl Network {
             paths: Pool::default(),
             links: vec![],
             apart: vec![],
+            node_conns: vec![],
+            next_end: 1,
             buildings: vec![],
             keeps: vec![],
             keep_free: vec![],
@@ -184,15 +207,23 @@ impl Network {
             brt_lanes: Default::default(),
             busways: Default::default(),
             busways_planned: Default::default(),
+            spread_index: Default::default(),
+            spreads_known: true,
+            ends_state: EndsState::PushFree,
+            axes_old: false,
+            balloons_old: false,
+            legacy_old: false,
+            axes_turned: [0; 2],
+            faces_old: false,
+            conns_old: false,
+            move_plan: MovePlan::default(),
         }
     }
 
-    /// T-3378 stage 4: the constructed busway edges.
-    pub fn built_busways(&self) -> impl Iterator<Item = u32> + '_ {
+    pub fn live_busways(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
         let planned = self.busways_planned.get();
-        (0..self.edge_count() as u32).filter(move |&e| {
-            let e = e as usize;
-            self.edge_alive[e] && self.edge_kind[e].is_busway() && (self.edge_built[e] || planned && !self.edge_off[e])
+        (0..self.edge_count()).filter_map(move |e| {
+            (self.edge_alive[e] && self.edge_kind[e].is_busway()).then(|| (e as u32, self.edge_built[e] || planned && !self.edge_off[e]))
         })
     }
     /// T-3378: whether the blueprint holds a busway Construct would build.
@@ -207,12 +238,12 @@ impl Network {
         self.busways_planned.set(false);
         out
     }
-    /// T-3378: a hash of the constructed busways: each one's id, length and ends.
+    /// Blueprint pricing can change which busways count as built without editing any edge.
     pub fn busway_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for e in self.built_busways() {
-            e.hash(&mut h);
+        for (e, built) in self.live_busways() {
+            (e, built).hash(&mut h);
             let len = self.edge_len[e as usize];
             len.to_bits().hash(&mut h);
             let pcs = self.edge_pieces(e);
@@ -223,7 +254,6 @@ impl Network {
         }
         h.finish()
     }
-    /// T-3378: the constructed busways a bus route runs along, worked out again only when `busway_key` changes.
     pub fn busways(&self) -> std::sync::Arc<super::bus::busway::Busways> {
         let key = self.busway_key();
         if let Some((k, b)) = self.busways.borrow().as_ref() {
@@ -312,7 +342,7 @@ impl Network {
     }
     /// A live node with a station on it.
     pub fn is_station(&self, n: u32) -> bool {
-        self.node_ok(n) && self.node_platform[n as usize] > 0
+        self.node_ok(n) && self.platform_len(n) > 0
     }
     /// The player's links (T-197) whose two ends are both stations now.
     pub fn links_live(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
@@ -368,15 +398,17 @@ impl Network {
         (links, apart)
     }
 
-    /// A free node id for a new node (claimed when the op adding it is applied).
+    /// A free node id for a new node (claimed when the op adding it is applied). The lowest free one, so the ids a
+    /// preview freed past the end come back in the order a model opened from a save appends them (T-4457:
+    /// T-4457: a panic recovery makes the journalled edits again by id, `TrackApi::save_keeps_ids`).
     pub fn alloc_node(&mut self) -> u32 {
-        self.node_free.pop().unwrap_or_else(|| {
+        lowest_free(&mut self.node_free).unwrap_or_else(|| {
             self.grow_nodes();
             self.node_alive.len() as u32 - 1
         })
     }
     pub fn alloc_edge(&mut self) -> u32 {
-        self.edge_free.pop().unwrap_or_else(|| {
+        lowest_free(&mut self.edge_free).unwrap_or_else(|| {
             self.grow_edges();
             self.edge_alive.len() as u32 - 1
         })
@@ -416,22 +448,11 @@ impl Network {
         self.node_alive.push(false);
         self.node_x.push(0.0);
         self.node_y.push(0.0);
-        self.node_level.push(0);
+        self.node_level.push(Lv::GROUND);
         self.node_flying.push(false);
-        self.node_platform.push(0);
-        self.node_name.push(String::new());
-        self.node_named.push(false);
-        self.node_built.push(false);
-        self.node_day.push(0);
-        self.node_off.push(false);
-        self.node_upgrades.push(0);
-        self.node_one.push(0);
-        self.node_fare.push(0);
-        self.node_own.push(String::new());
-        self.node_berth.push(None);
-        self.node_road.push(None);
+        self.node_station.push(NO_STATION);
+        self.node_platforms.push(Vec::new());
         self.node_ports.push(Ports::default());
-        self.node_moves.push(Moves::default());
         self.node_heading.push(0.0);
     }
     pub(super) fn grow_edges(&mut self) {
@@ -444,13 +465,12 @@ impl Network {
         self.edge_off.push(false);
         self.edge_pis.push(Span::default());
         self.edge_thru.push(vec![]);
-        self.edge_crossover.push(false);
         self.edge_kind.push(TrackKind::Regular);
         self.edge_sep.push(false);
-        self.edge_oneway.push(0);
-        self.edge_join.push([0; 2]);
+        self.edge_recs.push(Tracks::new(2));
         self.edge_limit.push(0);
         self.edge_ramp.push(0);
+        self.edge_bundle.push(Bundle::NONE);
         self.edge_infer.push(0);
         self.edge_len.push(0.0);
         self.edge_pieces.push(Span::default());
@@ -485,14 +505,20 @@ impl Network {
         self.line_group_outer.push(vec![]);
         self.line_broken.push(false);
         self.line_day.push(0);
-        self.line_hand.push(false);
+        self.line_exact.push(false);
+        self.line_runs.push([vec![], vec![]]);
+        self.line_vias.push(vec![]);
+        self.line_xo_drops.push(vec![]);
+        self.line_legacy_ends.push(vec![]);
         self.line_ones.push(vec![]);
+        self.line_plats.push(vec![]);
         self.line_only.push(vec![]);
+        self.line_back.push(None);
         self.line_one_way.push(false);
+        self.line_kind.push(LoopKind::None);
         self.line_limit.push(0);
         self.line_fare_dist.push(false);
         self.line_weekend.push(Weekend::default());
-        self.line_twin.push(Default::default());
         self.line_rows.push(0);
         self.line_x.push(Extra::default());
     }
@@ -538,8 +564,43 @@ impl Network {
     pub fn edge_data(&self, e: u32) -> Option<EdgeData> {
         self.edge_ok(e).then(|| {
             let i = e as usize;
-            EdgeData { a: self.edge_a[i], b: self.edge_b[i], tracks: self.edge_tracks[i], pis: self.pis.get(self.edge_pis[i]).to_vec(), built: self.edge_built[i], off: self.edge_off[i], thru: self.edge_thru[i].clone(), crossover: self.edge_crossover[i], kind: self.edge_kind[i], sep: self.edge_sep[i], day: self.edge_day[i], oneway: self.edge_oneway[i], join: self.edge_join[i], limit: self.edge_limit[i], ramp: self.edge_ramp[i] }
+            EdgeData { a: self.edge_a[i], b: self.edge_b[i], tracks: self.edge_recs[i].clone(), pis: self.pis.get(self.edge_pis[i]).to_vec(), built: self.edge_built[i], off: self.edge_off[i], thru: self.edge_thru[i].clone(), kind: self.edge_kind[i], sep: self.edge_sep[i], day: self.edge_day[i], limit: self.edge_limit[i], ramp: self.edge_ramp[i], bundle: self.edge_bundle[i] }
         })
+    }
+
+    /// T-3949: a new bundle's id.
+    pub fn new_bundle(&mut self) -> u32 {
+        self.next_bundle += 1;
+        self.next_bundle - 1
+    }
+
+    /// T-3949: put piece `e` in bundle `b` (or none), keeping `bundle_members`; nothing derived changes.
+    pub(crate) fn set_bundle_of(&mut self, e: u32, b: Bundle) {
+        let i = e as usize;
+        let old = self.edge_bundle[i];
+        if old.is_some() {
+            if let Some(m) = self.bundle_members.get_mut(&old.id) {
+                m.retain(|&x| x != e);
+                if m.is_empty() {
+                    self.bundle_members.remove(&old.id);
+                }
+            }
+        }
+        self.edge_bundle[i] = b;
+        if let Some(ids) = &mut self.track_changes {
+            ids.insert(e);
+        }
+        if b.is_some() {
+            self.bundle_members.entry(b.id).or_default().push(e);
+            self.next_bundle = self.next_bundle.max(b.id + 1);
+        }
+    }
+
+    /// T-3949: the live pieces of `e`'s bundle in another slot than its own.
+    pub fn across(&self, e: u32) -> impl Iterator<Item = u32> + '_ {
+        let b = self.edge_bundle.get(e as usize).copied().unwrap_or_default();
+        let m: &[u32] = if b.is_some() { self.bundle_members.get(&b.id).map_or(&[], |v| v.as_slice()) } else { &[] };
+        m.iter().copied().filter(move |&f| self.edge_bundle[f as usize].slot != b.slot)
     }
     pub fn line_data(&self, l: u32) -> Option<LineData> {
         self.line_ok(l).then(|| {
@@ -564,18 +625,29 @@ impl Network {
                 group_look: self.line_group_look[i].clone(),
                 outer: self.line_group_outer[i].clone(),
                 day: self.line_day[i],
-                hand: self.line_hand[i],
-                ones: self.line_ones[i].clone(),
+                exact: self.line_exact[i],
+                runs: self.line_runs[i].clone(),
+                vias: self.line_vias[i].clone(),
+                xo_drops: self.line_xo_drops[i].clone(),
+                legacy_ends: self.line_legacy_ends[i].clone(),
+                back: self.line_back[i].clone(),
                 only: self.line_only[i].clone(),
                 one_way: self.line_one_way[i],
+                loop_kind: self.line_kind[i],
                 limit: self.line_limit[i],
-                twin: self.line_twin[i],
                 weekend: self.line_weekend[i],
                 rows: self.line_rows[i],
                 x: Extra { tph: self.extra_of(self.line_tph[i]), ..self.line_x[i] },
                 fare_dist: self.line_fare_dist[i],
             }
         })
+    }
+    pub fn line_legacy_ends(&self, l: u32) -> &[u32] {
+        self.line_legacy_ends.get(l as usize).map_or(&[], Vec::as_slice)
+    }
+    /// T-5834: plane midpoints of auto-laid crossovers the player removed from line `l`.
+    pub fn line_xo_drops(&self, l: u32) -> &[[f64; 2]] {
+        self.line_xo_drops.get(l as usize).map_or(&[], |v| &v[..])
     }
     /// The car's local street speed at a point of the plane, km/h (T-1577): open country's where no
     /// street grid covers it.
@@ -602,15 +674,15 @@ impl Network {
     }
     /// A port (T-2193): a station with a berth, on no track.
     pub fn is_port(&self, n: u32) -> bool {
-        self.is_station(n) && self.node_berth[n as usize].is_some()
+        self.is_station(n) && self.station_berth(n).is_some()
     }
     /// T-3378: a BRT station, beside a road on no track.
     pub fn is_brt_station(&self, n: u32) -> bool {
-        self.is_station(n) && self.node_road[n as usize].is_some()
+        self.is_station(n) && self.station_road(n).is_some()
     }
     /// A station on no track, a port or a BRT station: none of the track's station rules apply to it.
     pub fn trackless(&self, n: u32) -> bool {
-        self.node_berth[n as usize].is_some() || self.node_road[n as usize].is_some()
+        self.station_berth(n).is_some() || self.station_road(n).is_some()
     }
     /// A live ferry line (T-2193).
     pub fn is_ferry(&self, l: u32) -> bool {
@@ -646,13 +718,78 @@ impl Network {
     /// A station's price, US$M: a port's or a BRT station's flat price, any other by its level, platform, tracks
     /// and the water under it (`wet`, asked only for those).
     pub(super) fn station_price(&self, n: usize, wet: impl FnOnce() -> bool) -> f64 {
-        if self.node_berth[n].is_some() {
+        self.station_base_price(n, wet) + self.spread_price(n as u32)
+    }
+    /// `station_price` without the spread its platforms' faces ask of the tracks (T-3976, `spread_split`).
+    fn station_base_price(&self, n: usize, wet: impl FnOnce() -> bool) -> f64 {
+        if self.station_berth(n as u32).is_some() {
             PORT_COST
-        } else if self.node_road[n].is_some() {
+        } else if self.station_road(n as u32).is_some() {
             BRT_STATION_COST
         } else {
-            cost::station_cost_k(self.node_kind(n as u32), self.node_level[n], self.node_platform[n], self.station_tracks(n as u32), wet())
+            cost::station_cost_k(self.node_kind(n as u32), self.node_level[n], self.platform_len(n as u32), self.priced_tracks(n, self.station_tracks(n as u32), false), wet())
         }
+    }
+    /// The track count a station is priced on: a station on a passing loop (`loops::on_loop`) as on one track.
+    pub(crate) fn priced_tracks(&self, n: usize, tracks: u8, built: bool) -> u8 {
+        if tracks == 2 && crate::track::loops::on_loop(self, n as u32, built) { 1 } else { tracks }
+    }
+    /// Station `n` stands on or beside a piece with a track still in the blueprint (an anchor's piece, else the pieces at its node),
+    /// or on a double piece with a piece or a station that is not built, or with a track planned, at its end, or with an
+    /// anchor not built on it: a passing loop
+    /// is one by what lies beyond it (`loops::on_loop`), and its built price reads the constructed network alone.
+    fn beside_planned(&self, n: usize) -> bool {
+        let pieces: Vec<u32> = match self.anchor_of(n as u32) {
+            Some((e, _)) if self.edge_ok(e) && (self.edge_tracks[e as usize] == 2 || self.built_tracks(e) == 2) => {
+                crate::track::loops::loop_run(self, e, false)
+            }
+            Some(_) => self.platform_cover(n as u32).into_iter().map(|c| c.piece).collect(),
+            None => self.node_ports[n].ends().iter().map(|&c| c >> 1).collect(),
+        };
+        pieces.iter().any(|&e| self.edge_planned(e))
+            || self.platform_len(n as u32) > 0
+                && pieces.iter().filter(|&&e| self.edge_ok(e) && self.edge_tracks[e as usize] == 2).any(|&e| {
+                    self.platforms_on(e, 0.0).into_iter().any(|p| p.node != n as u32 && !self.station_built(p.node)) || (0..2u32).any(|w| {
+                        let k = self.end_node(e, w);
+                        (k != n as u32 && self.platform_len(k) > 0 && !self.station_built(k))
+                            || self.node_ports[k as usize].ends().iter().any(|&c| c >> 1 != e && (self.edge_planned(c >> 1) || !self.edge_built[(c >> 1) as usize]))
+                    })
+                })
+    }
+    /// T-4668: what Construct still charges for constructed station `n`: its price as the blueprint will leave it minus its price
+    /// as built (`station_price_built`), US$M; 0 where no track or platform beside it is still in the blueprint.
+    pub(super) fn station_price_owed(&self, n: usize, wet: impl Fn() -> bool) -> f64 {
+        // T-3976: and its spread's tracks not yet laid (`spread_split`), whatever piece they are on
+        let (all, built) = self.spread_split(n as u32);
+        let tracks = if self.beside_planned(n) || self.has_blueprint_platforms(n as u32) { (self.station_base_price(n, &wet) - self.station_base_built(n, &wet)).max(0.0) } else { 0.0 };
+        tracks + (all - built).max(0.0)
+    }
+    /// T-4829: constructed station `n` has platform sides held until Construct, and is its station's first stop node (where its
+    /// price, the spread's included, is counted), so the blueprint lists it once.
+    pub(super) fn plan_row(&self, n: usize) -> bool {
+        self.station_planned(n as u32) && self.spread_node(n as u32) == n as u32
+    }
+    /// T-4085: `station_price` as built: a station by its node's axis beside a track still in the blueprint (single
+    /// track given a second) is priced on its constructed tracks, the difference paid on Construct. T-3976: and its
+    /// spread on the tracks laid now.
+    pub(super) fn station_price_built(&self, n: usize, wet: impl FnOnce() -> bool) -> f64 {
+        self.station_base_built(n, wet) + self.spread_split(n as u32).1
+    }
+    /// `station_price_built` without the spread.
+    pub(crate) fn station_base_built(&self, n: usize, wet: impl FnOnce() -> bool) -> f64 {
+        let ends = self.node_ports[n].ends();
+        let planned = |e: u32| self.edge_planned(e);
+        if !(self.beside_planned(n) || self.has_blueprint_platforms(n as u32)) || self.station_berth(n as u32).is_some() || self.station_road(n as u32).is_some() || self.station_one(n as u32) != 0 {
+            return self.station_base_price(n, wet);
+        }
+        // T-4520: an anchor or home-piece station on the tracks its platforms are on now (`station_tracks` prices where Construct lays them)
+        if let Some((e, _)) = self.home_of(n as u32) {
+            return cost::station_cost_k(self.node_kind(n as u32), self.node_level[n], self.platform_len(n as u32), self.priced_tracks(n, self.platform_tracks_now(n as u32).max(1), self.edge_built[e as usize]), wet());
+        }
+        let tracks = |e: u32| if planned(e) { self.built_tracks(e) } else { self.edge_tracks[e as usize] };
+        let tracks = self.anchor_of(n as u32).map_or_else(|| ends.iter().map(|&c| tracks(c >> 1)).max().unwrap_or(2), |(e, _)| tracks(e));
+        let built_here = ends.iter().any(|&c| self.edge_built[(c >> 1) as usize]);
+        cost::station_cost_k(self.node_kind(n as u32), self.node_level[n], self.platform_len(n as u32), self.priced_tracks(n, tracks, built_here), wet())
     }
     /// A bus route's road length, m (its drawn length, times `bus::ROAD_FACTOR` where it is straight).
     pub fn bus_road_m(&self, l: u32) -> f64 {
@@ -811,15 +948,28 @@ impl Network {
     pub fn edge_roads(&self, e: u32) -> &[[f64; 2]] {
         self.road_spans.get(self.edge_roads[e as usize])
     }
-    pub fn line_path(&self, l: u32) -> &[u32] {
+    pub fn line_path(&self, l: u32) -> &[PathEntry] {
         self.paths.get(self.line_path[l as usize])
     }
     pub fn line_stops(&self, l: u32) -> &[u32] {
         self.stops.get(self.line_stops[l as usize])
     }
-    /// T-3711: a line's one-way stops the player set (`LineData::ones`).
+    /// Read cache of the runs' one-way stops (`write_line_views`).
     pub fn line_ones(&self, l: u32) -> &[(u32, u8)] {
         self.line_ones.get(l as usize).map_or(&[], |v| &v[..])
+    }
+    /// T-4771: a line's one-way stops and platform picks as routing reads them (`StopRules`).
+    pub fn line_rules(&self, l: u32) -> super::StopRules<'_> {
+        super::StopRules { ones: self.line_ones(l), plats: self.line_plats(l), vias: self.line_vias(l), line: Some(l), run: 0 }
+    }
+    /// Read cache of the runs' platform picks (`write_line_views`).
+    pub fn line_plats(&self, l: u32) -> &[(u32, u8, u8)] {
+        self.line_plats.get(l as usize).map_or(&[], |v| &v[..])
+    }
+    /// T-5416: a rail line's per-run stored stop lists (`LineData::runs`).
+    pub fn line_runs(&self, l: u32) -> &Runs {
+        static EMPTY: Runs = [Vec::new(), Vec::new()];
+        self.line_runs.get(l as usize).unwrap_or(&EMPTY)
     }
     /// T-4013: a line's boarding-only and getting-off-only stops (`LineData::only`).
     pub fn line_only(&self, l: u32) -> &[(u32, u8)] {
@@ -831,7 +981,8 @@ impl Network {
     }
     pub fn lines_on_edge(&self, e: u32) -> &[u32] {
         let i = e as usize;
-        if i + 1 >= self.edge_lines_off.len() {
+        // (not `i + 1 >= len`: on wasm32 `u32::MAX + 1` wraps to 0, a dead run entry's piece)
+        if i >= self.edge_lines_off.len().saturating_sub(1) {
             return &[];
         }
         &self.edge_lines[self.edge_lines_off[i] as usize..self.edge_lines_off[i + 1] as usize]
@@ -844,6 +995,12 @@ impl Network {
         v.push(Pi::new(self.node_x[a], self.node_y[a], 0.0, self.node_level[a]));
         v.extend_from_slice(self.pis.get(self.edge_pis[i]));
         v.push(Pi::new(self.node_x[b], self.node_y[b], 0.0, self.node_level[b]));
+        if self.frame.scaled() {
+            // T-4248: each vertex the short way round from the one before (frame::SEAM_OPEN)
+            for k in 1..v.len() {
+                v[k].x = super::frame::near_x(v[k].x, v[k - 1].x);
+            }
+        }
         v
     }
     /// The node an edge end is at.
@@ -854,14 +1011,11 @@ impl Network {
             self.edge_b[e as usize]
         }
     }
-    /// Entry and exit node of a path entry.
-    pub fn path_nodes(&self, p: u32) -> (u32, u32) {
-        let e = path_edge(p);
-        if path_dir(p) == 0 {
-            (self.edge_a[e as usize], self.edge_b[e as usize])
-        } else {
-            (self.edge_b[e as usize], self.edge_a[e as usize])
-        }
+    /// Entry and exit node of a path entry: its part's (`part_nodes`), an anchor where it is cut.
+    #[inline]
+    pub fn path_nodes(&self, p: PathEntry) -> (u32, u32) {
+        let (a, b) = self.part_nodes(path_edge(p), path_part(p));
+        if path_dir(p) == 0 { (a, b) } else { (b, a) }
     }
     /// Side (0 = A, 1 = B) of an edge end at its node.
     pub fn port_side(&self, e: u32, which: u32) -> Option<u8> {
@@ -869,4 +1023,9 @@ impl Network {
         let p = &self.node_ports[n as usize];
         p.find(e, which).map(|i| p.side[i])
     }
+}
+
+fn lowest_free(free: &mut Vec<u32>) -> Option<u32> {
+    let i = free.iter().enumerate().min_by_key(|&(_, &id)| id)?.0;
+    Some(free.swap_remove(i))
 }

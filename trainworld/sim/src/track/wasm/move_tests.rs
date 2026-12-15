@@ -1,0 +1,264 @@
+//! T-4597: moved trains in the timetable's readout (`line_trips`' wider rows) and the edit that moves one (`move_train`).
+
+use super::*;
+use crate::track::moves;
+
+const DAY: f64 = 86400.0;
+
+fn api_on(w: TrackWorld) -> TrackApi {
+    let mut a = TrackApi::new(-73.985, 40.758, true);
+    a.w = w;
+    a.set_unlimited(true);
+    a
+}
+
+/// `line_trips`' rows: profile, departure as drawn, end, next, departure in the pattern, seconds moved, who moved it,
+/// other line (NaN for none), other departure time of day (NaN for none).
+fn rows(a: &TrackApi, l: u32, t0: f64, t1: f64) -> Vec<[f64; 9]> {
+    let v = a.line_trips(l, t0, t1);
+    assert_eq!(a.line_trip_stride(), 9);
+    assert_eq!(v.len() % 9, 0);
+    v.chunks(9).map(|c| c.try_into().unwrap()).collect()
+}
+
+fn bits(v: &[[f64; 9]]) -> Vec<[u64; 9]> {
+    v.iter().map(|r| r.map(f64::to_bits)).collect()
+}
+
+fn run_of(a: &TrackApi, r: &[f64; 9]) -> u32 {
+    (r[0] as u32 / (a.profile_slots() * a.profile_vars())) % 2
+}
+
+/// A mid-morning departure of run 0 of day 2 with neighbours both sides.
+fn pick(a: &TrackApi, l: u32) -> [f64; 9] {
+    let v: Vec<[f64; 9]> = rows(a, l, 2.0 * DAY + 8.0 * 3600.0, 2.0 * DAY + 11.0 * 3600.0).into_iter().filter(|r| run_of(a, r) == 0).collect();
+    assert!(v.len() >= 3, "{} departures", v.len());
+    v[v.len() / 2]
+}
+
+/// A count line's train moved 1 min reads as moved by the player, drawn that much later from the same departure in its
+/// pattern; at its end the step is refused, and the refusal names the limit, its train's next departure and where. Undone,
+/// the rows are as they were to the bit.
+#[test]
+fn a_moved_train_reads_its_move_and_a_step_past_its_end_says_why() {
+    let (w, _, c) = crate::track::hours_tests::corridor(3);
+    let (mut a, c) = (api_on(w), c as u32);
+    let (t0, t1) = (2.0 * DAY + 6.0 * 3600.0, 2.0 * DAY + 13.0 * 3600.0);
+    let base = rows(&a, c, t0, t1);
+    assert!(base.iter().all(|r| r[5] == 0.0 && r[6] == 0.0 && r[4] == r[1]), "nothing moved, each drawn at its pattern's time");
+    let t = pick(&a, c);
+    assert_eq!(a.move_train(c, 0, t[4], 60.0), 0, "{}", a.issues());
+    let now = rows(&a, c, t0, t1);
+    assert_eq!(now.len(), base.len());
+    let me = now.iter().find(|r| r[4] == t[4] && run_of(&a, r) == 0).unwrap();
+    assert!(me[1] == t[1] + 60.0 && me[5] == 60.0 && me[6] == 1.0, "{me:?}");
+    // only it and the trip of the train that runs it (its next departure) change; rows found by run and pattern departure, since
+    // the moved one may change places in the order drawn
+    let same = |b: &[f64; 9]| now.iter().any(|n| n.map(f64::to_bits) == b.map(f64::to_bits));
+    let changed: Vec<[f64; 9]> = base.iter().filter(|b| !same(b)).copied().collect();
+    assert!(changed.len() <= 2 && changed.iter().all(|r| r[4] == t[4] || r[3] == t[1]), "{changed:?}");
+    let mut steps = 1;
+    while a.move_train(c, 0, t[4], 60.0) == 0 {
+        steps += 1;
+        assert!(steps < 10, "never refused");
+    }
+    assert_eq!(a.issues(), "", "a refusal at a limit is no edit's issue");
+    let why = a.move_refusal(c, 0, t[4], 60.0);
+    let f: Vec<&str> = why.split(':').collect();
+    let moved = rows(&a, c, t0, t1).into_iter().find(|r| r[4] == t[4] && run_of(&a, r) == 0).unwrap()[5];
+    let last = *a.w.net.line_stops(c).last().unwrap();
+    assert!(f.len() == 5 && f[0] == "TrainMove" && f[1] == "Leaves" && f[3] == last.to_string(), "{why}");
+    let limit: f64 = f[2].parse().unwrap();
+    assert!((limit - moved).abs() < 1e-3 && (limit - 120.0).abs() < 1.0 && f[4].parse::<f64>().is_ok(), "{why} at {moved}");
+    assert_eq!(a.move_refusal(c, 0, t[4], -60.0), "", "the other way is open");
+    for _ in 0..steps {
+        assert_eq!(a.undo(), 0);
+    }
+    assert_eq!(bits(&rows(&a, c, t0, t1)), bits(&base), "undone to the bit");
+    assert_eq!(a.move_train(c, 0, t[4] + 77.0, 60.0), 1);
+    assert_eq!(a.move_refusal(c, 0, t[4] + 77.0, 60.0), "TrainMove:NoTrain:0::");
+    assert_eq!(a.move_train(c, 0, t[4], 0.0), 0, "no step");
+}
+
+/// The express timed behind a local moved by the player reads as moved with it, by the same seconds.
+#[test]
+fn a_train_timed_with_a_moved_one_reads_as_moved_with_it() {
+    let (mut w, _, local, express) = crate::track::overtake::tests::shinkansen();
+    for (id, h) in [(local, 30.0f32), (express, 20.0f32)] {
+        crate::track::tests::set_headway(&mut w, id, [60.0 / h, 60.0 / h, 0.0]);
+    }
+    let a0 = api_on(w);
+    let (t0, t1) = (2.0 * DAY + 6.0 * 3600.0, 2.0 * DAY + 14.0 * 3600.0);
+    let svc = &a0.w.svc;
+    let lat = svc.lattice(&a0.w.net, local as usize).unwrap();
+    let (t, ps) = rows(&a0, local, t0, t1)
+        .into_iter()
+        .filter(|r| run_of(&a0, r) == 0)
+        .find_map(|r| {
+            let me = svc.train_at(&a0.w.net, local as usize, 0, moves::key_of(r[4], lat.shift + lat.lead))?;
+            let ps = svc.partners(me);
+            (!ps.is_empty() && a0.w.move_op(local, 0, r[4], 30.0).is_ok_and(|o| o.is_some())).then_some((r, ps))
+        })
+        .expect("a local with a train timed behind it");
+    let mut a = a0;
+    assert_eq!(a.move_train(local, 0, t[4], 30.0), 0, "{}", a.issues());
+    let mine = rows(&a, local, t0, t1);
+    assert!(mine.iter().any(|r| r[4] == t[4] && r[5] == 30.0 && r[6] == 1.0), "the local, by the player");
+    assert_eq!(mine.iter().filter(|r| r[6] != 0.0).count(), 1);
+    let theirs: Vec<[f64; 9]> = rows(&a, express, t0 - 7200.0, t1 + 7200.0).into_iter().filter(|r| r[6] != 0.0).collect();
+    assert!(theirs.len() == ps.len() && theirs.iter().all(|r| r[6] == 2.0 && r[5] == 30.0), "{theirs:?} for {ps:?}");
+}
+
+/// A train that ran moved, before an edit that took the move back, still reads as moved by the player: the move its era ran.
+#[test]
+fn a_train_that_ran_moved_reads_the_move_it_ran() {
+    let (w, _, c) = crate::track::hours_tests::corridor(3);
+    let (mut a, c) = (api_on(w), c as u32);
+    let t = pick(&a, c);
+    let now = t[1] + 3600.0;
+    a.w.apply(a.w.move_op(c, 0, t[4], 60.0).unwrap().unwrap()).unwrap();
+    let before = a.w.svc.before_edit(&a.w.net, now);
+    a.w.apply(a.w.move_op(c, 0, t[4], -60.0).unwrap().unwrap()).unwrap();
+    a.w.svc.note_changes(&a.w.net, &before, now);
+    assert!(a.w.svc.moves_of(c as usize).is_empty() && a.w.svc.eras_of(c as usize).len() == 1);
+    let all = rows(&a, c, t[1] - 3600.0, now + 3600.0);
+    let me = all.iter().find(|r| r[4] == t[4] && run_of(&a, r) == 0).unwrap();
+    assert!(me[5] == 60.0 && me[6] == 1.0, "{me:?}");
+    assert!(all.iter().filter(|r| r[4] >= now).all(|r| r[5] == 0.0 && r[6] == 0.0), "the trains after it run unmoved");
+}
+
+/// T-4558: auto-space is a flag per line, one undoable edit, that a line's own removal clears.
+#[test]
+fn auto_space_is_a_flag_with_undo() {
+    let (w, _, c) = crate::track::hours_tests::corridor(3);
+    let (mut a, c) = (api_on(w), c as u32);
+    assert!(!a.line_autospace(c));
+    assert_eq!(a.set_line_autospace(c, true), 0, "{}", a.issues());
+    assert!(a.line_autospace(c));
+    a.undo();
+    assert!(!a.line_autospace(c), "undo puts it back");
+    a.redo();
+    assert!(a.line_autospace(c));
+    assert_eq!(a.remove_line(c), 0, "{}", a.issues());
+    assert!(!a.line_autospace(c), "a removed line holds no flag");
+}
+
+/// T-4612: three trains moved are counted and reset in one edit (one undo brings them back), and a train moved on a weekend
+/// day is a weekend move: the weekday's departure at that time of day stays where it was (T-4557).
+#[test]
+fn moved_trains_reset_in_one_edit_and_a_weekend_move_is_the_weekends_only() {
+    use crate::track::params::row_of_day;
+    let (w, _, c) = crate::track::hours_tests::corridor(3);
+    let (mut a, c) = (api_on(w), c as u32);
+    let at = |day: i64| (day as f64 * DAY + 8.0 * 3600.0, day as f64 * DAY + 11.0 * 3600.0);
+    let wk = (2..14i64).find(|&d| row_of_day(d) == 0).unwrap();
+    let rest = (2..14i64).find(|&d| row_of_day(d) == 1).unwrap();
+    let (t0, t1) = at(wk);
+    let base = rows(&a, c, t0, t1);
+    let v: Vec<[f64; 9]> = base.iter().filter(|r| run_of(&a, r) == 0).copied().collect();
+    assert!(v.len() >= 5, "{} departures", v.len());
+    let picked = [v[0], v[2], v[4]];
+    for t in picked {
+        assert_eq!(a.move_train(c, 0, t[4], 60.0), 0, "{}", a.issues());
+    }
+    assert_eq!(a.line_move_count(c), 3);
+    let moved = rows(&a, c, t0, t1);
+    assert_ne!(bits(&moved), bits(&base));
+    assert_eq!(a.reset_moves(c), 0, "{}", a.issues());
+    assert_eq!(a.line_move_count(c), 0);
+    assert_eq!(bits(&rows(&a, c, t0, t1)), bits(&base), "back to the pattern");
+    a.undo();
+    assert_eq!(a.line_move_count(c), 3, "one undo brings all three back");
+    assert_eq!(bits(&rows(&a, c, t0, t1)), bits(&moved));
+    assert_eq!(a.reset_moves(c), 0);
+    // a weekend day's train
+    let (r0, r1) = at(rest);
+    let rbase = rows(&a, c, r0, r1);
+    let rv: Vec<[f64; 9]> = rbase.iter().filter(|r| run_of(&a, r) == 0).copied().collect();
+    assert!(rv.len() >= 3, "{} weekend departures", rv.len());
+    let t = rv[rv.len() / 2];
+    assert_eq!(a.move_train(c, 0, t[4], 60.0), 0, "{}", a.issues());
+    let me = rows(&a, c, r0, r1).into_iter().find(|r| r[4] == t[4] && run_of(&a, r) == 0).unwrap();
+    assert!(me[5] == 60.0 && me[6] == 1.0, "{me:?}");
+    assert_eq!(bits(&rows(&a, c, t0, t1)), bits(&base), "the weekdays are as they were");
+    assert_eq!(a.line_move_count(c), 1);
+}
+
+/// T-4915: a train moved by the 90 s gap names the other line and its departure time at the shared stop in `line_trips`.
+#[test]
+fn gap_moved_trip_names_the_other_line_and_time() {
+    use crate::track::tests::{edge, headway_line, node, station, terminals_at_dead_ends, world};
+    let mut w = world();
+    let n: Vec<u32> = (0..=4).map(|k| node(&mut w, k as f64 * 1500.0, 0.0, 0)).collect();
+    for k in 0..4 {
+        edge(&mut w, n[k], n[k + 1], &[], 0).unwrap();
+    }
+    for &x in &n {
+        station(&mut w, x, 200);
+    }
+    terminals_at_dead_ends(&mut w);
+    let fast = headway_line(&mut w, &n, [3600.0 / 660.0; 3]);
+    let slow = headway_line(&mut w, &n, [3600.0 / 840.0; 3]);
+    w.gap_on = true;
+    w.retime();
+    let a = api_on(w);
+    let (t0, t1) = (2.0 * DAY, 3.0 * DAY);
+    let slow_rows = rows(&a, slow, t0, t1);
+    let gap: Vec<[f64; 9]> = slow_rows.iter().copied().filter(|r| r[6] == 3.0).collect();
+    assert!(!gap.is_empty(), "some trains of the slower line were moved by the 90 s gap");
+    for r in &gap {
+        assert_eq!(r[7], fast as f64, "other line is the faster line: {r:?}");
+        assert!(r[8].is_finite() && (0.0..DAY).contains(&r[8]), "other departure time of day: {r:?}");
+    }
+    let plain: Vec<[f64; 9]> = slow_rows.iter().copied().filter(|r| r[6] == 0.0).collect();
+    assert!(plain.iter().all(|r| r[7].is_nan() && r[8].is_nan()), "unmoved trips have no other train");
+}
+
+/// T-4915: when a timed partner's neighbour stops a move (`Why::Close`), `move_refusal` names the partner's line;
+/// when the train's own neighbour stops it, the line slot stays empty.
+#[test]
+fn close_refusal_names_partner_line_only_for_other_line() {
+    let (mut w, _, local, express) = crate::track::overtake::tests::shinkansen();
+    for (id, h) in [(local, 30.0f32), (express, 20.0f32)] {
+        crate::track::tests::set_headway(&mut w, id, [60.0 / h, 60.0 / h, 0.0]);
+    }
+    // Give both lines plenty of spare turnaround time via auto-headway so Close (not Leaves) is the limit.
+    let mut a = api_on(w);
+    assert_eq!(a.set_auto_headway(local, 1800, 1800, 0), 0);
+    assert_eq!(a.set_auto_headway(express, 1200, 1200, 0), 0);
+    let (t0, t1) = (2.0 * DAY + 6.0 * 3600.0, 2.0 * DAY + 14.0 * 3600.0);
+    let lat = a.w.svc.lattice(&a.w.net, local as usize).unwrap();
+    let t = rows(&a, local, t0, t1)
+        .into_iter()
+        .filter(|r| run_of(&a, r) == 0)
+        .find(|r| {
+            a.w.svc
+                .train_at(&a.w.net, local as usize, 0, moves::key_of(r[4], lat.shift + lat.lead))
+                .is_some_and(|me| !a.w.svc.partners(me).is_empty())
+        })
+        .expect("a local with a train timed behind it");
+    // Move the express train after our partner earlier so the partner's neighbour is the tightest upper limit.
+    let exp_rows: Vec<[f64; 9]> = rows(&a, express, t[1] - 3600.0, t[1] + 3600.0)
+        .into_iter()
+        .filter(|r| run_of(&a, r) == 0)
+        .collect();
+    let partner_idx = exp_rows
+        .iter()
+        .position(|r| a.w.partner_lines(express, 0, r[4], a.w.move_range(express, 0, r[4]).unwrap()).contains(&local))
+        .expect("partner express row");
+    if let Some(next_exp) = exp_rows.get(partner_idx + 1) {
+        let _ = a.move_train(express, 0, next_exp[4], -1800.0);
+    }
+    while a.move_train(local, 0, t[4], 60.0) == 0 {}
+    let why = a.move_refusal(local, 0, t[4], 60.0);
+    let f: Vec<&str> = why.split(':').collect();
+    assert!(f.len() == 5 && f[0] == "TrainMove" && f[1] == "Close" && f[3] == express.to_string(), "expected Close on express ({express}): {why}");
+    // Own-line Close refusal has an empty line slot (corridor's headway line `h`).
+    let (w2, h, _) = crate::track::hours_tests::corridor(3);
+    let mut a2 = api_on(w2);
+    let t2 = pick(&a2, h as u32);
+    while a2.move_train(h as u32, 0, t2[4], 60.0) == 0 {}
+    let why2 = a2.move_refusal(h as u32, 0, t2[4], 60.0);
+    let f2: Vec<&str> = why2.split(':').collect();
+    assert!(f2.len() == 5 && f2[0] == "TrainMove" && f2[1] == "Close" && f2[3].is_empty(), "{why2}");
+}

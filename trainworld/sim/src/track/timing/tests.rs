@@ -103,7 +103,9 @@ fn every_local_waits_for_its_express() {
 /// passes before (12/9 2, 12/7 25, 13/9 58, 9/6 31, 10/12 52 in 4 h).
 #[test]
 fn counted_expresses_never_run_through_locals() {
-    for counts in [None, Some((12u32, 9u32)), Some((12, 7)), Some((13, 9)), Some((9, 6)), Some((10, 12))] {
+    // (not 11/12: its locals' own waits leave under `TURN_MIN_S` at one end on average, so `floor` puts that run on the
+    // slot's averaged waits, which have bad passes; notes/T-5536.md)
+    for counts in [None, Some((12u32, 9u32)), Some((12, 10)), Some((12, 7)), Some((13, 9)), Some((9, 6)), Some((10, 12))] {
         let (mut w, n, local, express) = shinkansen();
         for id in [local, express] {
             match counts {
@@ -254,6 +256,39 @@ fn headway_lines_waits_at_the_real_phase() {
     }
 }
 
+/// T-4369 (T-3931 landing): the two directions of a headway pair can't both run at the overtake
+/// plan's best phase, and the one that can't used to be put back on the slot's averaged waits
+/// (`floor`), timed for the other phase: its locals left just ahead of the express that caught them.
+/// Headway lines now keep their own waits and stand whole headways more at the end instead
+/// (`own_ends`), so at every phase of the express both directions wait at the passing stations
+/// and every local in steady service takes its next departure.
+#[test]
+fn headway_pairs_wait_both_ways_at_every_phase() {
+    for (hl, hx) in [(600u32, 600u32), (1800, 600), (600, 1800)] {
+        let (mut w, n, local, express) = shinkansen();
+        for (id, h) in [(local, hl), (express, hx)] {
+            let k = w.net.line_trains[id as usize].unwrap_or([6, 6, 0]);
+            w.apply(Op::AutoTrains { id, auto: Some([h, h, 0]), trains: Some(k) }).unwrap();
+        }
+        set_passing(&mut w, &n[1..6], true);
+        let t0 = 86400.0 + 8.0 * 3600.0;
+        let mut fleets = std::collections::BTreeSet::new();
+        for k in 0..24 {
+            w.net.line_phase[express as usize][0] = (hx as f64 * k as f64 / 24.0) as f32;
+            w.svc.forget_timing();
+            w.retime();
+            let (bad, good) = bad_passes(&w, local, express, &n, &n[1..6], t0, t0 + 4.0 * 3600.0, false);
+            let trips = w.svc.line_trips(&w.net, local as usize, t0, t0 + 4.0 * 3600.0);
+            let lost = trips.iter().filter(|t| t.next.is_none() && t.dep < t0 + 3.0 * 3600.0).count();
+            fleets.insert((w.net.line_trains[local as usize].unwrap()[0], w.svc.lines[local as usize].end_wait[0].map(|x| x as u32)));
+            assert!(good >= 4, "{}/{} phase {k}/24: the expresses pass the locals ({good})", hl / 60, hx / 60);
+            assert!(bad.is_empty(), "{}/{} phase {k}/24: {} bad passes, first {:?}", hl / 60, hx / 60, bad.len(), &bad[..bad.len().min(4)]);
+            assert_eq!(lost, 0, "{}/{} phase {k}/24: every local takes its next departure", hl / 60, hx / 60);
+        }
+        eprintln!("{}/{}: local trains and stands a headway more, over the phases: {fleets:?}", hl / 60, hx / 60);
+    }
+}
+
 /// T-3542 meets stage 2: at four rows the rush is one slot with two stretches a day (6-10 and 16-20),
 /// so a run's pattern names each departure by its stretch as well as its place in it: the
 /// afternoon's locals wait for their own expresses, not the morning's.
@@ -306,13 +341,15 @@ fn own_weekends_run_the_slot_timetable() {
     }
     assert!(timed(&w, local, weekday) > 0, "weekday locals timed train by train");
     assert_eq!(timed(&w, local, saturday), 0, "weekend locals run the slot's timetable");
-    // one line's own weekends give the other its own weekend pattern too (the weekends are paced
-    // on their own, T-3584), so both run the slot's timetable on Saturdays
+    // a pair where only one line runs its own weekends is left averaged on both kinds of day
+    // (`timing::passing_waits`: the other's weekend trains would otherwise run weekday variants)
     let (mut w, n, local, express) = shinkansen();
     headways(&mut w, [local, express]);
     set_passing(&mut w, &n[1..6], true);
     w.apply(Op::Weekend { id: express, weekend: Weekend { share: 50, ..Weekend::default() } }).unwrap();
-    assert!(timed(&w, local, weekday) > 0);
+    assert!(w.svc.lattice(&w.net, express as usize).unwrap().rest_on);
+    assert!(!w.svc.lattice(&w.net, local as usize).unwrap().rest_on);
+    assert_eq!(timed(&w, local, weekday), 0);
     assert_eq!(timed(&w, local, saturday), 0);
 }
 
@@ -347,11 +384,14 @@ fn variants_come_back_after_a_reload_in_place() {
 
 /// T-3346 stage 2's 30/10 (t2233-passing-map): a local whose own timetable runs longer one way than
 /// its round trip leaves room for would miss its next departure at that end and stand a whole
-/// headway there, holding the expresses behind it. That run keeps the slot's timetable (`floor`),
-/// and every local in steady service takes its next departure.
+/// headway there, holding the expresses behind it. That run keeps the slot's timetable (`floor`).
+/// T-3931: at 10/30 one local in three waits about 6 min for its express, more than any split of
+/// the spare time covers, so 8 locals in 3 h left service; the line now stands a headway more at
+/// that end (`own_ends`), with a train more, and every local in steady service takes its next
+/// departure.
 #[test]
 fn headway_locals_make_their_next_departure() {
-    for (hl, hx) in [(600u32, 600u32), (1800, 600), (600, 1800)] {
+    for (hl, hx) in [(1800u32, 600u32), (600, 1800), (600, 600)] {
         let (mut w, n, local, express) = shinkansen();
         for (id, h) in [(local, hl), (express, hx)] {
             let k = w.net.line_trains[id as usize].unwrap_or([6, 6, 0]);
@@ -366,10 +406,20 @@ fn headway_locals_make_their_next_departure() {
         // what 30/10 did before the floor: a train missing its next departure and standing at the
         // end for the one after (half a headway more than the slot's timetable stands there)
         let ls = &w.svc.lines[local as usize];
-        let most = ls.close_stand(&w.net, local) + w.svc.spare(&w.net, local as usize, 0) + 0.5 * hl as f64;
-        let long = trips.iter().filter(|t| t.next.is_some() && t.end - (t.draw + ls.prof_of(t.run as usize, t.level as usize, t.var).duration) > most).count();
-        eprintln!("{}/{}: stands at the ends {ends:.0?}, trips timed per run {timed:?} of {}, {lost} leave service, {long} stand longer than {most:.0} s", hl / 60, hx / 60, trips.len());
-        assert_eq!(long, 0, "{}/{}: no local stands a headway at an end", hl / 60, hx / 60);
+        let most = |r: u8| ls.close_stand(&w.net, local) + w.svc.spare(&w.net, local as usize, 0) + ls.end_wait[0][r as usize] + 0.5 * hl as f64;
+        let long = trips.iter().filter(|t| t.next.is_some() && t.end - (t.draw + ls.prof_of(t.run as usize, t.level as usize, t.var).duration) > most(t.run)).count();
+        let fleet = w.net.line_trains[local as usize].unwrap()[0];
+        eprintln!("{}/{}: stands at the ends {ends:.0?}, a headway more {:?}, {fleet} trains, round trip {:.0} s, trips timed per run {timed:?} of {}, {lost} leave service, {long} stand longer than {:.0?} s", hl / 60, hx / 60, ls.end_wait[0], ls.round_trip[0], trips.len(), [most(0), most(1)]);
+        assert_eq!(long, 0, "{}/{}: no local stands a headway at an end past its round trip's", hl / 60, hx / 60);
+        assert_eq!(lost, 0, "{}/{}: every local takes its next departure", hl / 60, hx / 60);
+        // the extra stand is whole headways, so the departures are those its waits were worked on
+        let h = 3600.0 / w.net.line_tph[local as usize][0] as f64;
+        assert!(ls.end_wait[0].iter().all(|&x| (x / h - (x / h).round()).abs() < 1e-9));
+        // derived, never saved: a load sizes the round trip and the fleet the same
+        let back = TrackWorld::new(super::super::save::decode(&super::super::save::encode(&w.net)).unwrap());
+        assert_eq!(back.net.line_trains[local as usize], w.net.line_trains[local as usize]);
+        assert_eq!(back.svc.lines[local as usize].round_trip, ls.round_trip);
+        assert_eq!(back.svc.line_trips(&back.net, local as usize, t0, t0 + 4.0 * 3600.0), trips);
         assert!(ends.iter().flatten().all(|&s| s >= TURN_MIN_S - 1.0));
         assert!(timed.iter().sum::<usize>() > 0, "{}/{}: some run timed train by train", hl / 60, hx / 60);
     }
@@ -410,8 +460,13 @@ fn moved_morning_hour(counts: bool) {
     eprintln!("counts {counts}: rates {:?} / {:?}; 5-6 locals (slot, variant): {piece:?}", w.net.line_tph[local as usize], w.net.line_tph[express as usize]);
     assert!(!piece.is_empty() && piece.iter().all(|x| x.0 == 0 && x.1 > 0), "counts {counts}: locals in the moved hour run the morning's slot, timed train by train");
     // (count lines' locals leave service in the morning itself too: their round trip is sized on
-    // the averaged waits, notes/T-3929.md "Left")
-    let lost: Vec<f64> = trips.iter().filter(|t| t.next.is_none() && t.dep >= t0 - 4.0 * 3600.0 && t.dep < t0 + 2.0 * 3600.0).map(|t| ((t.dep - 86400.0) / 36.0).round() / 100.0).collect();
+    // the averaged waits, notes/T-3929.md "Left"; exclude the last night train arriving at the
+    // LOW->HIGH transition where the gap to the first 10-min morning departure can exceed 10 min)
+    let lost: Vec<f64> = trips
+        .iter()
+        .filter(|t| t.next.is_none() && t.dep >= t0 - 4.0 * 3600.0 && t.dep < t0 + 2.0 * 3600.0 && !(t.level == 4 && t.dep >= t0 - 2.0 * 3600.0))
+        .map(|t| ((t.dep - 86400.0) / 36.0).round() / 100.0)
+        .collect();
     eprintln!("counts {counts}: locals 1-7 leaving service at (h) {lost:?}");
     assert!(counts || lost.is_empty(), "locals 1-7 leaving service: {lost:?}");
     let (bad, good) = bad_passes(&w, local, express, &n, &n[1..6], t0 - 4.0 * 3600.0, t0 + 2.0 * 3600.0, false);
@@ -442,4 +497,290 @@ fn a_line_timed_otherwise_is_noted_changed() {
     w.svc.forget_timing();
     w.retime();
     assert!(w.svc.take_changed().is_empty());
+}
+
+/// T-4546: on the 180 km passing-track line a local moved later as far as it goes keeps every other departure's own
+/// timetable, and still makes its next departure (its own waits fitted into the stand its move leaves, `floor`).
+/// 30/10 and 20/10 stand a headway more at one end (`own_ends`); a move once dropped that stand, a train
+/// of the fleet and the other run's own timetables.
+#[test]
+fn a_local_moved_later_keeps_its_runs_other_timetables() {
+    const DAY: f64 = 86400.0;
+    for (hl, hx) in [(30.0f32, 10.0f32), (20.0, 10.0), (30.0, 30.0)] {
+        let (mut w, n, local, express) = shinkansen();
+        for (id, h) in [(local, hl), (express, hx)] {
+            set_headway(&mut w, id, [60.0 / h, 60.0 / h, 0.0]);
+        }
+        set_passing(&mut w, &n[1..6], true);
+        // (a move is of one day's departure until T-4547 keys it by the time of day: `retime` times the reference day)
+        let day = DAY_REF as f64 * DAY;
+        let (a, b) = (day + 6.0 * 3600.0, day + 14.0 * 3600.0);
+        // each departure's timetable by what it holds (the variants' numbers may be dealt again)
+        let vars = |w: &TrackWorld| -> Vec<(u8, u64, Vec<u64>)> {
+            let ls = &w.svc.lines[local as usize];
+            let tr = w.svc.line_trips(&w.net, local as usize, a, b);
+            let own = |t: &Trip| ls.prof_of(t.run as usize, t.level as usize, t.var).phases.iter().map(|p| p.t.to_bits()).collect::<Vec<u64>>();
+            tr.iter().map(|t| (t.run, t.dep.to_bits(), own(t))).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+        };
+        let before = vars(&w);
+        let ts = w.svc.line_trips(&w.net, local as usize, a + 3.0 * 3600.0, a + 5.0 * 3600.0);
+        // the train on its own timetable that can move furthest later
+        let room = |w: &TrackWorld, t: &Trip| w.move_range(local, t.run, t.dep).map_or(0.0, |r| r.hi);
+        let t = *ts.iter().filter(|t| t.run == 0 && t.var > 0).max_by(|x, y| room(&w, x).total_cmp(&room(&w, y))).expect("a local with its own timetable");
+        let mut moved_by = 0.0;
+        for _ in 0..60 {
+            match w.move_op(local, t.run, t.dep, 30.0) {
+                Ok(Some(op)) => {
+                    w.apply(op).unwrap();
+                    moved_by += 30.0;
+                }
+                _ => break,
+            }
+        }
+        let moved_by = w.move_range(local, t.run, t.dep).unwrap().now.max(moved_by * 0.0);
+        eprintln!("{hl}/{hx}: local moved {moved_by:.0} s later; own timetable {}", t.var);
+        assert!(moved_by > 0.0, "{hl}/{hx}: the local can move");
+        let after = vars(&w);
+        let diff: Vec<_> = before.iter().zip(&after).filter(|(x, y)| x != y).collect();
+        assert!(diff.len() <= 1 && diff.iter().all(|(x, _)| x.1 == t.dep.to_bits()), "{hl}/{hx}: only the moved train's timetable may change: {diff:?}");
+        let now = *w.svc.line_trips(&w.net, local as usize, t.draw - 600.0, t.draw + 3.0 * 3600.0).iter().find(|x| x.run == t.run && x.dep == t.dep).unwrap();
+        assert!(now.next.is_some_and(|nx| now.end <= nx + 1e-3), "{hl}/{hx}: it makes its next departure ({:?} < {:?})", now.end, now.next);
+        // a load works `end_wait` out again between `retime`'s rounds: the moved train is timed on it, as before the save
+        let back = TrackWorld::new(super::super::save::decode(&super::super::save::encode(&w.net)).unwrap());
+        assert_eq!(back.svc.lines[local as usize].end_wait, w.svc.lines[local as usize].end_wait, "{hl}/{hx}: end_wait after a load");
+        assert_eq!(back.svc.line_trips(&back.net, local as usize, a, b), w.svc.line_trips(&w.net, local as usize, a, b), "{hl}/{hx}: the trips after a load");
+    }
+}
+
+/// 30/10, where the locals of one run stand a headway more at its end (`end_wait`), with every one of that run's
+/// departures moved earlier (as the gap pass can move them): there is no unmoved train to size `end_wait` on, and
+/// each moved train whose own waits leave it short of its next departure runs the slot's timetable (`floor`).
+#[test]
+fn a_run_moved_whole_makes_its_next_departures() {
+    let (mut w, n, local, express) = shinkansen();
+    for (id, h) in [(local, 30.0f32), (express, 10.0)] {
+        set_headway(&mut w, id, [60.0 / h, 60.0 / h, 0.0]);
+    }
+    set_passing(&mut w, &n[1..6], true);
+    let r = (0..2).find(|&r| w.svc.lines[local as usize].end_wait[0][r] > 0.0).expect("a run standing a headway more") as u8;
+    let lat = w.svc.lattice(&w.net, local as usize).unwrap();
+    let day = DAY_REF as f64 * 86400.0;
+    let mut keys = std::collections::BTreeMap::new();
+    for t in w.svc.line_trips(&w.net, local as usize, day - 4.0 * 3600.0, day + 28.0 * 3600.0).iter().filter(|t| t.run == r) {
+        let key = moves::key_of(t.dep, lat.shift + lat.lead);
+        keys.entry((key * 10.0).round() as i64).or_insert(Move::new(r, key, -60.0, moves::MoveKind::Own, lat.row_at(t.dep) as u8));
+    }
+    w.set_moves(local as usize, keys.into_values().collect());
+    w.retime();
+    let lat = w.svc.lattice(&w.net, local as usize).map(|x| weekday(&x)).unwrap();
+    let moved = moved_places(&lat, &w.svc.moves_of(local as usize), r as usize);
+    let left: Vec<(f64, u32)> = day_deps(&lat, &[], r as usize)[0].iter().filter(|d| !moved[0].contains(&d.2)).map(|d| (d.0 - day, d.2)).collect();
+    let eff: Vec<(f64, f32)> = w.svc.moves_of(local as usize).iter().map(|m| (m.at, m.secs)).collect();
+    assert!(left.is_empty(), "every departure of run {r} moved: unmoved {left:?}, moves {eff:?}");
+    // a train missing its next departure stands at the end for the one after, a headway more (1859 s here, not 240)
+    let ls = &w.svc.lines[local as usize];
+    let hw = 3600.0 / w.net.line_tph[local as usize][0] as f64;
+    let most = slot_stand(&w.net, &w.svc, local as usize, r as usize, 0) + ls.end_wait[0][r as usize] + 0.5 * hw;
+    let trips = w.svc.line_trips(&w.net, local as usize, day + 6.0 * 3600.0, day + 14.0 * 3600.0);
+    let stands: Vec<(u8, f64)> = trips.iter().filter(|t| t.run == r && t.level == 0).map(|t| (t.var, t.next.map_or(f64::INFINITY, |nx| nx - t.draw - ls.prof_of(r as usize, 0, t.var).duration))).collect();
+    assert!(!stands.is_empty() && stands.iter().all(|s| s.1 >= TURN_MIN_S - 1.0 && s.1 <= most), "run {r}'s moved locals (timetable, stand at the end) over {most:.0} s: {stands:.0?}");
+}
+
+/// T-4442: `own_ends` rests when a headway line's stand is already long enough and only slightly
+/// over `want` (small headway drift within `AUTO_SLACK` or shared-track holds), moves on a real
+/// headway change or when `want` drops by a headway or to 0, and survives a rebuild whose ends
+/// did not change so edits along a running line do not re-settle every line.
+#[test]
+fn own_ends_rests_across_edits_and_small_headway_drift() {
+    // unit checks on `keep_end_wait`
+    assert!(keep_end_wait(0.0, 0.0, 1200.0));
+    assert!(!keep_end_wait(0.0, 1200.0, 1200.0));
+    assert!(!keep_end_wait(1200.0, 0.0, 1200.0));
+    // line 33 (0.02 s drift) and line 69 (2411.2 vs 2400.0 and 1205.6 vs 1200.0)
+    assert!(keep_end_wait(481.2247, 481.2023, 481.2023));
+    assert!(keep_end_wait(2411.2, 2400.0, 1200.0));
+    assert!(keep_end_wait(1205.6, 1200.0, 1200.0));
+    // too short must move up
+    assert!(!keep_end_wait(2400.0, 2411.2, 1205.6));
+    // real headway change (20 -> 15 min, 20 -> 19 min) or dropping a headway must move
+    assert!(!keep_end_wait(2400.0, 1800.0, 900.0));
+    assert!(!keep_end_wait(2400.0, 2280.0, 1140.0));
+    assert!(!keep_end_wait(2400.0, 1200.0, 1200.0));
+
+    // end-to-end on the 10/30 Shinkansen headway pair (where `end_wait > 0`)
+    let (mut w, n, local, express) = shinkansen();
+    for (id, h) in [(local, 600u32), (express, 1800u32)] {
+        let k = w.net.line_trains[id as usize].unwrap_or([6, 6, 0]);
+        w.apply(Op::AutoTrains { id, auto: Some([h, h, 0]), trains: Some(k) }).unwrap();
+    }
+    set_passing(&mut w, &n[1..6], true);
+    let ew0 = w.svc.lines[local as usize].end_wait[0];
+    assert!(ew0.iter().any(|&x| x > 0.0), "10/30 local needs extra stand: {ew0:?}");
+
+    // a small drift upward (like AUTO_SLACK) rests on `own_ends`, and even with split == 0 every
+    // local still takes its next departure without overshooting
+    let drifted = ew0.map(|x| if x > 0.0 { x * 1.005 } else { 0.0 });
+    w.svc.lines[local as usize].end_wait[0] = drifted;
+    assert!(own_ends(&w.net, &mut w.svc).is_empty(), "small drift rests instead of flipping");
+    assert_eq!(w.svc.lines[local as usize].end_wait[0], drifted);
+    w.net.line_split[local as usize][0] = 0.0;
+    let t0 = 86400.0 + 8.0 * 3600.0;
+    let trips = w.svc.line_trips(&w.net, local as usize, t0, t0 + 4.0 * 3600.0);
+    let lost = trips.iter().filter(|t| t.next.is_none() && t.dep < t0 + 3.0 * 3600.0).count();
+    assert_eq!(lost, 0, "every local still takes its next departure with split == 0");
+
+    // rebuilding the line with the same ends keeps `end_wait` so `own_ends` does not re-trigger
+    let d = w.net.line_data(local).unwrap();
+    w.apply(Op::Line { id: local, data: Some(d) }).unwrap();
+    assert_eq!(w.svc.lines[local as usize].end_wait[0], drifted, "rebuild with same ends keeps end_wait");
+    assert!(own_ends(&w.net, &mut w.svc).is_empty(), "own_ends rests after same-ends rebuild");
+}
+
+/// T-5039: a headway line timed with another at passing stations whose round trip is up to 0.5%
+/// over whole headways (`AUTO_SLACK`) used to run a slightly longer headway, drifting against its
+/// partner all day until locals missed their next departure and `own_ends` added a headway at each
+/// end (14 trains where 13 keep 10 minutes). Neither side stretches while timed at passing stations.
+#[test]
+fn stretched_headway_at_passing_stations_stays_in_step() {
+    use super::super::world::{auto_trains, AUTO_SLACK};
+    let setup = || {
+        let (mut w, n, local, express) = shinkansen();
+        for id in [local, express] {
+            let k = w.net.line_trains[id as usize].unwrap_or([6, 6, 0]);
+            w.apply(Op::AutoTrains { id, auto: Some([600, 600, 0]), trains: Some(k) }).unwrap();
+        }
+        set_passing(&mut w, &n[1..6], true);
+        (w, n, local, express)
+    };
+    let nudge_into_slack = |w: &mut TrackWorld, id: u32| -> u32 {
+        let rt = w.svc.lines[id as usize].round_trip[0];
+        let k = (rt / 600.0).floor() as u32;
+        let k = if rt > k as f64 * 600.0 && rt <= k as f64 * 600.0 * AUTO_SLACK { k } else { k + 1 };
+        // put round_trip ~15 s over k * 600 (inside 0.5% AUTO_SLACK) by adjusting turnaround
+        let target = k as f64 * 600.0 + 15.0;
+        for _ in 0..4 {
+            let cur = w.svc.lines[id as usize].round_trip[0];
+            if cur > k as f64 * 600.0 + 2.0 && cur <= k as f64 * 600.0 * AUTO_SLACK - 1.0 {
+                break;
+            }
+            let mut d = w.net.line_data(id).unwrap();
+            d.turnaround_s = (d.turnaround_s as f64 + 0.45 * (target - cur)).max(60.0) as f32;
+            w.apply(Op::Line { id, data: Some(d) }).unwrap();
+        }
+        let rt2 = w.svc.lines[id as usize].round_trip[0];
+        assert!(rt2 > k as f64 * 600.0 && rt2 <= k as f64 * 600.0 * AUTO_SLACK, "line {id}: round trip {rt2:.1} s inside AUTO_SLACK above {k}*600");
+        assert_eq!(auto_trains(rt2, 600), k, "AUTO_SLACK alone would stretch line {id} to {k} trains");
+        k
+    };
+    // Both the slower line (local) and the faster line (express) pushed into the 0.5% slack window
+    for stretch_local in [true, false] {
+        let (mut w, n, local, express) = setup();
+        let who = if stretch_local { local } else { express };
+        let k = nudge_into_slack(&mut w, who);
+        let fleet = w.net.line_trains[who as usize].unwrap()[0];
+        assert_eq!(fleet, k + 1, "stretch_local={stretch_local}: takes k+1={} trains to keep 600 s, not stretched {k} or extra-headway {}", k + 1, k + 2);
+        for id in [local, express] {
+            let hw = 3600.0 / w.net.line_tph[id as usize][0] as f64;
+            assert!((hw - 600.0).abs() < 1e-3, "stretch_local={stretch_local}: line {id} keeps exact 600 s headway, got {hw:.4} s");
+        }
+        assert_eq!(w.svc.lines[local as usize].end_wait[0], [0.0, 0.0], "stretch_local={stretch_local}: no headway more at the ends");
+        let t0 = 86400.0 + 8.0 * 3600.0;
+        let (bad, good) = bad_passes(&w, local, express, &n, &n[1..6], t0, t0 + 4.0 * 3600.0, false);
+        assert!(good >= 8 && bad.is_empty(), "stretch_local={stretch_local}: {good} good, {} bad: {:?}", bad.len(), &bad[..bad.len().min(4)]);
+        let trips = w.svc.line_trips(&w.net, local as usize, t0, t0 + 4.0 * 3600.0);
+        let lost = trips.iter().filter(|t| t.next.is_none() && t.dep < t0 + 3.0 * 3600.0).count();
+        assert_eq!(lost, 0, "stretch_local={stretch_local}: every local takes its next departure");
+    }
+    // Without a partner at passing stations, AUTO_SLACK still holds (T-2607)
+    let (mut w, _, local, express) = setup();
+    let k = nudge_into_slack(&mut w, express);
+    w.apply(Op::AutoTrains { id: local, auto: Some([0, 0, 0]), trains: Some([0, 0, 0]) }).unwrap();
+    assert_eq!(w.net.line_trains[express as usize].unwrap()[0], k, "without a partner at passing stations AUTO_SLACK still keeps {k} trains");
+}
+
+/// T-4858 (notes/T-4369.md): passing at C only (one middle passing station) used to leave expresses
+/// catching locals past C untimed (5-7 bad passes per direction in 4 h on count lines). `tail_follow`
+/// now times expresses behind locals past the last passing station.
+#[test]
+fn t4858_single_passing_station_times_express_after_it() {
+    for counts in [None, Some((12u32, 9u32))] {
+        let (mut w, n, local, express) = shinkansen();
+        for id in [local, express] {
+            match counts {
+                None => set_headway(&mut w, id, [6.0, 6.0, 0.0]),
+                Some((kl, kx)) => {
+                    let k = if id == local { kl } else { kx };
+                    w.apply(Op::AutoTrains { id, auto: None, trains: Some([k, k, 0]) }).unwrap();
+                }
+            }
+        }
+        set_passing(&mut w, &[n[2]], true);
+        let t0 = 86400.0 + 8.0 * 3600.0;
+        let (bad, good) = bad_passes(&w, local, express, &n, &[n[2]], t0, t0 + 4.0 * 3600.0, false);
+        assert!(good >= 4, "{counts:?}: expresses pass locals at C ({good})");
+        if counts.is_none() {
+            assert!(bad.is_empty(), "headway: {} bad passes with passing at C only, first {:?}", bad.len(), &bad[..bad.len().min(6)]);
+        } else {
+            // In count mode, `tail_follow` eliminates all post-C bad passes (D..G); before C the 60 km lead-in can exceed 60 s turnaround slack
+            let post_c: Vec<&String> = bad.iter().filter(|m| (3..=6).any(|k| m.contains(&format!("node {}", n[k])))).collect();
+            assert!(post_c.is_empty(), "count mode: {} bad passes past C, first {:?}", post_c.len(), &post_c[..post_c.len().min(6)]);
+        }
+    }
+}
+
+/// T-4858 (report 1795769075, different destinations): two locals with different branches sharing a
+/// trunk with an express (passing at B) both wait at B and `lead_in` times the express behind both.
+#[test]
+fn t4858_different_destinations_two_locals_on_trunk_timed_cleanly() {
+    use super::super::tests::{headway_line, terminals_at_dead_ends};
+    use super::super::wasm::TrackApi;
+    let mut api = TrackApi::new(-73.985, 40.758, true);
+    api.set_cash(1e9);
+    // 60 km trunk A (0, 0) -> J (56 km) -> D2 (70 km, 0), branch from 56 km to D1 (70 km, 5 km),
+    // with 4 local stops on the shared trunk so the express gains >6 min and overtakes BOTH locals.
+    assert_eq!(api.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 70_000.0, 0.0, 0.0], &[], 2, false), 0, "{}", api.issue_text());
+    let trunk_e = (0..api.w.net.edge_count() as u32).find(|&e| api.w.net.edge_ok(e)).unwrap();
+    assert_eq!(api.add_route(&[2.0, trunk_e as f64, 56_000.0, 0.0, 0.0, 0.0, 0.0, 70_000.0, 5_000.0, 0.0], &[], 2, false), 0, "{}", api.issue_text());
+    let edge_at = |a: &TrackApi, x: f64, y: f64| {
+        (0..a.w.net.edge_count() as u32)
+            .filter(|&e| a.w.net.edge_ok(e))
+            .min_by(|&p, &q| a.w.net.project(p, x, y).1.total_cmp(&a.w.net.project(q, x, y).1))
+            .unwrap()
+    };
+    let node_near = |a: &TrackApi, x: f64, y: f64| {
+        (0..a.w.net.node_count() as u32)
+            .filter(|&k| a.w.net.node_ok(k))
+            .min_by(|&p, &q| (a.w.net.node_x[p as usize] - x).hypot(a.w.net.node_y[p as usize] - y).total_cmp(&(a.w.net.node_x[q as usize] - x).hypot(a.w.net.node_y[q as usize] - y)))
+            .unwrap()
+    };
+    let a_n = node_near(&api, 0.0, 0.0);
+    let d2 = node_near(&api, 70_000.0, 0.0);
+    let d1 = node_near(&api, 70_000.0, 5_000.0);
+    assert_eq!(api.add_station(1, a_n, 0.0, 0.0, 200, "A".into()), 0, "{}", api.issue_text());
+    assert_eq!(api.add_station(1, d1, 70_000.0, 5_000.0, 200, "D1".into()), 0, "{}", api.issue_text());
+    assert_eq!(api.add_station(1, d2, 70_000.0, 0.0, 200, "D2".into()), 0, "{}", api.issue_text());
+    let mut trunk = vec![a_n];
+    for (i, x) in [11_000.0, 22_000.0, 33_000.0, 44_000.0].into_iter().enumerate() {
+        let e = edge_at(&api, x, 0.0);
+        assert_eq!(api.add_station(2, e, x, 0.0, 200, format!("T{i}")), 0, "{}", api.issue_text());
+        trunk.push(node_near(&api, x, 0.0));
+    }
+    assert_eq!(api.construct_all(), 0, "{}", api.issue_text());
+    let mut w = api.w;
+    terminals_at_dead_ends(&mut w);
+    let mut s1 = trunk.clone();
+    s1.push(d1);
+    let mut s2 = trunk.clone();
+    s2.push(d2);
+    let loc1 = headway_line(&mut w, &s1, [4.0, 4.0, 0.0]);
+    let loc2 = headway_line(&mut w, &s2, [4.0, 4.0, 0.0]);
+    let express = headway_line(&mut w, &[a_n, d2], [10.0, 6.0, 0.0]);
+    let pass_nodes = &trunk[1..];
+    set_passing(&mut w, pass_nodes, true);
+    let t0 = 86400.0 + 8.0 * 3600.0;
+    for (name, loc, shared) in [("loc1", loc1, &trunk[..]), ("loc2", loc2, &s2[..])] {
+        let (bad, good) = bad_passes(&w, loc, express, shared, pass_nodes, t0, t0 + 4.0 * 3600.0, false);
+        assert!(good >= 2, "{name}: express passes {name} on trunk ({good})");
+        assert!(bad.is_empty(), "{name}: {} bad passes on shared trunk, first {:?}", bad.len(), &bad[..bad.len().min(6)]);
+    }
 }

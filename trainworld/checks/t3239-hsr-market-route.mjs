@@ -13,7 +13,7 @@
 //   node trainworld/checks/t3239-hsr-market-route.mjs [url]   (from the maps root; default localhost:6132; about 2 minutes)
 // Prints PASS or FAIL lines and exits 1 on a failure.
 import { readFileSync } from 'node:fs';
-import { collectErrors, demandFinal, launchChrome, loadApp } from './lib.mjs';
+import { GAME_NAVIGATION, collectErrors, demandFinal, launchChrome, loadApp } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6132/';
 const results = [];
@@ -26,13 +26,13 @@ for (const [name, scales] of [['a US start', { '@': 11.6 }], ['a Japan start', {
   const w = inc.marketFareWeight(scales), f = inc.fareFactors(scales);
   let worstRoute = 0, worstMode = 0;
   for (const c of rowCountries) {
-    const own = inc.fareWeight(c) * inc.defaultScale(c, scales), set = inc.fareWeight(c) * inc.fareScale(c, scales);
+    const own = inc.fareWeight(c) * inc.defaultScale(c, scales);
     worstRoute = Math.max(worstRoute, Math.abs(w / (inc.LONG_TRIP_MONEY * own) - 1));
-    const e = Math.abs((w * (f[c] ?? NaN)) / set - 1);
+    const e = Math.abs((w * (f[c] ?? NaN)) / inc.fareWeight(c) - 1);
     worstMode = Math.max(worstMode, Number.isNaN(e) ? Infinity : e);
   }
   report(`${name}: the market's route search weighs a curve dollar at 0.4 of riders' own`, worstRoute < 0.06, `(${w.toFixed(2)} min a dollar, worst ${(100 * worstRoute).toFixed(1)}% off over ${rowCountries.length} countries)`);
-  report(`${name}: commutes between zones weigh each country's fares at their scale`, worstMode < 0.06, `(worst ${(100 * worstMode).toFixed(1)}% off)`);
+  report(`${name}: commutes between zones weigh charged dollars at their country's value of time`, worstMode < 0.06, `(worst ${(100 * worstMode).toFixed(1)}% off)`);
 }
 
 const SENDAI = [140.8822, 38.2601], OMIYA = [139.6239, 35.9063], TOKYO = [139.7671, 35.6812];
@@ -41,7 +41,7 @@ const errors = [];
 try {
   const page = await ctx.newPage();
   collectErrors(page, errors);
-  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=2&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=2&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.tools && window.twDemand?.client, undefined, { timeout: 180000 });
   await page.waitForTimeout(1500);
   await page.evaluate((c) => void window.tw.map.jumpTo({ center: c, zoom: 10 }), TOKYO);
@@ -52,7 +52,7 @@ try {
     const nearIn = (set, p) => [...set].sort((m, n) => { const a = tw.world.value.nodes.get(m), b = tw.world.value.nodes.get(n); return Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b.x - p.x, b.y - p.y); })[0];
     const route = async (from, q, hsr) => {
       const b = ids();
-      await c.edit({ op: 'route', from, to: { kind: 'free', x: q.x, y: q.y, level: 1 }, pis: [], single: false, through: true, hsr });
+      await c.edit({ op: 'route', from, to: { kind: 'free', x: q.x, y: q.y, level: 1 }, pis: [], tracks: 2, through: true, hsr });
       await sleep(800);
       return new Set([...ids()].filter((i) => !b.has(i)));
     };

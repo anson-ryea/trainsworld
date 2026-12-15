@@ -68,6 +68,8 @@ impl IntercityApi {
         if weighed {
             trip_km_on(g, st, dst, &g.rn_kmw, kw, dep);
         }
+        // the other nodes were needed to reach the stations, but only the stations are read and priced
+        col.truncate(g.n_st);
         if g.fare_curve.zones.is_empty() {
             for (i, v) in col.iter_mut().enumerate() {
                 let k = *v;
@@ -80,14 +82,19 @@ impl IntercityApi {
                 zw.run(g, st, dst, &self.fare_km, &g.rn_kmw, dep);
                 for (i, v) in col.iter_mut().enumerate() {
                     let k = *v;
-                    *v = self.fare_per_km * k * if weighed { fare_mul_of(k, kw[i]) } else { 1. } + if i < g.n_st { zw.extra(i) } else { 0. };
+                    *v = self.fare_per_km * k * if weighed { fare_mul_of(k, kw[i]) } else { 1. } + zw.extra(i);
                 }
             });
         }
-        // T-3578: and the base times the trip's base multiplier less the base `FareX` adds
-        if !g.rn_base_mul.is_empty() {
-            trip_base_mul(g, st, dst, kw, dep);
-            for (v, &m) in col.iter_mut().zip(kw.iter()) {
+        // T-3578: and the base times the boarding station's and trip's base multipliers less the base `FareX` adds
+        let based = !g.rn_base_mul.is_empty();
+        let base_at = !g.st_base_at.is_empty();
+        if based || base_at {
+            if based {
+                trip_base_mul(g, st, dst, kw, dep);
+            }
+            for (i, v) in col.iter_mut().enumerate() {
+                let m = g.base_pair(i, dst) * if based { kw[i] } else { 1.0 };
                 *v += base_extra(g, m);
             }
         }
@@ -194,11 +201,14 @@ impl IntercityApi {
             let (zh, zw) = (&m.zones[h], &m.zones[w]);
             let km = m.zone_km(zh, zw) as f32;
             let r = m.zone_rule(zh, zw);
-            let (rt, rk) = m.zone_ratios(&r, zh, zw);
-            let car = drive_min(km) * rt * pc.w_drive + zw.park + pc.car_own_min() + km * ROAD_DETOUR * rk * pc.car_own_km_min() + r.cross.at(FARE_MIN_PER_USD);
+            let (_, rk) = m.zone_ratios(&r, zh, zw);
+            let (drive, road) = local_drive(&pc, km, rk, zh.streets.home, zw.streets.work);
+            let car = pc.car_drive(drive, road) + zw.park + pc.car_own_min() + r.cross.at(FARE_MIN_PER_USD);
             let corridor = m.open_corridor(zh.place, zw.place);
             let band = pc.band_of_d2(km * km * 1e6) as u8;
-            self.cpairs.push(CPair { c: c as u32, car, corridor, ride: km >= pc.ride_min_km, band, apart: islands() && !r.car });
+            let apart = islands() && !r.car;
+            let (walk_e, tiered) = if apart { (0., false) } else { walk_odds(&pc, km, car) };
+            self.cpairs.push(CPair { c: c as u32, car, corridor, ride: km >= pc.ride_min_km, band, apart, walk_e, tiered });
         }
         self.cpairs.shrink_to_fit();
         // T-1175: the everyday pairs, as the commutes
@@ -215,8 +225,9 @@ impl IntercityApi {
             let (zh, za) = (&m.zones[h], &m.zones[a]);
             let km = m.zone_km(zh, za) as f32;
             let r = m.zone_rule(zh, za);
-            let (rt, rk) = m.zone_ratios(&r, zh, za);
-            let car = drive_min(km) * rt * pc.w_drive + za.park + pc.car_own_min() + km * ROAD_DETOUR * rk * pc.car_own_km_min() + r.cross.at(FARE_MIN_PER_USD);
+            let (_, rk) = m.zone_ratios(&r, zh, za);
+            let (drive, road) = local_drive(&pc, km, rk, zh.streets.home, za.streets.visit);
+            let car = pc.car_drive(drive, road) + za.park + pc.car_own_min() + r.cross.at(FARE_MIN_PER_USD);
             let w = ep.walk.min(0.999);
             self.epairs.push(EPairOn { e: e as u32, car, walk_e: w / (1. - w), ride: km >= pc.ride_min_km, band: pc.band_of_d2(km * km * 1e6) as u8, apart: islands() && !r.car });
         }
@@ -284,29 +295,71 @@ impl IntercityApi {
             let p = Params { period: WINDOW_PERIOD, period_share: SHARES[WINDOW_PERIOD], period_hours: (PERIOD_HOURS[WINDOW_PERIOD].1 - PERIOD_HOURS[WINDOW_PERIOD].0) as f32, peak_hour_factor: PEAK_HOUR_FACTOR[WINDOW_PERIOD], ..self.base.clone() };
             let g = build_graph(&DemandApi::period_net(svc, WINDOW_PERIOD), &p);
             let d = rail_minutes(&g, &on);
-            let mut near: Vec<(f32, usize)> = (0..nzz).filter(|&z| !win[z]).map(|z| (stations_of(z).map(|st| d[st]).fold(f32::INFINITY, f32::min), z)).filter(|e| e.0 <= *reach).collect();
-            near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             let budget = ((*share as f64 * self.want.iter().filter(|&&w| w).count() as f64) as usize).max(*floor as usize);
             let mut held = vec![false; ns];
-            let mut n = 0;
-            let mut hold = |z: usize, held: &mut [bool]| {
+            let mut n = 0usize;
+            for z in (0..nzz).filter(|&z| win[z]) {
                 for st in stations_of(z) {
                     if !held[st] {
                         held[st] = true;
                         n += 1;
                     }
                 }
-                n
-            };
-            for z in (0..nzz).filter(|&z| win[z]) {
-                hold(z, &mut held);
             }
-            for (_, z) in near {
-                // (a zone's own stations counted before it is taken: the last may pass the budget)
-                if hold(z, &mut held) > budget {
-                    break;
+            let mut seen = vec![false; ns];
+            let count_new = |z: usize, held: &[bool], seen: &mut [bool]| {
+                let mut added = 0usize;
+                for st in stations_of(z) {
+                    if !held[st] && !seen[st] {
+                        seen[st] = true;
+                        added += 1;
+                    }
                 }
-                win[z] = true;
+                for st in stations_of(z) {
+                    seen[st] = false;
+                }
+                added
+            };
+            // T-1760: rank candidate zones by demand per new station, decayed by rail minutes from
+            // the edit, so dense suburbs near a stop do not eat the budget ahead of major hubs
+            // feeding the corridor; zones whose stations are already held cost no extra searches
+            let mut near: Vec<(f32, f32, usize)> = Vec::new();
+            for z in 0..nzz {
+                if win[z] {
+                    continue;
+                }
+                let dz = stations_of(z).map(|st| d[st]).fold(f32::INFINITY, f32::min);
+                if dz > *reach {
+                    continue;
+                }
+                let added = count_new(z, &held, &mut seen);
+                if added == 0 {
+                    win[z] = true;
+                    continue;
+                }
+                let zz = &self.m.zones[z];
+                let mass = (zz.pop + 2. * zz.jobs).max(1.) as f32;
+                let dist = dz + 20.;
+                near.push((mass / (dist * dist * added as f32), dz, z));
+            }
+            near.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+            for &(_, _, z) in &near {
+                let added = count_new(z, &held, &mut seen);
+                if added == 0 || n + added <= budget {
+                    for st in stations_of(z) {
+                        if !held[st] {
+                            held[st] = true;
+                            n += 1;
+                        }
+                    }
+                    win[z] = true;
+                }
+            }
+            // pick up any remaining candidates whose stations are now all held (free to search)
+            for &(_, _, z) in &near {
+                if !win[z] && count_new(z, &held, &mut seen) == 0 {
+                    win[z] = true;
+                }
             }
         }
         if win == self.win {
@@ -354,6 +407,7 @@ impl IntercityApi {
         let mut walks: Vec<(usize, f32)> = Vec::with_capacity(K);
         let comp = station_components(&build_graph(&net0, &self.base));
         let on_train = on_train(&net0);
+        let reach = train_reach(&net0);
         // T-2216 stage 2: a zone's sites walk and ride only to stations on its land (`zone_land`; a
         // station's is its nearest site's), as the local layer between land parts
         let st_land = zone_lands_on().then(|| m.station_lands(&net0));
@@ -380,8 +434,8 @@ impl IntercityApi {
             }
             let acc = build_access(&g.city, &net, &self.base);
             // T-373: rides from each site's 2 km zone
-            // T-1511: and a ride to each track component the cheapest lines miss
-            let track = Some((&comp[..], &on_train[..]));
+            // T-1511, T-3483: and rides to the farthest-reaching line and each track component the cheapest lines miss
+            let track = Some((&comp[..], &on_train[..], &reach[..]));
             let (h_off, h_rides) = access_options(&g.kz, &net, &self.base, &g.kplace, End::Home, track);
             let (f_off, f_rides) = access_options(&g.kz, &net, &self.base, &g.kplace, End::Far, track);
             for c in 0..g.city.len() {
@@ -430,7 +484,7 @@ impl IntercityApi {
         for mm in cw_home.iter_mut().chain(cw_walk.iter_mut()).chain(cw_work.iter_mut()).chain(ew.iter_mut()) {
             at_beta(mm, beta_c, theta);
         }
-        let lists = |maps: Vec<BTreeMap<usize, f32>>, positive: bool| -> Vec<Vec<(usize, f32)>> { maps.into_iter().map(|mm| access_list(mm, positive, &comp, &on_train)).collect() };
+        let lists = |maps: Vec<BTreeMap<usize, f32>>, positive: bool| -> Vec<Vec<(usize, f32)>> { maps.into_iter().map(|mm| access_list(mm, positive, &comp, &on_train, &reach)).collect() };
         self.access = lists(weights, false);
         self.access_work = lists(work, false);
         self.access_c = if commuting { lists(cw_home, true) } else { vec![] };
@@ -552,9 +606,9 @@ impl IntercityApi {
         let Some((times, tph)) = per.filter(|_| st_xy.len() % 2 == 0 && stops.len() == *off.last().unwrap() as usize && cars.len() == line_n.len() && stops.iter().all(|&s| (s as usize) < st_xy.len() / 2)) else {
             return Err("intercity network arrays disagree".into());
         };
-        crate::demand::api::NetInputs { stations: st_xy.len() / 2, lines: line_n.len(), stops: stops.len(), complex: &self.complex_in, ups: &self.ups_in, bus_n: &self.bus_in.0, tram: &self.tram_in, pier: &self.pier_in, back: &self.back_in, span: &self.span_in }.check()?;
+        crate::demand::api::NetInputs { stations: st_xy.len() / 2, lines: line_n.len(), stops: stops.len(), complex: &self.complex_in, ups: &self.ups_in, bus_n: &self.bus_in.0, tram: &self.tram_in, pier: &self.pier_in, back: &self.back_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in }.check()?;
         let tram_line: Vec<bool> = if self.tram_in.len() == line_n.len() { self.tram_in.iter().map(|&f| f != 0).collect() } else { vec![] };
-        let inp = crate::demand::api::SvcInputs { complex: &self.complex_in, ups: &self.ups_in, passages: &self.passages_in, apart: &self.apart_in, bus: (&self.bus_in.0, &self.bus_in.1), tram: &tram_line, pier: &self.pier_in, back: &self.back_in, span: &self.span_in };
+        let inp = crate::demand::api::SvcInputs { complex: &self.complex_in, ups: &self.ups_in, passages: &self.passages_in, apart: &self.apart_in, bus: (&self.bus_in.0, &self.bus_in.1), tram: &tram_line, pier: &self.pier_in, back: &self.back_in, span: &self.span_in, gaps: &self.gaps_in, islands: &self.islands_in };
         // T-4094: the market has no cells, so a run's stops share its figures equally
         let svc = Service::build(st_xy, off, stops, times, tph, cars, &inp, (self.base.station_merge_m, self.base.bus_merge_m));
         // T-124: as `DemandApi::set_network`, access is kept with the layout and a period with

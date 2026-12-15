@@ -60,9 +60,9 @@ def write_cache(name, data):
         os.remove(plain)
 
 
-def fetch(name, q):
-    if cache_path(name):
-        return read_cache(name)
+def query(name, q):
+    """The answer to one Overpass query, from the first server in OVERPASS that gives one (up to 6 tries, each
+    server in turn); `name` labels the messages."""
     for attempt in range(6):
         url = OVERPASS[attempt % len(OVERPASS)]
         try:
@@ -77,7 +77,6 @@ def fetch(name, q):
                 print(f"  {name}: {data['remark']}", flush=True)
                 time.sleep(30)
                 continue
-            write_cache(name, data)
             return data
         print(f"  {name}: {url} said {r.status_code}", flush=True)
         if r.status_code == 429:
@@ -90,12 +89,20 @@ def fetch(name, q):
     raise SystemExit(f"{name}: Overpass failed")
 
 
+def fetch(name, q):
+    if cache_path(name):
+        return read_cache(name)
+    data = query(name, q)
+    write_cache(name, data)
+    return data
+
+
 def polygon(el):
     """A closed way's or a multipolygon relation's lon/lat polygon from `out geom`, else None.
-    A relation needs `out geom` with body verbosity: `out geom tags` leaves out its members (T-196
-    found this; enrich_medical.py's query has it, so its multipolygon hospitals are skipped)."""
+    A relation needs `out geom` with body verbosity: `out geom tags` leaves out its members."""
     from shapely.geometry import Polygon
-    from shapely.ops import unary_union, polygonize
+    from shapely.ops import polygonize
+    from geom import overlay, unite
     from shapely.geometry import LineString
     from shapely import make_valid
     if el["type"] == "way":
@@ -110,13 +117,13 @@ def polygon(el):
                  for m in el.get("members", []) if m.get("role") in ("outer", "") and len(m.get("geometry") or []) >= 2]
         inner = [LineString([(v["lon"], v["lat"]) for v in m["geometry"]])
                  for m in el.get("members", []) if m.get("role") == "inner" and len(m.get("geometry") or []) >= 2]
-        polys = list(polygonize(unary_union(outer))) if outer else []
+        polys = list(polygonize(unite(outer))) if outer else []
         if not polys:
             return None
-        p = unary_union(polys)
-        holes = list(polygonize(unary_union(inner))) if inner else []
+        p = unite(polys)
+        holes = list(polygonize(unite(inner))) if inner else []
         if holes:
-            p = p.difference(unary_union(holes))
+            p = overlay(p, "difference", unite(holes))
         p = make_valid(p)
         return p if p.area > 0 else None
     return None

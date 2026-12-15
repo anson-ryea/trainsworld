@@ -2,10 +2,8 @@
 //! there is not, and a piece's ramp length is kept through edits and saves.
 
 use super::*;
+use crate::track::wasm::test_util::api_bare as api;
 
-fn api() -> TrackApi {
-    TrackApi::new(-73.985, 40.758, true)
-}
 fn base(a: &TrackApi) -> (f64, f64) {
     let p = a.from_lonlat(-73.985, 40.758);
     (p[0], p[1])
@@ -57,26 +55,42 @@ fn a_short_ramp_is_steeper_and_slower_down_to_the_floor() {
     assert!((slowest_preview(&a) - 200.0).abs() < 0.5, "{}", slowest_preview(&a));
     assert_eq!(a.add_route(&e, &[], 2, false), 0, "{}", a.issue_kinds());
     assert!((built(&a).0 - 200.0).abs() < 1e-6);
-    // 130 m is under rail's 160 m floor: refused as before
+    // 110 m is under rail's 120 m floor: refused naming 120
     let mut a = api();
     a.set_design_speed(320.0);
     a.set_route_hsr(true);
-    let e = ends(&a, 0.0, 130.0, 0, 1);
+    let e = ends(&a, 0.0, RAMP_FLOOR - 10.0, 0, 1);
     assert_eq!(a.preview_route(&e, &[], 2, false)[0], 0.0);
-    assert!(a.issue_kinds().contains("RampTooShort"), "{}", a.issue_kinds());
-    // 170 m on ordinary track: 136 km/h, where 200 m ramps were refused
+    assert!(a.issue_kinds().contains("Geom:RampTooShort:120"), "{}", a.issue_kinds());
+    // 120 m on ordinary track (rail's floor): builds at 96 km/h
     let mut a = api();
-    let e = ends(&a, 0.0, 170.0, 0, 1);
+    let e = ends(&a, 0.0, RAMP_FLOOR, 0, 1);
     assert_eq!(a.add_route(&e, &[], 2, false), 0, "{}", a.issue_kinds());
-    assert!((built(&a).0 - 136.0).abs() < 1e-6, "{}", built(&a).0);
-    // tram track: 100 m a level, 80 km/h by the ramp rule, held to the 75 cap
+    assert!((built(&a).0 - RAMP_FLOOR * RAMP_KMH_PER_M).abs() < 1e-6, "{}", built(&a).0);
+    // 130 m on ordinary track: 104 km/h
+    let mut a = api();
+    let e = ends(&a, 0.0, 130.0, 0, 1);
+    assert_eq!(a.add_route(&e, &[], 2, false), 0, "{}", a.issue_kinds());
+    assert!((built(&a).0 - 104.0).abs() < 1e-6, "{}", built(&a).0);
+    // tram track with room: keeps 100 m a level (aimed floor), held to the 75 cap
     let mut a = api();
     a.set_route_kind(3);
     let e = ends(&a, 0.0, 600.0, 0, 1);
     assert_eq!(a.add_route(&e, &[], 2, false), 0, "{}", a.issue_kinds());
     let (slow, ramps) = built(&a);
-    assert_eq!(ramps, vec![100]);
+    assert_eq!(ramps, vec![TRAM_RAMP_AIM_FLOOR as u16]);
     assert!((slow - 75.0).abs() < 1e-6);
+    // tram track where room is tight: shrinks to 80 m (64 km/h); 75 m is refused naming 80
+    let mut a = api();
+    a.set_route_kind(3);
+    let e = ends(&a, 0.0, TRAM_RAMP_FLOOR, 0, 1);
+    assert_eq!(a.add_route(&e, &[], 2, false), 0, "{}", a.issue_kinds());
+    assert!((built(&a).0 - TRAM_RAMP_FLOOR * RAMP_KMH_PER_M).abs() < 1e-6, "{}", built(&a).0);
+    let mut a = api();
+    a.set_route_kind(3);
+    let e = ends(&a, 0.0, TRAM_RAMP_FLOOR - 5.0, 0, 1);
+    assert_eq!(a.preview_route(&e, &[], 2, false)[0], 0.0);
+    assert!(a.issue_kinds().contains("Geom:RampTooShort:80"), "{}", a.issue_kinds());
 }
 
 #[test]
@@ -128,6 +142,7 @@ fn ramp_ends_laid_by_bridges_and_crossings_hold_no_train() {
     };
     // over water: a bridge
     let mut a = api();
+    a.set_auto_crossovers(false);
     let bx = base(&a).0;
     a.w.net.set_water_mask(Box::new(move |x: f64, _y: f64| x > bx + 3000.0 && x < bx + 3200.0));
     a.w.reload();
@@ -145,7 +160,7 @@ fn ramp_ends_laid_by_bridges_and_crossings_hold_no_train() {
         let on = alive(&a).into_iter().min_by(|&p, &q| a.w.net.project(p, x, y).1.total_cmp(&a.w.net.project(q, x, y).1)).unwrap();
         assert_eq!(a.add_station(2, on, x, y, 200, format!("S{i}")), 0, "{}", a.issue_kinds());
         let n = &a.w.net;
-        st[i] = (0..n.node_count() as u32).filter(|&k| n.node_ok(k) && n.node_platform[k as usize] > 0).min_by(|&p, &q| {
+        st[i] = (0..n.node_count() as u32).filter(|&k| n.node_ok(k) && n.platform_len(k) > 0).min_by(|&p, &q| {
             let d = |k: u32| (n.node_x[k as usize] - x).hypot(n.node_y[k as usize] - y);
             d(p).total_cmp(&d(q))
         }).unwrap();
@@ -155,7 +170,8 @@ fn ramp_ends_laid_by_bridges_and_crossings_hold_no_train() {
     assert_eq!(a.set_line_with_trains(line, &st, 2, 1, 0, 30.0, 180.0, 0, 0, "Test".into()), 0, "{}", a.issue_kinds());
     assert_eq!(a.set_line_fast(line, true), 0, "{}", a.issue_kinds());
     let lims = &a.w.svc.lines[line as usize].runs[0].limits;
-    assert!(lims.iter().all(|l| l[1] * 3.6 > 319.0), "{lims:?}");
+    // Exclude terminus turnback crossover switches at either end; the bridge ramps in the middle keep 320 km/h.
+    assert!(lims.iter().filter(|l| l[0] > 500.0 && l[0] < 5500.0).all(|l| l[1] * 3.6 > 319.0), "{lims:?}");
     // over track: a ramp up and down across it
     let mut a = api();
     let (c, s) = (at(&a, 3000.0), (ang.sin(), ang.cos()));

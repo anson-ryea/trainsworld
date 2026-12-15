@@ -52,14 +52,16 @@ import h3
 import numpy as np
 import pandas as pd
 import shapely
-from shapely import STRtree, make_valid, union_all
+from shapely import STRtree, make_valid
 from shapely.geometry import Point, box, mapping, shape
 
+from geom import overlay, unite
 import arcgis
 import build_city as b
 import packio
 import overpass
 import regions
+import row_caches
 import spread
 import water
 
@@ -128,7 +130,7 @@ def build_boundary(city, cfg):
     of Lake Ontario, not the provincial line in the lake)."""
     want = set(cds(cfg))
     geoms = [make_valid(shape(f["geometry"])) for f in csd_features() if f["properties"]["CSDUID"][:4] in want]
-    merged = union_all(geoms)
+    merged = unite(geoms)
 
     def rnd(c):
         if isinstance(c, (list, tuple)) and c and isinstance(c[0], (int, float)):
@@ -164,13 +166,13 @@ def water_source(bbox_ll):
         if f.get("geometry"):
             g = make_valid(shape(f["geometry"]))
             if g.intersects(ext):
-                geoms.append(g.intersection(ext))
+                geoms.append(overlay(g, "intersection", ext))
     # bounds first: make_valid on Ontario's far-north subdivisions (Hudson Bay shore) takes minutes
     land = [shape(f["geometry"]) for f in csd_features() if f.get("geometry")]
-    land = [make_valid(g).intersection(ext) for g in land if box(*g.bounds).intersects(ext)]
+    land = [overlay(make_valid(g), "intersection", ext) for g in land if box(*g.bounds).intersects(ext)]
     us, _ = water.read_shp(b.fetch(US_STATES_CB), bbox_ll)
-    land += [g.intersection(ext) for g in us if g.intersects(ext)]
-    sea = ext.difference(union_all(land))
+    land += [overlay(g, "intersection", ext) for g in us if g.intersects(ext)]
+    sea = overlay(ext, "difference", unite(land))
     if not sea.is_empty:
         geoms.append(sea)
     info = {"source": "StatCan lakes and rivers (Esri Canada's Water Bodies in Canada) + everything outside Ontario's "
@@ -213,7 +215,7 @@ def das(cfg):
     df["pop"] = df.geoid.map(pop).fillna(0.0)
     missing = int(df.geoid.map(pop).isna().sum())
     # census tracts (official CT polygons, a copy of lct_000b21a_e), by each DA's point
-    w, s, e, n = union_all(list(polys.values())).bounds
+    w, s, e, n = unite(list(polys.values())).bounds
     ct = arcgis.features(f"{SUB}ct_on_{'_'.join(cds(cfg))}", CT_LAYER, where="PRUID='35'", fields="CTUID,DGUID,FID", bbox=(w, s, e, n))
     ctg = [make_valid(shape(f["geometry"])) for f in ct]
     ctid = [f["properties"]["DGUID"] for f in ct]
@@ -262,19 +264,21 @@ def place_kind(shop, amenity, tourism, leisure):
     return "job"
 
 
-def _land_rows(geom, w, spread_deg, ref="", name=""):
+def _land_rows(geom, w, spread_deg, ref="", name="", use="", m2=0.0):
     """A land area's weight on its representative point, or with spread_deg split over a grid of
-    points that far apart inside it (T-459). Every row carries the area's OSM `ref` and `name`."""
+    points that far apart inside it (T-459). Every row carries the area's OSM `ref`, `name` and
+    landuse (`use`), and its share of the area's m2 before any cap (T-3376)."""
     c = geom.representative_point()
     if not spread_deg:
-        return [("land", c.y, c.x, w, ref, name)]
+        return [("land", c.y, c.x, w, ref, name, use, m2)]
     x0, y0, x1, y1 = geom.bounds
     gx, gy = np.meshgrid(np.arange(x0 + spread_deg / 2, x1, spread_deg), np.arange(y0 + spread_deg / 2, y1, spread_deg))
     gx, gy = gx.ravel(), gy.ravel()
     ok = shapely.contains_xy(geom, gx, gy) if len(gx) else np.zeros(0, bool)
     if not ok.any():
-        return [("land", c.y, c.x, w, ref, name)]
-    return [("land", y, x, w / int(ok.sum()), ref, name) for x, y in zip(gx[ok], gy[ok])]
+        return [("land", c.y, c.x, w, ref, name, use, m2)]
+    n = int(ok.sum())
+    return [("land", y, x, w / n, ref, name, use, m2 / n) for x, y in zip(gx[ok], gy[ok])]
 
 
 def _osm_ref(r):
@@ -285,13 +289,13 @@ def _osm_ref(r):
 
 def osm_places(city, boundary, extract=OSM_EXTRACT, cache=None, land_cap_m2=None, land_spread_deg=None):
     """Per OSM place: kind (errand, leisure, job; or land, commercial or industrial land in units
-    of LANDUSE_M2_PER_PLACE), point and weight. From the extract's cached features (osm_features;
+    of LANDUSE_M2_PER_PLACE), point and weight; a land row's `use` and `m2` (tier0.place_weights). From the extract's cached features (osm_features;
     T-277 first tried Overpass in 0.3 degree tiles, and the public servers took minutes a tile and
     answered 504 on others), cached as a small CSV. Any country's extract works (tier0.py passes
     its own `cache` path). land_cap_m2 caps one land area's weight and land_spread_deg spreads it
     over its area (T-459: Lagos's 23 km2 refinery outweighed every OSM shop and office in the city);
     both off by default, which is every pack built before them."""
-    cache = cache or os.path.join(RAW_CA, f"osm_jobs_{city}.csv.gz")
+    cache = cache or os.path.join(RAW_CA, row_caches.OSM_JOBS.format(city))
     if os.path.exists(cache):
         out = pd.read_csv(cache)
     else:
@@ -310,7 +314,7 @@ def osm_places(city, boundary, extract=OSM_EXTRACT, cache=None, land_cap_m2=None
             lei = t["leisure"] if t["leisure"] in LEISURE_LEISURE else ""
             if not (t["shop"] or am or tour or lei or t["office"] or t["craft"]):
                 continue
-            rows.append((place_kind(t["shop"], am, tour, lei), g.y, g.x, 1.0, "", ""))
+            rows.append((place_kind(t["shop"], am, tour, lei), g.y, g.x, 1.0, "", "", "", 0.0))
         n_pts = len(rows)
         cols = ["shop", "amenity", "office", "craft", "tourism", "leisure", "landuse"]
         mp = osm_features.read(extract, "multipolygons", columns=cols + ["osm_id", "osm_way_id", "name"], bbox=(w, s, e, n),
@@ -323,15 +327,13 @@ def osm_places(city, boundary, extract=OSM_EXTRACT, cache=None, land_cap_m2=None
                     m2 = overpass.area_m2(g)
                 except shapely.errors.GEOSException:
                     # GDAL's OSM driver can return a ring of under four points (Texas, T-1065): its polygons only
-                    g = shapely.union_all([p for p in shapely.get_parts(shapely.make_valid(g))
+                    g = unite([p for p in shapely.get_parts(shapely.make_valid(g))
                                            if p.geom_type in ("Polygon", "MultiPolygon")])
                     if g.is_empty:
                         continue
                     m2 = overpass.area_m2(g)
-                if land_cap_m2:
-                    m2 = min(m2, land_cap_m2)
-                rows += _land_rows(g, m2 / LANDUSE_M2_PER_PLACE, land_spread_deg,
-                                   _osm_ref(r), r.name if isinstance(r.name, str) else "")
+                rows += _land_rows(g, (min(m2, land_cap_m2) if land_cap_m2 else m2) / LANDUSE_M2_PER_PLACE, land_spread_deg,
+                                   _osm_ref(r), r.name if isinstance(r.name, str) else "", r.landuse, m2)
                 continue
             shop, am, tour, lei = (v if isinstance(v, str) else "" for v in (r.shop, r.amenity, r.tourism, r.leisure))
             work = isinstance(r.office, str) or isinstance(r.craft, str)
@@ -340,8 +342,8 @@ def osm_places(city, boundary, extract=OSM_EXTRACT, cache=None, land_cap_m2=None
             lei = lei if lei in LEISURE_LEISURE else ""  # parks are their own layer, not job places
             if not (shop or am or tour or lei or work):
                 continue
-            rows.append((place_kind(shop, am, tour, lei), c.y, c.x, 1.0, "", ""))
-        out = pd.DataFrame(rows, columns=["kind", "lat", "lon", "w", "ref", "name"])
+            rows.append((place_kind(shop, am, tour, lei), c.y, c.x, 1.0, "", "", "", 0.0))
+        out = pd.DataFrame(rows, columns=["kind", "lat", "lon", "w", "ref", "name", "use", "m2"])
         os.makedirs(os.path.dirname(cache), exist_ok=True)
         out.to_csv(cache, index=False)
         print(f"  OSM job places: {n_pts:,} points, {len(mp):,} areas, {time.time() - t0:.0f} s", flush=True)
@@ -981,12 +983,12 @@ def osm_caches(city, boundary, extract=OSM_EXTRACT):
     bb = (w - 0.05, s - 0.05, e + 0.05, n + 0.05)
     mcols = ["osm_id", "osm_way_id", "name", "amenity", "aeroway", "leisure", "natural", "building", "other_tags"]
     t0 = time.time()
-    term = f"{air.SUB}osm_terminals_{city}"
+    term = air.SUB + row_caches.TERMINALS.format(city)
     if not overpass.cache_path(term):
         d = read("multipolygons", columns=mcols, bbox=bb, where="aeroway = 'terminal'")
         _write(term, _elements(d, ["aeroway", "amenity", "building"]), extract)
         print(f"  extract: {len(d)} terminals", flush=True)
-    medn = f"{med.SUB}osm_medical_{city}"
+    medn = med.SUB + row_caches.MEDICAL.format(city)
     kinds = "('hospital','clinic','doctors','dentist')"
     hc = " OR ".join(f"other_tags LIKE '%\"healthcare\"=>\"{k}\"%'" for k in ("hospital", "clinic", "doctor", "dentist"))
     if not overpass.cache_path(medn):
@@ -995,18 +997,18 @@ def osm_caches(city, boundary, extract=OSM_EXTRACT):
         m = read("multipolygons", columns=mcols, bbox=bb, where=f"amenity IN {kinds} OR {hc}")
         _write(medn, _elements(p, [], node=True) + _elements(m, ["amenity", "building"]), extract)
         print(f"  extract: {len(p)} medical points, {len(m)} medical areas", flush=True)
-    bld = f"{med.SUB}osm_hospital_buildings_{city}"
+    bld = med.SUB + row_caches.HOSPITAL_BUILDINGS.format(city)
     if not overpass.cache_path(bld):
         sites = [overpass.polygon(el) for el in overpass.read_cache(medn)["elements"] if el["type"] != "node" and (el["tags"].get("amenity") == "hospital" or el["tags"].get("healthcare") == "hospital")]
         sites = [g for g in sites if g is not None]
         if sites:
             # building:levels and height come through other_tags, as Overpass gives them
-            d = read("multipolygons", columns=mcols, mask=union_all(sites).buffer(0.0005), where="building IS NOT NULL")
+            d = read("multipolygons", columns=mcols, mask=unite(sites).buffer(0.0005), where="building IS NOT NULL")
             _write(bld, _elements(d, ["building"]), extract)
             print(f"  extract: {len(d)} buildings on {len(sites)} hospital sites", flush=True)
         else:
             _write(bld, [], extract)
-    pk = f"{parks.SUB}osm_parks_extract_{city}"
+    pk = parks.SUB + row_caches.PARKS_EXTRACT.format(city)
     if not overpass.cache_path(pk):
         lei = "('park','common','recreation_ground','beach_resort','nature_reserve','garden')"
         m = read("multipolygons", columns=mcols, bbox=bb,

@@ -8,7 +8,7 @@
 // From the maps root, on a Vite of your own:
 //   node trainworld/checks/t3021-loopback.mjs [dev url]
 // About a minute.
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -26,7 +26,7 @@ const edit = (op) => page.evaluate((op) => window.tw.client.edit(op), op);
 const out = { when: new Date().toISOString() };
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
   const built = await page.evaluate(async (c) => {
     const tw = window.tw, cl = tw.client, o = tw.lngLatToPack(c[0], c[1]);
@@ -37,7 +37,7 @@ try {
     const free = (p) => ({ kind: 'free', x: p.x, y: p.y, level: lv });
     const at = (n) => ({ kind: 'node', node: n });
     const res = [];
-    const go = async (from, to, ps) => { res.push(await cl.edit({ op: 'route', from, to, pis: ps, single: false })); await pause(300); };
+    const go = async (from, to, ps) => { res.push(await cl.edit({ op: 'route', from, to, pis: ps, tracks: 2 })); await pause(300); };
     const A = P(-4000, 0), B = P(-2000, 0), M = P(0, 0), J = P(1000, 0), L = P(2000, 750), K = P(3150, 375);
     await go(free(A), free(B), []);
     const nA = near(A), nB = near(B);
@@ -198,7 +198,7 @@ try {
     const free = (p) => ({ kind: 'free', x: p.x, y: p.y, level: lv });
     const at = (n) => ({ kind: 'node', node: n });
     const res = [];
-    const go = async (from, to, ps) => { res.push(await cl.edit({ op: 'route', from, to, pis: ps, single: false })); await pause(300); };
+    const go = async (from, to, ps) => { res.push(await cl.edit({ op: 'route', from, to, pis: ps, tracks: 2 })); await pause(300); };
     const A = P(-4000, 0), B = P(-2000, 0), M = P(0, 0), J = P(1000, 0), L = P(2000, 750), K = P(3150, 375);
     await go(free(A), free(B), []);
     const nA = near(A), nB = near(B);

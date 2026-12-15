@@ -20,6 +20,10 @@ import struct
 import sys
 import time
 import zipfile
+from pathlib import Path
+
+# a script run as `python -I` has no script folder on sys.path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import h3
 import numpy as np
@@ -27,8 +31,13 @@ import pandas as pd
 import requests
 import shapefile  # pyshp
 from shapely.geometry import mapping, shape
-from shapely import make_valid, union_all
+from shapely import make_valid
 
+from geom import unite
+import airport_jobs
+import borders
+import shared_lock
+from country_rules import PACK_COUNTRY
 import group_quarters
 import packio
 import regions
@@ -40,9 +49,6 @@ import wfh
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW = os.path.join(ROOT, "data", "raw")
 WORK = os.path.join(ROOT, "data", "work")
-# T-3762: a pack's country where its plan row's alpha-2 is a territory Natural Earth folds into another (world_plan.NE_INSIDE):
-# the world field, the market step and the registry give it that country, so the joint solve's border pairs must too
-PACK_COUNTRY = {"GP": "FR", "MQ": "FR", "GF": "FR", "BQ": "NL"}
 PACKS = os.path.join(ROOT, "data", "packs")
 UA = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-requests)"}
 R_EARTH = 6371008.8
@@ -93,7 +99,7 @@ TELEWORK_JP = 0.168 * 0.4
 
 
 def _japan_metro(cid, origin, prefectures, neighbours, water_extracts, extract, boundary_notes, region_name,
-                 telework, decay, **extra):
+                 telework, **extra):
     """A Japanese metro's config (T-420, T-431, T-432): Japan's census inputs (pipeline/japan.py)
     over CITIES[cid]'s prefectures, read when each input runs."""
     def units():
@@ -108,7 +114,7 @@ def _japan_metro(cid, origin, prefectures, neighbours, water_extracts, extract, 
         "boundary_notes": boundary_notes,
         "prefectures": prefectures,
         "neighbours": neighbours,  # land beyond the outline, for meshes it cuts
-        "boundary_file": lambda: __import__("japan").boundary_file(cid, units()),
+        "boundary_file": lambda: __import__("japan").boundary_file(cid, units(), neighbours=nb()),
         "population": lambda city, boundary, sig: __import__("japan").mesh_population(city, boundary, sig, units(), nb()),
         "jobs": lambda city, boundary, sig, w: __import__("japan").census_jobs(city, boundary, sig, w, units(), nb()),
         "everyday": lambda city, lat, lon, jobs: __import__("japan").mesh_sectors(city, lat, lon, jobs, units()),
@@ -119,7 +125,6 @@ def _japan_metro(cid, origin, prefectures, neighbours, water_extracts, extract, 
         "iso2": "JP",
         "telework": telework,
         "at_home": lambda lat, lon: __import__("japan").at_home_share(lat, lon, units()),
-        "decay_pow": decay[0], "decay_km": decay[1],
         **extra,
         "region_name": region_name,
         "latin_names": True,
@@ -161,11 +166,11 @@ CITIES = {
         "lodes_years": (2023, 2022),
         "water": {"cell_m": 25.0, "min_width_px": 2},
         "boundary_notes": "notes/archive/t0001-0499/T-134-packs.md",
-        # Broad Boston-Cambridge-Newton county metro extent, including southern NH.
+        # Boston-Cambridge-Newton's Massachusetts counties; Rockingham and Strafford NH are in New
+        # Hampshire's zone (T-4364: 22% and 3% of their workers work in these counties).
         "counties": {
             "25009": "Essex MA", "25017": "Middlesex MA", "25021": "Norfolk",
             "25023": "Plymouth", "25025": "Suffolk MA",
-            "33015": "Rockingham NH", "33017": "Strafford",
         },
     },
     "wdc": {
@@ -285,12 +290,7 @@ CITIES = {
         "water_source": lambda bbox: __import__("osm_water").source(["europe/united-kingdom/england"])(bbox),
         "extract": "europe/united-kingdom/england",
         "iso2": "GB",
-        # ONS Opinions and Lifestyle Survey (GB, 2022-23, "Who are the hybrid workers?", Nov 2024):
-        # 13% work only from home, 28% hybrid; about half a hybrid worker's days at home
-        "wfh": 0.27,
         "od_share": {"EGLL": 0.7},  # Heathrow's transfer passengers, judgement as Pearson's 0.75
-        # fitted on the 2011 census flows (WU01EW) with this pack's own homes and jobs (T-360)
-        "decay_pow": 1.85, "decay_km": 30.0,
         "region_name": "England",
     },
     "par": {
@@ -306,12 +306,7 @@ CITIES = {
         "water_source": lambda bbox: __import__("osm_water").source(["europe/france/ile-de-france"])(bbox),
         "extract": "europe/france/ile-de-france",
         "iso2": "FR",
-        # Eurostat LFS lfsa_ehomp, France 2025, employed 15-64: 11.1% usually work from home, 24.4%
-        # sometimes; judged at about 0.6 and 0.2 of their days (T-289)
-        "wfh": 0.12,
         "od_share": {"LFPG": 0.75},  # Charles de Gaulle's transfer passengers, judgement as Pearson's
-        # fitted on INSEE's 2022 commune flows with this pack's own homes and jobs (curves/t289_curve.py)
-        "decay_pow": 1.3, "decay_km": 20.0,
         "region_name": "Ile-de-France",
     },
     "sha": {
@@ -436,16 +431,10 @@ CITIES = {
         "water_source": lambda bbox: __import__("osm_water").source(["europe/germany/brandenburg"])(bbox),
         "extract": "europe/germany/brandenburg",
         "iso2": "DE",
-        # Eurostat LFS lfsa_ehomp, Germany 2025, employed 15-64: 13.0% usually work from home, 11.7%
-        # sometimes; judged at about 0.6 and 0.2 of their days, as Paris's (T-290)
-        "wfh": 0.10,
-        # fitted on the Pendlerrechnung's 2024 published flows between Gemeinden with this pack's own
-        # homes and jobs (curves/t290_curve.py); Paris's d^-1.3 exp(-d/20) scores the same
-        "decay_pow": 1.4, "decay_km": 28.0,
         "region_name": "Berlin-Brandenburg",
     },
-    # T-420 stage 1 and T-426: Greater Tokyo, five prefectures whole, Tokyo's Izu and Ogasawara islands
-    # left out (research/japan.md); Japan's census inputs from pipeline/japan.py
+    # T-420 stage 1 and T-426: Greater Tokyo, five prefectures whole, with Tokyo's Izu Islands and of Ogasawara
+    # only the Bonin Islands (T-4405, japan.BONIN); Japan's census inputs from pipeline/japan.py
     "tyo": _japan_metro(
         "tyo", (139.7671, 35.6812),  # Tokyo Station
         ["08", "11", "12", "13", "14"],  # Ibaraki, Saitama, Chiba, Tokyo, Kanagawa
@@ -455,10 +444,6 @@ CITIES = {
         # telework survey has 37.5% of Greater Tokyo's employed teleworking, judged at 2 days in 5
         # (research/japan.md)
         telework=0.15,
-        # fitted on the 2020 census municipality flows with this pack's own homes and jobs
-        # (curves/t420_curve.py); flat from power 1.85 (London's) to 2.3, and only the steep end keeps
-        # the census's 33.5% working in their own municipality
-        decay=(2.2, 80.0),
         od_share={"RJAA": 0.8},  # Narita's transfer passengers, judgement
     ),
     # T-431: Keihanshin, four prefectures whole (notes/archive/t0001-0499/T-431.md)
@@ -470,9 +455,6 @@ CITIES = {
         # at home by municipality of work (table 4, T-465); MLIT 2024 telework, Kinki 24.4% of
         # employed, 2 days in 5 as Tokyo
         telework=0.098,
-        # Tokyo's curve: ties the best fit on the 2020 census flows with this pack's margins (17.7%
-        # misplaced, curves/t420_curve.py) and keeps the census's 41% in their own municipality
-        decay=(2.2, 80.0),
     ),
     # T-431: Chukyo, three prefectures whole; Mie is in Geofabrik's Kansai, so features from both
     # extracts (osm_features.read keeps an object in both once)
@@ -484,20 +466,16 @@ CITIES = {
         # at home by municipality of work (table 4, T-465); MLIT 2024 telework, Chukyo 19.6% of
         # employed, 2 days in 5 as Tokyo
         telework=0.078,
-        # Tokyo's curve: ties the best fit on the 2020 census flows with this pack's margins (12.6%
-        # misplaced, curves/t420_curve.py) and keeps the census's 51% in their own municipality
-        decay=(2.2, 80.0),
     ),
     # T-432: Japan's regional metros, whole prefectures (Sapporo: Ishikari subprefecture), Tokyo's
-    # inputs; telework is MLIT's 2024 share outside the three big metros (TELEWORK_JP); curves in
-    # notes/archive/t0001-0499/T-432.md
+    # inputs; telework is MLIT's 2024 share outside the three big metros (TELEWORK_JP); their census
+    # curve fits in notes/archive/t0001-0499/T-432.md
     "fuk": _japan_metro(
         "fuk", (130.4207, 33.5897),  # Hakata Station
         ["40"],  # Fukuoka
         ["35", "41", "43", "44"],  # Yamaguchi over the Kanmon strait, Saga, Kumamoto, Oita
         ["asia/japan/kyushu", "asia/japan/chugoku"], "asia/japan/kyushu", "notes/archive/t0001-0499/T-432.md", "Fukuoka",
         telework=TELEWORK_JP,  # census at home 8.6%
-        decay=(2.0, 32.0),  # fitted, curves/t420_curve.py
     ),
     "spk": _japan_metro(
         "spk", (141.3508, 43.0687),  # Sapporo Station
@@ -506,9 +484,6 @@ CITIES = {
         ["01-kamikawa", "01-rumoi", "01-tokachi", "01-oshima", "01-hiyama"],
         ["asia/japan/hokkaido"], "asia/japan/hokkaido", "notes/T-3688.md", "Sapporo",
         telework=TELEWORK_JP,  # census at home 8.5%
-        # the zone rule (japan_zones.fit) on the pack's census flows: misplaced 10.2% (lowest 9.9%), own
-        # municipality 56.5% against the census's 56.3% (notes/T-3688.md)
-        decay=(2.2, 160.0),
     ),
     "sdj": _japan_metro(
         "sdj", (140.8824, 38.2601),  # Sendai Station
@@ -516,7 +491,6 @@ CITIES = {
         ["03", "05", "06", "07"],  # Iwate, Akita, Yamagata, Fukushima
         ["asia/japan/tohoku"], "asia/japan/tohoku", "notes/archive/t0001-0499/T-432.md", "Sendai",
         telework=TELEWORK_JP,  # census at home 9.5%
-        decay=(1.8, 50.0),  # fitted, curves/t420_curve.py
     ),
     "hij": _japan_metro(
         "hij", (132.4757, 34.3975),  # Hiroshima Station
@@ -524,7 +498,6 @@ CITIES = {
         ["31", "32", "33", "35", "38"],  # Tottori, Shimane, Okayama, Yamaguchi, Ehime over the straits
         ["asia/japan/chugoku", "asia/japan/shikoku"], "asia/japan/chugoku", "notes/archive/t0001-0499/T-432.md", "Hiroshima",
         telework=TELEWORK_JP,  # census at home 8.2%
-        decay=(1.9, 32.0),  # fitted, curves/t420_curve.py
     ),
     # T-276: a non-city zone (docs/zones.md 2): one county between two city zones. Same sources and
     # cells as a city; `kind` "zone" in the registry. Windham, New London and Litchfield went into
@@ -542,8 +515,7 @@ CITIES = {
 
 def _japan_zone(zid, z):
     """T-420 stage 3: a Japanese prefecture zone (or merged Hokkaido subprefectures) from
-    pipeline/japan_zones.json, Japan's inputs as the metro packs'; the curve is the zone's own fit
-    (japan_zones.fit) on the census flows."""
+    pipeline/japan_zones.json, Japan's inputs and curve as the metro packs'."""
     units, nb = z["units"], z["neighbours"]
     return {
         "tier0": True, "kind": "zone", "name": z["name"],
@@ -551,7 +523,7 @@ def _japan_zone(zid, z):
         "water": {"cell_m": z["water_cell_m"], "min_width_px": 2},
         "boundary_notes": "notes/T-420.md",
         "prefectures": units, "neighbours": nb,
-        "boundary_file": lambda: __import__("japan").boundary_file(zid, units, far_islets=False),
+        "boundary_file": lambda: __import__("japan").boundary_file(zid, units, far_islets=False, neighbours=nb),
         "population": lambda city, boundary, sig: __import__("japan").mesh_population(city, boundary, sig, units, nb),
         "jobs": lambda city, boundary, sig, w: __import__("japan").census_jobs(city, boundary, sig, w, units, nb),
         "everyday": lambda city, lat, lon, jobs: __import__("japan").mesh_sectors(city, lat, lon, jobs, units),
@@ -562,7 +534,6 @@ def _japan_zone(zid, z):
         "iso2": "JP",
         "telework": TELEWORK_JP,
         "at_home": lambda lat, lon: __import__("japan").at_home_share(lat, lon, units),
-        "decay_pow": z.get("decay_pow", 2.2), "decay_km": z.get("decay_km", 80.0),
         "region_name": z["name"],
         "utc_offset": 9,
         "latin_names": True,
@@ -782,7 +753,7 @@ def build_boundary(city, cfg):
     tiger = tiger_counties.counties(fetch)
     absent = [c for c in cfg["counties"] if c not in tiger]
     assert not absent, f"TIGER counties missing {absent}"
-    drawn = union_all([tiger[c] for c in cfg["counties"]])
+    drawn = unite([tiger[c] for c in cfg["counties"]])
     path = fetch(COUNTIES)
     r = shapefile.Reader(path)
     fields = [f[0] for f in r.fields[1:]]
@@ -791,7 +762,7 @@ def build_boundary(city, cfg):
              if sr.record[gi] in cfg["counties"]]
     found = len(geoms)
     assert found == len(cfg["counties"]), f"found {found} of {len(cfg['counties'])} counties"
-    merged = union_all(geoms)
+    merged = unite(geoms)
 
     def rnd(c):
         if isinstance(c, (list, tuple)) and c and isinstance(c[0], (int, float)):
@@ -810,7 +781,7 @@ def build_boundary(city, cfg):
     out = os.path.join(PACKS, f"{city}.boundary.geojson")
     with open(out + ".part", "w") as f:
         json.dump(fc, f, separators=(",", ":"))
-    os.replace(out + ".part", out)
+    shared_lock.replace_atomic(out + ".part", out)
     print(f"boundary: {geom['type']}, {len(geom['coordinates'])} part(s), "
           f"{os.path.getsize(out) / 1e6:.2f} MB -> {out}")
     return merged
@@ -964,8 +935,8 @@ def write_cells(city, cfg, cells, totals, sources, mask=None, mask_info=None, co
         header["commute"] = commute
     if regions is not None:
         header["regions"] = regions
-    if cfg.get("iso2"):  # a tier 0 pack's country, for the joint commute gravity's border factors
-        header["country"] = PACK_COUNTRY.get(cfg["iso2"], cfg["iso2"])
+    if cfg.get("iso2"):
+        header["country"] = pack_country(cfg)
     stem = os.path.join(WORK, f"{city}.cells")
     packio.write(stem, header, buf)
     return stem + ".json"
@@ -976,6 +947,15 @@ def write_cells(city, cfg, cells, totals, sources, mask=None, mask_info=None, co
 GRAVITY_ONCE = False
 
 
+def pack_country(cfg):
+    iso2 = cfg.get("iso2", "")
+    return PACK_COUNTRY.get(iso2, iso2)
+
+
+def listed_reach(cfg):
+    return borders.commute_reach(pack_country(cfg))
+
+
 def add_gravity(cells_json, city, extra=None):
     """Solve the 2 km zone gravity with the sim crate's own code (sim/src/bin/pack_gravity.rs)
     and write the finished pack to data/packs/. One implementation of the gravity: the game
@@ -983,13 +963,17 @@ def add_gravity(cells_json, city, extra=None):
     split by the cells' regions, the decay x the city's border factor across them (its config's
     "border_factor", else BORDER_FACTOR_US; T-162, T-181); `extra` passes other pack_gravity
     arguments (a later --border-factor wins)."""
-    factor = CITIES[city].get("border_factor", BORDER_FACTOR_US)
-    # a pack's own fitted curve (T-277: Toronto's, from the census commuting flows), else the US one
-    if CITIES[city].get("curve") in ("borrowed", "borrowed_zone") and "decay_km" not in CITIES[city]:
-        CITIES[city]["decay_pow"], CITIES[city]["decay_km"] = __import__("tier0").borrowed_curve(
-            zones=CITIES[city]["curve"] == "borrowed_zone")
-    decay_pow = CITIES[city].get("decay_pow", DECAY_POW_US)
-    decay_km = CITIES[city].get("decay_km", DECAY_KM_US)
+    cfg = CITIES[city]
+    factor = cfg.get("border_factor", BORDER_FACTOR_US)
+    reach = listed_reach(cfg)
+    if reach is not None:
+        decay_pow, decay_km = 1.0, reach
+        extra = ["--decay-flat-km", "0", *(extra or [])]
+    else:
+        if isinstance(cfg.get("curve"), str) and "decay_km" not in cfg:
+            __import__("tier0").choose_curve(cfg)
+        decay_pow = cfg.get("decay_pow", DECAY_POW_US)
+        decay_km = cfg.get("decay_km", DECAY_KM_US)
     out_json = os.path.join(PACKS, f"{city}.json")
     if GRAVITY_ONCE:
         extra = list(extra or []) + ["--tol", "1e9"]
@@ -1101,9 +1085,14 @@ def main(city):
     # corrections to office/headquarters commuting employment.
     adj_df["errand_jobs"] = df["CNS07"] + df["CNS19"]
     adj_df["leisure_jobs"] = df["CNS17"] + df["CNS18"]
+    # T-1933: an airport's jobs go to its terminals, not over its land
+    polygons = {}
+    for fips in sorted(county_set):
+        polygons.update(spread.block_polygons(fips, fetch, set(adj_df["geoid"])))
+    adj_df, _ = airport_jobs.move_to_terminals(adj_df, polygons, city, boundary)
     # T-162: each cell's state, for the gravity's zones and border factor (pipeline/regions.py)
     adj_df, region_codes, region_cols = regions.add_columns(adj_df)
-    uniq, vals, st = spread.spread(adj_df, county_set, fetch, mask, lon0, lat0,
+    uniq, vals, st = spread.spread(adj_df, county_set, fetch, mask, lon0, lat0, polygons=polygons,
                                    cols=("pop", "jobs", "home_c", "work_c", "errand_jobs", "leisure_jobs") + tuple(region_cols))
     pop, job, hc, wc = vals["pop"], vals["jobs"], vals["home_c"], vals["work_c"]
     print(f"spread: {st}")
@@ -1191,7 +1180,7 @@ def boundary_only(ids):
         if n:
             with open(path + ".part", "wb") as f:
                 f.write(new.encode("utf-8"))
-            os.replace(path + ".part", path)
+            shared_lock.replace_atomic(path + ".part", path)
         print(f"  {city}: pack header boundary source {'updated' if n else 'already current'}")
 
 
@@ -1202,4 +1191,5 @@ if __name__ == "__main__":
     if "--boundary-only" in sys.argv:
         boundary_only(ids)
     else:
-        main(ids[0] if ids else "nyc")
+        for i in ids or ["nyc"]:
+            main(i)

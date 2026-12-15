@@ -14,11 +14,12 @@ import type { PiInput, RouteEnd } from "../workers/protocol";
 import type { FromRouter, ToRouter } from "../workers/realRoute.worker";
 import type { Level } from "../game/types";
 import { effect } from "@preact/signals";
-import { designSpeed, display, singleTrack } from "../game/ui";
+import { designSpeed, display, singleTrack, trackSpacing } from "../game/ui";
+import { buildMode } from "../game/buildMode";
 import { dataUrl } from "../game/dataBase";
 import { regionsJson } from "./regionsJson";
 import type { Overlay } from "./overlay";
-import { strokesFromPreview } from "./network";
+import { strokesFromPreview } from "./trackStrokes";
 import { realReach } from "./realNetwork";
 import { inRing, nearRing, ringBox } from "../game/rings";
 import { toLocal, unitPerPxAt } from "./geo";
@@ -75,7 +76,7 @@ export class RealSnap {
   /** the ring: where a click at the pointer would snap to real track */
   ringAt: [number, number] | null = null;
   /** timings of the last route, for checks (`window.tw.tools.real.last`) */
-  last: { searchMs: number; states: number; fitMs: number; lengthM: number; corners: number; previewMs: number; worst: number } | null = null;
+  last: { searchMs: number; waitMs: number; states: number; fitMs: number; lengthM: number; corners: number; previewMs: number; worst: number } | null = null;
 
   private reachSeq = 0;
   private reachAt = 0;
@@ -85,7 +86,7 @@ export class RealSnap {
     private overlay: Overlay,
     private client: ClockClient,
     /** the route request (ends, corners, track) for a real route, as tools.ts builds them */
-    private request: (r: RealRoute) => { from: RouteEnd; to: RouteEnd; pis: PiInput[]; single: boolean; quad?: boolean; through?: boolean },
+    private request: (r: RealRoute) => { from: RouteEnd; to: RouteEnd; pis: PiInput[]; tracks: number; through?: boolean },
     /** show a preview answer as the drawing tool's own (null: none), with the request it answers */
     private show: (a: PreviewAnswer | null, req?: object) => void,
     private redraw: () => void,
@@ -118,6 +119,25 @@ export class RealSnap {
     });
   }
 
+  private regionsSent = false;
+  private regionsAsking = false;
+  private regionsNullSent = false;
+
+  private ensureRegions() {
+    if (this.regionsSent || this.regionsAsking || !this.worker) return;
+    this.regionsAsking = true;
+    void regionsJson().then((j) => {
+      this.regionsAsking = false;
+      if (j?.regions) {
+        this.regionsSent = true;
+        this.worker?.postMessage({ kind: "regions", regions: j.regions } satisfies ToRouter);
+      } else if (!this.regionsNullSent) {
+        this.regionsNullSent = true;
+        this.worker?.postMessage({ kind: "regions", regions: null } satisfies ToRouter);
+      }
+    });
+  }
+
   private router(): Worker {
     if (!this.worker) {
       this.worker = new Worker(new URL("../workers/realRoute.worker.ts", import.meta.url), { type: "module" });
@@ -125,7 +145,7 @@ export class RealSnap {
       this.post({ kind: "init", graphs: dataUrl("realgraph/") });
       // freight and abandoned track are in extra graph files, fetched only while the setting is All
       effect(() => this.worker?.postMessage({ kind: "extra", on: display.value.realNetwork === "all" } satisfies ToRouter));
-      void regionsJson().then((j) => this.worker?.postMessage({ kind: "regions", regions: j?.regions ?? null } satisfies ToRouter));
+      this.ensureRegions();
     }
     return this.worker;
   }
@@ -139,6 +159,7 @@ export class RealSnap {
     if (!this.on) return;
     const b = this.map.getBounds();
     this.post({ kind: "view", w: b.getWest(), s: b.getSouth(), e: b.getEast(), n: b.getNorth() });
+    this.ensureRegions();
   }
 
   private on = false;
@@ -238,6 +259,13 @@ export class RealSnap {
     return !!this.from && !!this.spot && this.spot.phase !== "off";
   }
 
+  /** the last search that found nothing ran out of budget (the points are too far apart for it) */
+  private limited = false;
+
+  private noTrackText() {
+    return t(this.limited ? "realSnap.tooFar" : "realSnap.noTrack");
+  }
+
   /** The route at the pointer is still being found and has taken a while (the tag's spinner). */
   get slow() {
     const s = this.spot;
@@ -249,9 +277,9 @@ export class RealSnap {
   tag(): { text: string; bad: boolean; spin: boolean } | null {
     const s = this.spot;
     if (!this.active || !s) return null;
-    if (s.phase === "none") return { text: t("realSnap.noTrack"), bad: true, spin: false };
+    if (s.phase === "none") return { text: this.noTrackText(), bad: true, spin: false };
     if (s.phase === "done" || this.shown === "route") return null;
-    return { text: this.shown === "red" ? t("realSnap.noTrack") : "", bad: this.shown === "red", spin: this.slow };
+    return { text: this.shown === "red" ? this.noTrackText() : "", bad: this.shown === "red", spin: this.slow };
   }
 
   /** The second click at (px, py): waits for the route if it is still being found. */
@@ -346,7 +374,7 @@ export class RealSnap {
     s.t0 = performance.now();
     setTimeout(() => this.redraw(), SLOW_MS + 20);
     const fr = getWorldFrame();
-    this.post({ kind: "route", seq: s.seq, a: [f.lng, f.lat], b: [s.lng, s.lat], ra: f.r, rb: SNAP_PX * this.perPx(s.lat) + SLACK_M, tracks: 2, level: this.level(), tol: TOL_M, design: designSpeed.peek(), mode: this.mode, frame: { kind: fr.kind, lon: fr.lon, lat: fr.lat } });
+    this.post({ kind: "route", seq: s.seq, a: [f.lng, f.lat], b: [s.lng, s.lat], ra: f.r, rb: SNAP_PX * this.perPx(s.lat) + SLACK_M, tracks: buildMode(true).count, level: this.level(), tol: TOL_M, design: designSpeed.peek(), spacing: trackSpacing.peek(), mode: this.mode, frame: { kind: fr.kind, lon: fr.lon, lat: fr.lat } });
   }
 
   private finish(s: Spot, phase: "done" | "none" | "off") {
@@ -373,8 +401,9 @@ export class RealSnap {
     }
     const s = this.spot;
     if (!s || s.seq !== m.seq) return;
+    this.limited = m.kind === "line" && m.why === "limit";
     if (m.kind === "line") {
-      this.last = { searchMs: m.ms, states: m.states, fitMs: 0, lengthM: m.lengthM, corners: 0, previewMs: 0, worst: 0 };
+      this.last = { searchMs: m.ms, waitMs: m.waitMs, states: m.states, fitMs: 0, lengthM: m.lengthM, corners: 0, previewMs: 0, worst: 0 };
       if (!m.line) {
         if (m.why === "off") {
           this.finish(s, "off");

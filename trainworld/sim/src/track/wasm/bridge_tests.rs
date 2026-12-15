@@ -1,9 +1,7 @@
 use super::*;
 use crate::track::geom::{height_at, pos_at};
+use crate::track::wasm::test_util::api_bare as api;
 
-fn api() -> TrackApi {
-    TrackApi::new(-73.985, 40.758, true)
-}
 /// A world frame (Mercator) network at the same place: plane metres are not ground metres.
 fn merc() -> TrackApi {
     let mut a = api();
@@ -141,7 +139,7 @@ fn a_traced_line_goes_in_as_one_route() {
             xy.push((ex + i as f64 * 5.0 * h.cos(), ey + i as f64 * 5.0 * h.sin()));
         }
         let lonlat: Vec<f64> = xy.iter().flat_map(|&(x, y)| a.to_lonlat(x, y)).collect();
-        let t = a.trace_route(&lonlat, 25.0, tracks, 0);
+        let t = a.trace_route(&lonlat, 25.0, tracks, 0.0);
         assert!(!t.is_empty());
         assert!(t[0] <= 25.0, "worst {}", t[0]);
         let n = t[2] as usize;
@@ -175,7 +173,7 @@ fn a_traced_line_keeps_its_wide_curves_at_a_high_design_speed() {
             xy.push((ex + i as f64 * 10.0 * k * turn.cos(), ey + i as f64 * 10.0 * k * turn.sin()));
         }
         let lonlat: Vec<f64> = xy.iter().flat_map(|&(x, y)| a.to_lonlat(x, y)).collect();
-        let t = a.trace_route(&lonlat, 25.0, 2, 0);
+        let t = a.trace_route(&lonlat, 25.0, 2, 0.0);
         assert!(!t.is_empty() && t[0] <= 25.0, "{kmh}: worst {:?}", t.first());
         let (sx, sy) = xy[0];
         let (fx, fy) = *xy.last().unwrap();
@@ -200,16 +198,20 @@ fn a_traced_line_keeps_its_wide_curves_at_a_high_design_speed() {
 #[test]
 fn a_long_route_bridges_each_river_on_its_own() {
     // a gentle zigzag with a corner every km; then corners 10 km apart, a river mid-leg
-    for (step, rivers) in [(1000.0, [(10_000.0, 10_200.0), (40_000.0, 40_300.0)]), (10_000.0, [(55_000.0, 55_300.0), (125_000.0, 125_200.0)])] {
+    for (step, rivers, positions) in [
+        (1000.0, [(10_000.0, 10_200.0), (40_000.0, 40_300.0)], 55_030),
+        (10_000.0, [(55_000.0, 55_300.0), (125_000.0, 125_200.0)], 413_759),
+    ] {
         let mut a = merc();
         water(&mut a, &rivers);
         let (bx, by) = base(&a);
         let e = ends(&a, (0.0, 0.0), (step * 60.0, 0.0));
         let pis: Vec<f64> = (1..60).flat_map(|i| [bx + i as f64 * step, by + if i % 2 == 0 { 30.0 } else { -30.0 }, 0.0, 0.0]).collect();
-        let t = std::time::Instant::now();
+        use crate::track::geom::POSITIONS;
+        POSITIONS.take();
         let pv = a.preview_route(&e, &pis, 2, false);
         assert_eq!(pv[0], 1.0, "{}", a.issue_kinds());
-        assert!(t.elapsed().as_secs_f64() < 2.0, "preview took {:?}", t.elapsed());
+        crate::track::tests::assert_work("bridge preview positions", POSITIONS.take(), positions);
         assert_eq!(a.add_route(&e, &pis, 2, false), 0, "{}", a.issue_kinds());
         let edges = alive(&a);
         // every sample over either river is up on a bridge
@@ -277,8 +279,8 @@ fn a_long_route_bridges_slivers_beside_a_river() {
         let at = 15_414.4 + 7.3 * k as f64;
         water(&mut a, &[(15_000.0, 15_200.0), (at, at + 6.0)]);
         let (e, pis) = zigzag(&a, 100);
-        let ends: Vec<Pi> = vec![Pi::new(e[2], e[3], 0.0, 0), Pi::new(e[7], e[8], 0.0, 0)];
-        let verts: Vec<Pi> = std::iter::once(ends[0]).chain(pis.chunks(4).map(|p| Pi::new(p[0], p[1], 0.0, 0))).chain(std::iter::once(ends[1])).collect();
+        let ends: Vec<Pi> = vec![Pi::new(e[2], e[3], 0.0, Lv::of(0)), Pi::new(e[7], e[8], 0.0, Lv::of(0))];
+        let verts: Vec<Pi> = std::iter::once(ends[0]).chain(pis.chunks(4).map(|p| Pi::new(p[0], p[1], 0.0, Lv::of(0)))).chain(std::iter::once(ends[1])).collect();
         let scaled = a.w.net.frame().scaled();
         let b = bridge::bridge_long(&verts, scaled, a.w.net.water_mask.as_ref(), [true, true]).unwrap().unwrap();
         // bridged with ramps beside the water, not the window raised whole between its corners
@@ -346,7 +348,7 @@ fn a_new_end_near_water_stays_up() {
 /// The level of the node at x from `base`.
 fn level_at_x(a: &TrackApi, x: f64) -> i8 {
     let n = (0..a.w.net.node_count()).find(|&n| a.w.net.node_ok(n as u32) && (a.w.net.node_x[n] - base(a).0 - x).abs() < 1.0).unwrap();
-    a.w.net.node_level[n]
+    a.w.net.node_level[n].whole()
 }
 
 /// T-1269: a new end over water stays up on the bridge, with the one ramp on the land side.
@@ -636,6 +638,7 @@ fn a_bridge_off_constructed_track_and_quad_track() {
     bridge_ok(&a, new);
     // quad track: both pairs cross on a bridge
     let mut q = api();
+    q.old_quads = true;
     water(&mut q, &[(1000.0, 1300.0)]);
     let e = ends(&q, (0.0, 0.0), (3000.0, 0.0));
     let pv = q.preview_route(&e, &[], 4, false);
@@ -727,7 +730,7 @@ fn street_tram_crosses_water_at_ground_level_and_others_are_raised() {
     assert_ne!(a.set_edge_pis(s, &[bx_of(&a) + 1250.0, base(&a).1 + 30.0, 0.0, 0.0]), 0);
     // rebuilt as tram track it would have the same problem, as itself it has none
     assert_eq!(a.construct_all(), 0, "{}", a.issue_kinds());
-    let q = a.rebuild_quote(&edges, &[], 99, 3, 0);
+    let q = a.rebuild_quote(&edges, &[], 99.0, 3, 0);
     assert_eq!((q[1], q[3]), (0.0, 1.0), "{q:?} {}", a.issue_kinds());
     assert!(a.issue_kinds().contains("GroundOverWater"), "{}", a.issue_kinds());
     assert_eq!(a.w.net.edge_kind[s as usize], TrackKind::StreetTram);
@@ -820,7 +823,7 @@ fn a_traced_high_speed_line_over_water_keeps_its_speed() {
             xy.push((ex + i as f64 * 10.0 * k * turn.cos(), ey + i as f64 * 10.0 * k * turn.sin()));
         }
         let lonlat: Vec<f64> = xy.iter().flat_map(|&(x, y)| a.to_lonlat(x, y)).collect();
-        let t = a.trace_route(&lonlat, 25.0, 2, 0);
+        let t = a.trace_route(&lonlat, 25.0, 2, 0.0);
         let (sx, sy) = xy[0];
         let (fx, fy) = *xy.last().unwrap();
         let e = [0.0, 0.0, sx, sy, 0.0, 0.0, 0.0, fx, fy, 0.0];

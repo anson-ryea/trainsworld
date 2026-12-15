@@ -5,7 +5,7 @@
 //   node trainworld/checks/t3162-branch-hit.mjs [dev url]
 // Pictures in artifacts/trainworld/t3162-*.png and t3163-*.png.
 import { join } from 'node:path';
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 
 const BASE = process.argv.slice(2).find((a) => /^https?:/.test(a)) ?? 'http://localhost:6112/';
 let fail = 0;
@@ -25,7 +25,7 @@ const settle = async (ms = 600) => {
 };
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
   await page.evaluate(([c]) => {
     const tw = window.tw, o = tw.lngLatToPack(c[0], c[1]);
@@ -35,7 +35,7 @@ try {
   }, [RC]);
   await page.evaluate(async () => {
     const { P } = window.__j, cl = window.tw.client;
-    await cl.edit({ op: 'route', from: { kind: 'free', ...P(-3000, 0), level: 0 }, to: { kind: 'free', ...P(3000, 0), level: 0 }, pis: [], single: false });
+    await cl.edit({ op: 'route', from: { kind: 'free', ...P(-3000, 0), level: 0 }, to: { kind: 'free', ...P(3000, 0), level: 0 }, pis: [], tracks: 2 });
   });
   await wait(800);
   await page.evaluate(async () => {
@@ -109,26 +109,23 @@ try {
   await endAt(15);
   {
     const { h } = await endHover(0);
-    check(h?.kind === 'node' && h.side === null, 'T-3190 zoomed out: the loose end is the node, joining neither track', JSON.stringify(h));
+    check(h?.kind === 'node' && h.side !== null, 'T-3190, T-3956 zoomed out: the loose end is the node, joining one track (never both)', JSON.stringify(h));
   }
-  // T-3204: the dot shows which of the two things a double's loose end will do, at any zoom: merge both tracks into the
-  // single one (orange, centred) or carry on one track (yellow, offset to its side by at least 6 px)
+  // T-3204, T-3956, T-5836: the dot shows which track a double's loose end carries on, at any zoom (yellow, on that
+  // track's drawn end); there is no merge of both tracks, so the centre line names one too
   const dotOf = (off) => endHover(off).then(({ h }) => page.evaluate(() => {
     const t = window.tw.tools.hover, r = document.querySelector('.snap-ring');
     return { kind: t?.kind, merge: !!t?.merge, dot: t?.dot ?? null, cls: r?.className ?? '', bg: r ? getComputedStyle(r).backgroundColor : '' };
   }));
-  const colours = {};
   for (const zoom of [15, 17, 20.5]) {
     await endAt(zoom);
     const L = await lanes();
     const m = await dotOf(0), up = await dotOf(-Math.max(5, (L.gap * L.t) / 2)), down = await dotOf(Math.max(5, (L.gap * L.t) / 2));
-    check(m.kind === 'node' && m.merge && !m.dot && /merge/.test(m.cls), `T-3204 zoom ${zoom}: the pointer on the centre line merges both tracks (orange dot, centred)`, JSON.stringify(m));
-    check(up.kind === 'node' && !up.merge && up.dot && up.dot[1] <= -5.9, `T-3204 zoom ${zoom}: above the centre carries on the upper track (dot offset up)`, JSON.stringify(up));
-    check(down.kind === 'node' && !down.merge && down.dot && down.dot[1] >= 5.9, `T-3204 zoom ${zoom}: below the centre carries on the lower track (dot offset down)`, JSON.stringify(down));
-    colours[zoom] = [m.bg, up.bg];
-    check(colours[zoom][0] !== colours[zoom][1], `T-3204 zoom ${zoom}: merging both and carrying on one track are different colours`, JSON.stringify(colours[zoom]));
-    if (zoom === 17) { await dotOf(-Math.max(5, (L.gap * L.t) / 2)); await shot('t3204-one-track-z17'); await dotOf(0); await shot('t3204-merge-z17'); }
-    if (zoom === 15) { await dotOf(-6); await shot('t3204-one-track-z15'); await dotOf(0); await shot('t3204-merge-z15'); }
+    check(m.kind === 'node' && !m.merge && !!m.dot && !/merge/.test(m.cls), `T-3956 zoom ${zoom}: the pointer on the centre line carries on one track, never both`, JSON.stringify(m));
+    check(up.kind === 'node' && !up.merge && up.dot && up.dot[1] < 0, `T-3204 zoom ${zoom}: above the centre carries on the upper track (dot offset up)`, JSON.stringify(up));
+    check(down.kind === 'node' && !down.merge && down.dot && down.dot[1] > 0, `T-3204 zoom ${zoom}: below the centre carries on the lower track (dot offset down)`, JSON.stringify(down));
+    if (zoom === 17) { await dotOf(-Math.max(5, (L.gap * L.t) / 2)); await shot('t3204-one-track-z17'); }
+    if (zoom === 15) { await dotOf(-6); await shot('t3204-one-track-z15'); }
   }
   for (const zoom of [19, 20.5]) {
     await endAt(zoom);

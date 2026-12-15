@@ -5,13 +5,13 @@
 // editNote's `railTrips`), not line boardings; an undo gives the opposite figure (new game: the train
 // count change; Tokyo's real save: 大江戸線's trains doubled, which saves people changes, then undone).
 // From the maps root, with a running dev server:
-//   node trainworld/checks/old/t2125-edit-note.mjs <port> [new|tyo|real|both|all] [demand workers]
+//   node trainworld/checks/t2125-edit-note.mjs <port> [new|tyo|real|both|all] [demand workers]
 // "both" (the default) is new and tyo; "all" adds the New York real save. Tokyo on one demand worker
 // settles in about 6 minutes, past the note's 5 (GIVE_UP_MS, T-2189): give it 3 or more.
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ARTIFACTS, GL, NOISE, REAL_SAVE, buildLine, collectErrors, demandFinal, importSave, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, GL, NOISE, REAL_SAVE, buildLine, collectErrors, demandFinal, importSave, launchChrome } from './lib.mjs';
 
 const OUT = join(ARTIFACTS, 't2125');
 await mkdir(OUT, { recursive: true });
@@ -115,7 +115,7 @@ async function realSave() {
   const page = await ctx.newPage();
   collectErrors(page, errors, NOISE, /\/fonts\/[^/]+\/\d+-\d+\.pbf$/);
   await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', display: { dayShown: 'weekday' }, v: 2 })); } catch {} });
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=${WORKERS}&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=${WORKERS}&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
   await importSave(page, await readFile(REAL_SAVE));
   await page.waitForFunction(() => window.tw.client.lastLoad?.from === 'file' && window.tw.world.value.save.lines.length > 20, undefined, { timeout: 120000 });
@@ -154,7 +154,7 @@ async function tyoSave() {
   const page = await ctx.newPage();
   collectErrors(page, errors, NOISE, /\/fonts\/[^/]+\/\d+-\d+\.pbf$/);
   await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', display: { dayShown: 'weekday' }, v: 2 })); } catch {} });
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=${WORKERS}&perfOff=focus&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=${WORKERS}&perfOff=focus&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
   await importSave(page, await readFile(TYO_SAVE));
   await page.waitForFunction(() => window.tw.client.lastLoad?.from === 'file' && window.tw.world.value.save.lines.length > 20, undefined, { timeout: 180000 });
@@ -180,7 +180,7 @@ async function newGame() {
   const page = await ctx.newPage();
   collectErrors(page, errors, NOISE, /\/fonts\/[^/]+\/\d+-\d+\.pbf$/);
   await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', display: { dayShown: 'weekday' }, v: 2 })); } catch {} });
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=${WORKERS}&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=${WORKERS}&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
   await page.evaluate(() => void window.tw.map.jumpTo({ center: [-73.982, 40.752], zoom: 12.5 }));
   await page.evaluate(async () => { const u = await import('/src/game/ui.ts'); u.tab.value = 'lines'; });
@@ -192,8 +192,8 @@ async function newGame() {
     const xy = PTS.map(([lng, lat]) => { const p = tw.lngLatToPack(lng, lat); return [p.x, p.y]; });
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p[0], n.y - p[1]); if (d < bd) { bd = d; best = n.id; } } return best; };
     const pause = (ms) => new Promise((d) => setTimeout(d, ms));
-    await edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: -1 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: -1 }, pis: [], single: false });
-    for (let k = 2; k < xy.length; k++) { await pause(300); await edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: -1 }, pis: [], single: false }); }
+    await edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: -1 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: -1 }, pis: [], tracks: 2 });
+    for (let k = 2; k < xy.length; k++) { await pause(300); await edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: -1 }, pis: [], tracks: 2 }); }
     await pause(500);
     for (const p of xy) { await edit({ op: 'addStation', at: { kind: 'node', node: near(p) }, platform: 200, name: '' }); await pause(200); }
     await edit({ op: 'constructAll' });

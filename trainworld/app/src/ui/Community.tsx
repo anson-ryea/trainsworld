@@ -4,12 +4,13 @@
 // page only through Preact's text and the canvas's fillText, never as HTML.
 
 import { FindInput } from "./FindInput";
-import { composing } from "./keys";
+import { composing } from "../game/keys";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { CITIES, zoneCountry } from "../game/cities";
-import realmsJson from "../game/realms.json";
+import { ALL_COUNTRIES, REGION_REALMS, realmName, regionOf } from "../game/realms";
 import { accountOpen, accountState, boardsOpen, boardSetting, loadBoardSetting, session, shareableSlot } from "../game/account";
 import { bookmarks, setBookmarked, SEARCH_MAX, TITLE_MAX, communityOn, communityNewestOn, communityPagesOn, communitySearchOn, communityOpen, copyName, currentShare, fetchShare, fetchShares, linkedShare, loadDrawing, releaseDrawing, myShares, newSeed, openSharedView, refreshMyShares, reportShare, setLiked, setViewTrips, shareAgain, shareAsk, shareTick, sharedWhen, viewedRow, viewedShare, sharesLeft, shareLink, sharePhase, shareGame, stopSharing, viewTrips, type ReportReason, type ShareRow, type ShareView } from "../game/community";
+import { shareCopyTip } from "../game/lineageTip";
 import { saveSlotsState } from "../workers/clockClient";
 import { pointsScore, pointsShort } from "../game/points";
 import { shade, theme as colourTheme } from "../game/ui";
@@ -21,7 +22,7 @@ import { t } from "../i18n";
 import { tPlace } from "../i18n/places";
 import { CityPick, WORLD, type MorePlaces } from "./Leaderboard";
 import { Named } from "./Flag";
-import { LoadBar } from "./LoadingScreen";
+import { LoadBar } from "../map/LoadBar";
 import { Modal, useModalDialog } from "./Modal";
 import { Icon } from "./widgets";
 import "./community.css";
@@ -31,19 +32,8 @@ const PAGE = 12;
 const SEARCH_PAUSE_MS = 350;
 const cityName = (id: string) => tPlace(id, CITIES.find((c) => c.id === id)?.name ?? id);
 
-// T-3132: the place picker's countries and regions. A region is a realm (game/realms.ts, named for players on the map)
-// that is not just one country; a city's is its registry row's, else its country's, as the server's table has it.
-interface RealmRow { id: string; name: string; countries?: string[]; units?: object }
-const REALMS = (realmsJson as { realms: RealmRow[] }).realms;
-const REALM_NAME = new Map(REALMS.map((r) => [r.id, r.name]));
-const REALM_OF_COUNTRY = new Map(REALMS.flatMap((r) => (r.countries ?? []).map((cc) => [cc, r.id] as const)));
-const REGIONS = REALMS.filter((r) => r.units || (r.countries?.length ?? 0) > 1).map((r) => r.id);
-const COUNTRIES = [...new Set(CITIES.map((c) => c.country?.toLowerCase()).filter((cc): cc is string => !!cc))];
-const regionOf = (id: string) => {
-  const c = CITIES.find((x) => x.id === id), r = c?.realm && REALM_NAME.has(c.realm) ? c.realm : REALM_OF_COUNTRY.get(c?.country ?? "");
-  return r && REGIONS.includes(r) ? r : null;
-};
-const MORE_PLACES: MorePlaces = { findCountries: COUNTRIES, findRegions: REGIONS, regionName: (id) => REALM_NAME.get(id) ?? id };
+// T-3132: the place picker's countries and regions (shared with Leaderboard.tsx).
+const MORE_PLACES: MorePlaces = { findCountries: [...ALL_COUNTRIES], findRegions: [...REGION_REALMS], regionName: realmName };
 /** a picker key as the server's list takes it: "" for the world, a city id, country_<cc> or region_<id> */
 const placeParam = (key: string) => key === WORLD ? "" : key.startsWith(WORLD + "_") ? key.slice(WORLD.length + 1) : key;
 
@@ -93,10 +83,11 @@ function useDrawing(row: ShareRow): { s: DecodedShare | null; failed: boolean } 
 
 function PointsLine({ row }: { row: ShareRow }) {
   const city = row.city ? cityName(row.city) : "", points = row.points > 0 ? t("leaderboard.value", { points: pointsShort(row.points) }) : "";
+  const tip = row.copied ? shareCopyTip(row.lineage) : undefined;
   return <div class="small muted num cm-facts">
     {city && <span>{city}</span>}
     {points && <span>{points}</span>}
-    {row.sandbox && <span class="save-sandbox small">{row.copied ? t("savesPanel.copyMark") : t("savesPanel.sandbox")}</span>}
+    {row.sandbox && <span class="save-sandbox small" data-tip={tip}>{row.copied ? t("savesPanel.copyMark") : t("savesPanel.sandbox")}</span>}
   </div>;
 }
 
@@ -405,7 +396,7 @@ function ReportAsk({ onCancel, onSubmit, busy }: { onCancel: () => void; onSubmi
 /** Opens Community: in the head of the saves panel and of the leaderboards, and in Settings beside Controls (T-3132). */
 export function CommunityButton({ settings, start }: { settings?: boolean; start?: boolean }) {
   if (!communityOn()) return null;
-  const cls = start ? "btn icon cm-start" : settings ? "btn icon" + (communityOpen.value ? " on" : "") : "btn icon save-head-mark cm-head";
+  const cls = start ? "btn icon cm-start" : settings ? "btn icon" + (communityOpen.value ? " on" : "") : "btn icon save-head-mark cm-head"; // i18n-ignore: class names
   return <button type="button" class={cls} data-tip={t("community.title")} aria-label={t("community.title")} onClick={() => (communityOpen.value = true)}><Icon.people /></button>;
 }
 

@@ -75,6 +75,236 @@ impl IntercityApi {
     pub fn station_flows(&self, station: u32) -> Vec<f64> {
         self.station_flows_dense(station, WEEKDAY as u32)
     }
+
+    /// T-5849: a place's resident trip legs a day from the regional market, by straight-line
+    /// distance band (`lengths::SURVEY_BAND_EDGES_KM`): commutes leaving its zones (cross-pack and
+    /// the 1% long add-back), everyday outings leaving its zones by `purpose::KINDS`, and
+    /// inter-city long trips (via `zone_row_each` for open places, `zone_place_eachway` ×
+    /// `place_residents` for closed near places, and `directed` at `pr().km` for closed far
+    /// places), plus the game's `leaving_by[place]` for trips to unzoned world cells.
+    ///
+    /// T-5975: each leg's scope (`SCOPES`) is read from the two places' rows' country codes, so
+    /// Hong Kong and Shenzhen count as two countries. Elsewhere is split by destination country, so
+    /// by scope, in `place_elsewhere_split` (T-5998).
+    pub fn place_trip_bands(&self, place: usize, day: usize) -> PlaceTripBands {
+        use super::super::{days::day_rate, lengths::survey_band};
+        let mut out = PlaceTripBands::default();
+        let m = &self.m;
+        if place >= m.places.len() || !m.places[place].has {
+            return out;
+        }
+        let home = m.places[place].country;
+        let scope = |q: usize| usize::from(m.places[q].country != home);
+        let zone_to_gid_km = |h: usize, gid: usize| -> f64 {
+            let c = m.comp_of_gid[gid];
+            if c != u32::MAX {
+                m.zone_km(&m.zones[h], &m.zones[c as usize])
+            } else {
+                m.pr(place, m.gid_place[gid] as usize).km
+            }
+        };
+        let cw = 2.0 * day_rate(day, WORK) as f64;
+        for &(h, w, n) in &m.commutes {
+            if m.zones[h as usize].place != place || !(n > 0.0) {
+                continue;
+            }
+            let d = zone_to_gid_km(h as usize, w as usize);
+            out.commute[scope(m.gid_place[w as usize] as usize)][survey_band(d as f32)] += cw * n as f64;
+        }
+        let ew: [f64; KIND_COUNT] = std::array::from_fn(|k| 2.0 * day_rate(day, everyday_purpose(k)) as f64);
+        for ep in &m.everyday {
+            if m.zones[ep.h as usize].place != place || !(ep.trips > 0.0) {
+                continue;
+            }
+            let d = zone_to_gid_km(ep.h as usize, ep.a as usize);
+            let k = ep.kind as usize;
+            out.everyday[scope(m.gid_place[ep.a as usize] as usize)][k][survey_band(d as f32)] += ew[k] * ep.trips as f64;
+        }
+        let lw = day_rate(day, LONGER) as f64;
+        // T-5958: each pair's touristy tilt, never the rush lean, which cancels over a pair's two ways
+        let tw = |ta: f32, tb: f32| lw * (1. + Market::tilt(day, ta, tb) as f64);
+        let p_span = m.place_spans().into_iter().find(|&(p, _, _)| p == place).map(|(_, lo, hi)| (lo, hi));
+        if let Some((p_lo, p_hi)) = p_span {
+            for a in p_lo..p_hi {
+                let za = &m.zones[a];
+                m.zone_row_each(
+                    a,
+                    |b, t, res, _kept| {
+                        let zb = &m.zones[b];
+                        let r = m.pr(place, zb.place);
+                        let d = if r.near { m.zone_km(za, zb) } else { r.km };
+                        out.long[scope(zb.place)][survey_band(d as f32)] += tw(za.tour, zb.tour) * (2.0 * t * res);
+                    },
+                    |_p, _lump| {},
+                );
+            }
+        }
+        let pl = &m.places[place];
+        for q in 0..m.places.len() {
+            if !m.places[q].has || m.places[q].open || q == place {
+                continue;
+            }
+            let ql = &m.places[q];
+            let r = m.pr(place, q);
+            if r.near {
+                if let Some((p_lo, p_hi)) = p_span {
+                    let b = survey_band(r.km as f32);
+                    for a in p_lo..p_hi {
+                        let za = &m.zones[a];
+                        let t = m.zone_place_eachway(za, q);
+                        if t > 0.0 {
+                            out.long[scope(q)][b] += tw(za.tour, ql.tour) * (2.0 * t * m.place_residents(za, q));
+                        }
+                    }
+                    continue;
+                }
+            }
+            let ab = m.directed(place, q, pl.g, pl.t, ql.a, ql.ta, r.km);
+            if ab > 0.0 {
+                out.long[scope(q)][survey_band(r.km as f32)] += tw(pl.tour, ql.tour) * ab;
+            }
+        }
+        out.elsewhere = lw * m.cw.leaving_by[place];
+        out
+    }
+
+    /// T-5998: `place_trip_bands`' elsewhere of `place` by destination country, from its zones'
+    /// normalisers split by the world field's countries (`pipeline/country_parts.py`). A country c's
+    /// residual is `r_c = dep_c - to_c`: the departures whose normaliser terms lie in c's field cells,
+    /// minus the trips with places in c as `leaving_by` takes them. c's elsewhere is `max(0, r_c)`;
+    /// the negative residuals are `short`, and what the residuals leave of `leaving_by` (departures to
+    /// field cells with no country, a row older than its zone file, or the place floored at 0) is
+    /// `unknown`, so domestic, international, short
+    /// and unknown add up to the game's elsewhere. Err when the parts are not this pack's as it stands.
+    pub fn place_elsewhere_split(&self, place: usize, day: usize, parts: &CountryParts) -> Result<ElsewhereSplit, String> {
+        use super::super::days::day_rate;
+        let m = &self.m;
+        if place >= m.places.len() || !m.places[place].has {
+            return Err(format!("place {place}: no market row"));
+        }
+        let pl = &m.places[place];
+        let remake = format!("run python pipeline/country_parts.py {}", pl.zone);
+        if parts.zone != pl.zone {
+            return Err(format!("place {place} is {}, its parts file {}", pl.zone, parts.zone));
+        }
+        let Some((lo, hi)) = m.place_spans().into_iter().find(|&(p, _, _)| p == place).map(|(_, lo, hi)| (lo, hi)) else {
+            return Err(format!("place {place} ({}): its pack is not open", pl.zone));
+        };
+        if parts.ng.len() != hi - lo || parts.nt.len() != hi - lo {
+            return Err(format!("place {place} ({}): {} zones in its pack, {} and {} in its parts file ({remake})", pl.zone, hi - lo, parts.ng.len(), parts.nt.len()));
+        }
+        let nc = parts.countries.len();
+        let mut dep_c = vec![0f64; nc];
+        let mut zones_dep = 0.;
+        for (k, zz) in m.zones[lo..hi].iter().enumerate() {
+            let mut got = 0.;
+            for (list, per) in [(&parts.ng[k], zz.g), (&parts.nt[k], zz.t)] {
+                for &(c, v) in list {
+                    if !(-1..nc as i32).contains(&c) || !v.is_finite() || v < 0. {
+                        return Err(format!("place {place} ({}): zone {k}'s parts hold [{c}, {v}] ({remake})", pl.zone));
+                    }
+                    // -1, the field's cells with no country: in no country's residual, so in `unknown`
+                    if c >= 0 {
+                        dep_c[c as usize] += per * v;
+                    }
+                    got += per * v;
+                }
+            }
+            // 1e-6: well over what writing `zone_ng` and the parts at 7 digits each can move it
+            if !((got - zz.dep).abs() <= 1e-6 * zz.dep) {
+                return Err(format!(
+                    "place {place} ({}): zone {k}'s parts give {got:.6} departures a day, its pack {:.6} ({remake}, after python pipeline/market_zones.py {} if its pack is older than its sources)",
+                    pl.zone, zz.dep, pl.zone
+                ));
+            }
+            zones_dep += zz.dep;
+        }
+        let mut r: BTreeMap<&str, f64> = BTreeMap::new();
+        for (c, &d) in parts.countries.iter().zip(&dep_c) {
+            *r.entry(c.as_str()).or_default() += d;
+        }
+        let prep = m.prep();
+        for q in 0..m.places.len() {
+            if !m.places[q].has {
+                continue;
+            }
+            let (i, j) = (place.min(q), place.max(q));
+            let known = m.known_trips(prep, i, j, prep.trip(m, i, j));
+            if known > 0. {
+                // its own pair both starts and ends here (`corridor_table`)
+                *r.entry(m.countries[m.places[q].country as usize].as_str()).or_default() -= if q == place { 2. * known } else { known };
+            }
+        }
+        let lw = day_rate(day, LONGER) as f64;
+        let mut out = ElsewhereSplit { home: m.countries[pl.country as usize].clone(), row_dep: lw * pl.dep, zones_dep: lw * zones_dep, ..Default::default() };
+        out.unknown = lw * (m.cw.leaving_by[place] - r.values().sum::<f64>());
+        for (c, v) in r {
+            if v > 0. {
+                out.by_country.push((c.to_owned(), lw * v));
+            } else if v < 0. {
+                out.short_by.push((c.to_owned(), lw * v));
+                out.short += lw * v;
+            }
+        }
+        out.by_country.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out.short_by.sort_by(|a, b| a.1.total_cmp(&b.1));
+        Ok(out)
+    }
+}
+
+/// T-5998: a pack's zones' two normalisers by the world field's countries (`pipeline/country_parts.py`):
+/// per zone in its pack's order, [index in `countries`, part] pairs, index -1 for the field's cells
+/// with no country.
+#[derive(Deserialize, Clone, Debug)]
+pub struct CountryParts {
+    pub zone: String,
+    pub countries: Vec<String>,
+    pub ng: Vec<Vec<(i32, f64)>>,
+    pub nt: Vec<Vec<(i32, f64)>>,
+}
+
+/// T-5998: a place's elsewhere by destination country (`place_elsewhere_split`), trips a day.
+#[derive(Clone, Debug, Default)]
+pub struct ElsewhereSplit {
+    /// its row's country
+    pub home: String,
+    /// each country's elsewhere (> 0), largest first
+    pub by_country: Vec<(String, f64)>,
+    /// the countries whose places with rows draw more than the field sends there: each one's residual
+    /// (< 0), the largest shortfall first
+    pub short_by: Vec<(String, f64)>,
+    /// `short_by`'s sum (<= 0)
+    pub short: f64,
+    pub unknown: f64,
+    /// its departures by its row and by its open pack's zones (a gap is the usual unknown)
+    pub row_dep: f64,
+    pub zones_dep: f64,
+}
+
+impl ElsewhereSplit {
+    /// Domestic and international elsewhere (by `SCOPES`).
+    pub fn scoped(&self) -> [f64; 2] {
+        let mut out = [0.; 2];
+        for (c, v) in &self.by_country {
+            out[usize::from(*c != self.home)] += v;
+        }
+        out
+    }
+}
+
+/// T-5975: the scopes of `PlaceTripBands`' first index.
+pub const SCOPES: [&str; 2] = ["domestic", "international"];
+
+/// T-5849: a place's regional-market resident trip legs a day by scope (`SCOPES`) and
+/// straight-line distance band (`lengths::SURVEY_BAND_EDGES_KM`).
+#[derive(Clone, Debug, Default)]
+pub struct PlaceTripBands {
+    pub commute: [[f64; super::super::lengths::N_SURVEY_BANDS]; 2],
+    pub everyday: [[[f64; super::super::lengths::N_SURVEY_BANDS]; KIND_COUNT]; 2],
+    pub long: [[f64; super::super::lengths::N_SURVEY_BANDS]; 2],
+    /// Long-trip departures to unzoned parts of the world field (no distance band; by scope:
+    /// `IntercityApi::place_elsewhere_split`).
+    pub elsewhere: f64,
 }
 
 /// T-373: the 2 km zones of a group's sites (`city`, whose `jobs` are attractions) with their
@@ -125,30 +355,56 @@ pub(super) fn at_beta(m: &mut BTreeMap<usize, f32>, beta: f32, theta: f32) {
         *v = (*v as f64).powf(p) as f32;
     }
 }
-/// An access list's stations: its `ACCESS_TOP` best, then (T-1506) up to `ACCESS_MAX` in all, the
-/// best station of each track component none of those is on (`on_train`: a station some train line
-/// stops at). Without it a city of many metro lines filled the list with metro stations and an
-/// inter-city station not linked to the metro was in no zone's list.
+/// An access list's stations: its `ACCESS_TOP` best, then up to `ACCESS_MAX` in all, best first:
+/// (T-4567) the best station of the line reaching farthest (`reach`, `train_reach`), if farther than
+/// any of theirs, then (T-1506) the best station of each track component none of those is on
+/// (`on_train`: a station some train line stops at). Without the second a city of many metro lines
+/// filled the list with metro stations and an inter-city station not linked to the metro was in no
+/// zone's list; without the first, linking it to the metro dropped it again, and every long trip rode
+/// the metro to it. The first goes first so small separate lines (a monorail) cannot take its slot (T-3483).
 pub(crate) const ACCESS_TOP: usize = 8;
 pub(crate) const ACCESS_MAX: usize = 10;
-pub(super) fn access_list(weights: BTreeMap<usize, f32>, positive: bool, comp: &[u32], on_train: &[bool]) -> Vec<(usize, f32)> {
+pub(super) fn access_list(weights: BTreeMap<usize, f32>, positive: bool, comp: &[u32], on_train: &[bool], reach: &[f32]) -> Vec<(usize, f32)> {
     let mut v: Vec<_> = weights.into_iter().filter(|e| !positive || e.1 > 0.).collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     if v.len() <= ACCESS_TOP {
         return v;
     }
     let rest = v.split_off(ACCESS_TOP);
+    let far = v.iter().map(|e| reach[e.0]).fold(0f32, f32::max);
+    let longest = farthest(rest.iter().map(|e| (e.0, on_train[e.0] && reach[e.0] > far)), reach);
     let mut comps: Vec<u32> = v.iter().map(|e| comp[e.0]).collect();
-    for e in rest {
+    if let Some(i) = longest {
+        comps.push(comp[rest[i].0]);
+        v.push(rest[i]);
+    }
+    for (i, e) in rest.into_iter().enumerate() {
         if v.len() >= ACCESS_MAX {
             break;
         }
-        if on_train[e.0] && !comps.contains(&comp[e.0]) {
+        if Some(i) != longest && on_train[e.0] && !comps.contains(&comp[e.0]) {
             comps.push(comp[e.0]);
             v.push(e);
         }
     }
+    v[ACCESS_TOP..].sort_by(|a, b| b.1.total_cmp(&a.1));
     v
+}
+/// T-4567: per station, the length of the longest line with trains stopping there (`on_train`'s
+/// lines), along its stops in the network's units; 0 where none does.
+pub(super) fn train_reach(net: &crate::demand::network::Network) -> Vec<f32> {
+    let mut out = vec![0f32; net.n_stations()];
+    for l in 0..net.n_lines() {
+        if net.bus_line(l) || net.line_headway_min[l].iter().all(|h| !h.is_finite()) {
+            continue;
+        }
+        let stops = net.stops(l);
+        let len: f32 = stops.windows(2).map(|w| (net.st_x[w[1] as usize] - net.st_x[w[0] as usize]).hypot(net.st_y[w[1] as usize] - net.st_y[w[0] as usize])).sum();
+        for s in stops.iter().copied().chain(net.back_only(l)) {
+            out[s as usize] = out[s as usize].max(len);
+        }
+    }
+    out
 }
 
 /// T-409: the pack's own data is shared (`Rc`) by every market `beside` it; the rest is one
@@ -156,8 +412,6 @@ pub(super) fn access_list(weights: BTreeMap<usize, f32>, positive: bool, comp: &
 #[wasm_bindgen]
 pub struct IntercityApi {
     pub(super) m: Rc<Market>,
-    /// T-3160: keeps the inter-city starts in this thread's skims tables (`MarketLive`).
-    pub(super) _live: MarketLive,
     /// The zone pairs between zones some station serves (T-174), two by two: (lower zone, higher
     /// zone), then the same reversed, in the order of (lower, higher) (`pair_at` searches it).
     pub(super) pairs: Vec<Pair>,
@@ -183,6 +437,8 @@ pub struct IntercityApi {
     pub(super) fare_mul: Vec<f32>,
     /// T-3578: DemandApi::set_base_mul's multipliers
     pub(super) base_mul: Vec<f32>,
+    /// `DemandApi::set_base_at`'s per-station base multipliers
+    pub(super) base_at: Vec<f32>,
     /// T-3740: `DemandApi::set_fare_zones`'s zones, on the market's own stations
     pub(super) fare_zones: crate::demand::kernel::FareZones,
     pub(super) fare_per_km: f32,
@@ -199,6 +455,10 @@ pub struct IntercityApi {
     pub(super) apart_in: Vec<u32>,
     /// `DemandApi::set_span` (T-842).
     pub(super) span_in: Vec<f32>,
+    /// `DemandApi::set_gaps` (T-4514).
+    pub(super) gaps_in: Vec<f32>,
+    /// `DemandApi::set_islands` (T-3978).
+    pub(super) islands_in: Vec<u32>,
     /// set_bus (T-1464)
     pub(super) bus_in: (Vec<u32>, Vec<f32>),
     /// `DemandApi::set_back_stops` (T-3348).

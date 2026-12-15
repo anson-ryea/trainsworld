@@ -1,4 +1,5 @@
 use super::*;
+use crate::track::lv::Lv;
 use crate::track::profile::state_at;
 
 #[test]
@@ -20,8 +21,8 @@ fn a_route_that_loops_back_stops_both_ways_on_its_way_out() {
     use crate::track::net::{NodeData, StationData};
     let mut net = Network::new(-73.985, 40.758, true);
     let n = net.alloc_node();
-    net.set_node(n, Some(NodeData { x: 500.0, y: 40.0, level: 0, flying: false })).unwrap();
-    net.set_station(n, Some(StationData { platform: 2, name: "S".into(), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None })).unwrap();
+    net.set_node(n, Some(NodeData { x: 500.0, y: 40.0, level: Lv::of(0), flying: false })).unwrap();
+    net.set_station(n, Some(StationData { platform: 2, name: "S".into(), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None })).unwrap();
     let pts = [[0.0, 0.0], [2000.0, 0.0], [3000.0, 0.0], [3000.0, 1000.0], [2000.0, 1000.0], [2000.0, 0.0], [0.0, 0.0]];
     assert_eq!(loop_back_at(&pts), Some(1));
     assert_eq!(loop_back_at(&[[0.0, 0.0], [2000.0, 0.0], [3000.0, 0.0], [3000.0, 1000.0], [0.0, 0.0]]), None, "a plain loop");
@@ -30,7 +31,7 @@ fn a_route_that_loops_back_stops_both_ways_on_its_way_out() {
     assert_eq!(at.len(), 2, "the station both ways: {at:?}");
     assert!((at[0] - 500.0 * ROAD_FACTOR).abs() < 1.0 && (p.len - at[1] - 500.0 * ROAD_FACTOR).abs() < 1.0);
     let hand = [[1500.0, 0.0], [3000.0, 500.0]];
-    let p = plan_by(&net, 0, &pts, &[], false, StopRule::Hand(&hand, &[]));
+    let p = plan_by(&net, 0, &pts, &[], false, StopRule::Hand(&hand, &[], false));
     let middles = p.stops.iter().filter(|s| s.kind == KIND_MIDDLE).count();
     assert_eq!(middles, 3, "{:?}", p.stops.iter().map(|s| s.s).collect::<Vec<_>>());
 }
@@ -326,11 +327,16 @@ fn a_trunk_road_is_capped_at_its_share_over_the_street_speed_and_brt_keeps_its_f
     let moving = |p: &Pace| 2000.0 / p.seconds(0.0, 2000.0, street_bus_kmh_at) * 3.6;
     let (dense, open) = (trunk(16.5), trunk(44.0));
     assert!((moving(&dense) - BUS_TRUNK_MAX_X * BUS_LANE_KMH).abs() < 1e-9, "{}", moving(&dense));
-    assert!((moving(&open) - BUS_TRUNK_MAX_X * bus_kmh(44.0)).abs() < 1e-9 && moving(&open) < 88.0 * BUS_SHARE, "{}", moving(&open));
+    // T-5565: never under the open highway's share times the place's openness: open country's trunk road runs 93.5,
+    // and a place between (car streets at 38, New Jersey) its share, over the 1.4x cap there
+    let top = BUS_SHARE * super::super::streets::CAR_OPEN_KMH;
+    assert!((moving(&open) - top).abs() < 1e-9 && top > BUS_TRUNK_MAX_X * bus_kmh(44.0), "{}", moving(&open));
+    let between = top * (38.0 - 16.5) / (44.0 - 16.5);
+    assert!((moving(&trunk(38.0)) - between).abs() < 1e-9 && between > BUS_TRUNK_MAX_X * bus_kmh(38.0), "{}", moving(&trunk(38.0)));
     // a long hop on a dense trunk road: its main roads are capped too, so the whole 20 km runs at the cap
     assert!((20_000.0 / (dense.hop_time(0.0, 20_000.0) - 28.0) * 3.6 - BUS_TRUNK_MAX_X * BUS_LANE_KMH).abs() < 1e-9);
-    // open country's main roads are no slower for the trunk: 2 km of streets each end at 52, 16 km at the share of 88
-    let want = 20_000.0 / (4000.0 / (BUS_TRUNK_MAX_X * bus_kmh(44.0) / 3.6) + 16_000.0 / (88.0 * BUS_SHARE / 3.6) + 28.0) * 3.6;
+    // in open country a 20 km hop's streets and main roads on the trunk all run the top
+    let want = 20_000.0 / (20_000.0 / (top / 3.6) + 28.0) * 3.6;
     assert!((hop_kmh(&open, 20_000.0) - want).abs() < 1e-9 && hop_kmh(&open, 20_000.0) > hop_kmh(&flat(44.0, 30.0), 20_000.0), "{want}");
     // off the trunk road nothing changes
     assert!((moving(&flat(16.5, 30.0)) - BUS_LANE_KMH).abs() < 1e-9);
@@ -363,4 +369,30 @@ fn a_cheaper_stop_comes_sooner_and_stands_its_cost() {
         assert!((cut.dep[1] - cut.arr[1] - 18.0).abs() < 1e-9, "{spaced} {:?}", cut);
         assert!((plain.duration - cut.duration - 10.0).abs() < 1e-9, "{spaced}");
     }
+}
+
+/// T-4382: a BRT station between two train stations within `STATION_GAP_M` keeps its own stop while the two train
+/// stations still merge to the one nearer the route, in road order.
+#[test]
+fn a_brt_station_between_two_close_train_stations_does_not_stop_them_merging() {
+    use crate::track::net::{NodeData, StationData};
+    let make = |y1: f64, y2: f64| {
+        let mut net = Network::new(-73.985, 40.758, true);
+        let mut add = |x: f64, y: f64, road: Option<f64>| {
+            let n = net.alloc_node();
+            net.set_node(n, Some(NodeData { x, y, level: Lv::of(0), flying: false })).unwrap();
+            net.set_station(n, Some(StationData { platform: 2, name: "S".into(), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road, at: Default::default(), id: None })).unwrap();
+            n
+        };
+        let t1 = add(1000.0, y1, None);
+        let brt = add(1030.0, 10.0, Some(0.0));
+        let t2 = add(1060.0, y2, None);
+        let poly = Poly::new(&net, &[[0.0, 0.0], [2000.0, 0.0]], &[K_CORNER, K_CORNER | K_ROAD]);
+        let got: Vec<u32> = reach(&net, &poly, false, true).into_iter().map(|k| k.1).collect();
+        (t1, brt, t2, got)
+    };
+    let (_, brt, t2, got) = make(50.0, 20.0);
+    assert_eq!(got, vec![brt, t2], "nearer second train station wins and stays after BRT in road order");
+    let (t1, brt, _, got) = make(20.0, 50.0);
+    assert_eq!(got, vec![t1, brt], "nearer first train station wins and stays before BRT in road order");
 }

@@ -5,7 +5,7 @@
 // with the limit, and that turning Limit off restores the first round trip. Screenshots of the panel light and dark
 // in artifacts/trainworld/t2987-*.png. From the maps root, on a Vite of your own:
 //   node trainworld/checks/t2987-top-speed.mjs [dev url]
-import { ARTIFACTS, collectErrors, importSave, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, importSave, launchChrome } from './lib.mjs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -59,14 +59,14 @@ const waitStats = async (num, pred, what) => {
 };
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=2&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=2&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
   const built = await page.evaluate(async ([c, h]) => {
     const tw = window.tw, cl = tw.client, o = tw.lngLatToPack(c[0], c[1]);
     const pause = (ms) => new Promise((d) => setTimeout(d, ms));
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p.x, n.y - p.y); if (d < bd) { bd = d; best = n.id; } } return best; };
     const a = { x: o.x - h, y: o.y }, b = { x: o.x + h, y: o.y };
-    const r = await cl.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: -1 }, to: { kind: 'free', x: b.x, y: b.y, level: -1 }, pis: [], single: false });
+    const r = await cl.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: -1 }, to: { kind: 'free', x: b.x, y: b.y, level: -1 }, pis: [], tracks: 2 });
     await pause(400);
     const ns = [near(a), near(b)];
     for (const n of ns) { await cl.edit({ op: 'addStation', at: { kind: 'node', node: n }, platform: 200, name: '' }); await pause(200); }

@@ -5,7 +5,7 @@
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
-import { ARTIFACTS, GL, launchChrome, collectErrors, playwright } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, GL, launchChrome, collectErrors, playwright } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6133/';
 const OUT = join(ARTIFACTS, 't2794');
@@ -30,7 +30,7 @@ try {
   let crashed = false;
   page.on('crash', () => { crashed = true; });
   collectErrors(page, errors, /favicon|openfreemap|AJAXError|noritetsu/, /maplibre-gl/);
-  await page.goto(`${BASE}?debug=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForSelector('.start-menu .new-game', { timeout: 180000 });
   await page.tap('.start-menu .new-game .start-new');
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client && !document.querySelector('.start-menu') && document.querySelector('.guide'), undefined, { timeout: 240000 });
@@ -77,8 +77,8 @@ try {
     const pts = [[-73.99, 40.73], [-73.98, 40.75], [-73.97, 40.77], [-73.955, 40.79]].map(([a, b]) => { const p = tw.lngLatToPack(a, b); return [p.x, p.y]; });
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p[0], n.y - p[1]); if (d < bd) { bd = d; best = n.id; } } return best; };
     const pause = (ms) => new Promise((d) => setTimeout(d, ms));
-    await c.edit({ op: 'route', from: { kind: 'free', x: pts[0][0], y: pts[0][1], level: -1 }, to: { kind: 'free', x: pts[1][0], y: pts[1][1], level: -1 }, pis: [], single: false });
-    for (let k = 2; k < pts.length; k++) { await pause(400); await c.edit({ op: 'route', from: { kind: 'node', node: near(pts[k - 1]) }, to: { kind: 'free', x: pts[k][0], y: pts[k][1], level: -1 }, pis: [], single: false }); }
+    await c.edit({ op: 'route', from: { kind: 'free', x: pts[0][0], y: pts[0][1], level: -1 }, to: { kind: 'free', x: pts[1][0], y: pts[1][1], level: -1 }, pis: [], tracks: 2 });
+    for (let k = 2; k < pts.length; k++) { await pause(400); await c.edit({ op: 'route', from: { kind: 'node', node: near(pts[k - 1]) }, to: { kind: 'free', x: pts[k][0], y: pts[k][1], level: -1 }, pis: [], tracks: 2 }); }
     await pause(700);
     for (const p of pts.slice(0, 3)) { await c.edit({ op: 'addStation', at: { kind: 'node', node: near(p) }, platform: 200, name: '' }); await pause(300); }
     await c.edit({ op: 'constructAll' });
@@ -97,7 +97,7 @@ try {
 
   // card 2
   await page.evaluate((id) => window.tw.select({ kind: 'line', line: id }), L);
-  await mod((w, id) => w.setTrainCount(id, 'high', 4), L);
+  await mod((w, id) => w.setRowCount(id, 0, 4), L);
   check(await waitStep('play', 12000), `trains ticks (now ${await stepNow()})`);
   await tap('[data-guide="play"]');
   check(await waitStep('crowd', 12000), `play ticks (now ${await stepNow()})`);
@@ -113,7 +113,7 @@ try {
   const crowdTapped = await waitStep('levels', 8000);
   check(crowdTapped, `tapping the crowding dot ticks (now ${await stepNow()})`);
   if (!crowdTapped) await page.$eval('[data-guide="crowd"]', (e) => e.dispatchEvent(new PointerEvent('pointerover', { bubbles: true })));
-  await mod((w, id) => { w.setTrainCount(id, 'medium', 2); w.setTrainCount(id, 'low', 1); }, L);
+  await mod((w, id) => { w.setRowCount(id, 1, 2); w.setRowCount(id, 2, 1); }, L);
   check(await waitStep('traffic', 12000), `levels tick (now ${await stepNow()})`);
   await tap('[data-guide="traffic"]');
   check(await waitStep('star', 8000), `Traffic ticks (now ${await stepNow()})`);

@@ -6,7 +6,7 @@
 // From the maps root, on a Vite of your own:
 //   node trainworld/checks/t2899-loops.mjs [dev url]
 // About 4 minutes.
-import { ARTIFACTS, collectErrors, importSave, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, importSave, launchChrome } from './lib.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -70,7 +70,7 @@ const turns = (c, n, step) => page.evaluate(([c, n, step]) => {
 }, [c, n, step]);
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=2&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=2&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools?.bus && window.tw.tools?.ferry, undefined, { timeout: 180000 });
 
   // ---------------------------------------------------------------- the bus loop
@@ -124,7 +124,7 @@ try {
   // the new line's name box is open: keep the name
   await page.keyboard.press('Enter');
   await page.waitForTimeout(500);
-  const btn = page.locator('.callout button:has-text("Construct for")').first();
+  const btn = page.locator('button.line-construct:has-text("$")').first();
   await btn.waitFor({ timeout: 20000 });
   await btn.click();
   await page.waitForFunction((n) => { const w = window.tw.world.value, l = w.save.lines.find((x) => x.num === n); return l && w.lineStats[l.id].bus?.built; }, num, { timeout: 30000 });
@@ -202,7 +202,7 @@ try {
   await page.click('button.tab[aria-label="Build"]');
   await page.click('button.tool-ferry');
   await page.waitForTimeout(300);
-  const ferry = () => page.evaluate(() => { const f = window.tw.tools.ferry; return { ports: f.ports.length, closed: f.closed(), route: f.route ? { ok: f.route.ok, m: f.route.m, refused: f.route.legs.filter((l) => l.reason).length } : null }; });
+  const ferry = () => page.evaluate(async () => { const f = window.tw.tools.ferry, { closed } = await import('/src/map/drawTool.ts'), { samePort } = await import('/src/map/ferryDraw.ts'); return { ports: f.ports.length, closed: closed(f.ports, samePort), route: f.route ? { ok: f.route.ok, m: f.route.m, refused: f.route.legs.filter((l) => l.reason).length } : null }; });
   const place = async (pt, ports) => {
     const q = await at(pt);
     await page.mouse.move(q.x - 4, q.y - 4);
@@ -235,7 +235,7 @@ try {
   console.log('ferry loop', JSON.stringify({ km: fs?.km, round: fs?.round, stops: fs?.stops.length }));
   await page.keyboard.press('Enter');
   await page.waitForTimeout(500);
-  const fbtn = page.locator('.callout button:has-text("Construct for")').first();
+  const fbtn = page.locator('button.line-construct:has-text("$")').first();
   await fbtn.waitFor({ timeout: 20000 });
   const quote = await fbtn.textContent();
   const money0 = await page.evaluate(() => window.tw.world.value.save.cash);

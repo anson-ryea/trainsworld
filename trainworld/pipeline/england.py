@@ -22,6 +22,7 @@ from shapely import STRtree, make_valid
 from shapely.geometry import shape
 
 import build_city as b
+import row_caches
 
 ARC = "https://services1.arcgis.com/ESMARspQHYMw9BZ9/arcgis/rest/services/{}/FeatureServer/{}/query?where=1%3D1&outFields={}&outSR=4326&f=geojson"
 ITL3_URL = ARC.format("ITL3_JAN_2025_UK_BGC_V2", 1, "ITL325CD,ITL325NM")
@@ -69,7 +70,7 @@ def lsoas(city, boundary):
     """[(LSOA 2021 code, polygon)] for the LSOAs whose representative point is in the boundary."""
     w, s, e, n = boundary.bounds
     feats = _paged(lambda off: ARC_PAGED.format(LSOA_SERVICE, w, s, e, n, "LSOA21CD", off),
-                   raw(f"lsoa2021_bgc_{city}.json"), lambda r: r.json()["features"], 2000)
+                   raw(row_caches.LSOAS.format(city)), lambda r: r.json()["features"], 2000)
     out = []
     for ft in feats:
         g = make_valid(shape(ft["geometry"]))
@@ -122,7 +123,7 @@ def msoa11_points(city, boundary):
     """{MSOA 2011 code: (lat, lon)} of the population-weighted centroids inside the boundary."""
     w, s, e, n = boundary.bounds
     feats = _paged(lambda off: ARC_PAGED.format(MSOA11_PWC, w, s, e, n, "msoa11cd", off),
-                   raw(f"msoa2011_pwc_{city}.json"), lambda r: r.json()["features"], 2000)
+                   raw(row_caches.MSOA_POINTS.format(city)), lambda r: r.json()["features"], 2000)
     out = {}
     for ft in feats:
         lon, lat = ft["geometry"]["coordinates"][:2]
@@ -268,11 +269,6 @@ def itl3_boundary(city, units):
     return out
 
 
-# ONS Opinions and Lifestyle Survey (GB, 2022-23, "Who are the hybrid workers?", Nov 2024): 13% work
-# only from home, 28% hybrid; about half a hybrid worker's days at home
-WFH = 0.27
-
-
 def plan_hooks(row):
     """T-555: London's country keys for any planned row of English ITL3 units. Not carried: the
     curve (London's own fit on WU01EW), Heathrow's O&D share and the region name."""
@@ -285,7 +281,6 @@ def plan_hooks(row):
         "everyday": bres_sectors,
         "jobs_url": "https://www.nomisweb.co.uk/datasets/newbres6pub",
         "schools": gias_schools,
-        "wfh": WFH,
     }
 
 

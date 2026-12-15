@@ -9,11 +9,12 @@
 // A complex is numbered by its first station's node number, so one no change touched keeps its number. The maps handed
 // out are the builder's own, patched in place, with a new handle for each change: a reader compares handles and asks
 // `complexChanges` which stations moved. A member list is replaced, never changed. `?patch=check` and
-// checks/t1380-complexes.mjs compare it with a whole build.
+// checks/incremental-complexes.mjs compare it with a whole build.
 
 import { DEMAND_MERGE_M, NO_PAIRS, PLATFORM_GAP_M, buildComplexes, nearEnough, offsetsReach, pairKey, platformOffsets, straightOffsets, type Complexes } from "./complexes";
 import { buildingShape, touchesShape, withBuildingLinks, type BuildingShape } from "./buildings";
 import type { BuildingInput, StationId, StationInput } from "./types";
+import { sameNumbers } from "../same";
 
 type Geo = Pick<StationInput, "id" | "x" | "y" | "heading" | "length" | "line">;
 type Pair = readonly [StationId, StationId];
@@ -455,7 +456,7 @@ export class ComplexBuilder {
       const now = new Map(buildings.map((b) => [b.id, b] as const));
       for (const [id, b] of this.blds) {
         const c = now.get(id)?.corners;
-        if (c && (c === b.corners || sameNums(c, b.corners))) { b.corners = c; continue; }
+        if (c && sameNumbers(c, b.corners)) { b.corners = c; continue; }
         for (const m of [...b.members]) { take(m.comp); leave(b, m); }
         this.blds.delete(id);
       }
@@ -492,12 +493,7 @@ function moved(r: Rec, s: Geo): boolean {
   return r.x !== s.x || r.y !== s.y || r.heading !== s.heading || r.length !== s.length || (r.line !== s.line && !sameLine(r.line, s.line));
 }
 
-const sameLine = (p: ArrayLike<number> | undefined, q: ArrayLike<number> | undefined) => !!p && !!q && sameNums(p, q);
-function sameNums(p: ArrayLike<number>, q: ArrayLike<number>): boolean {
-  if (p.length !== q.length) return false;
-  for (let i = 0; i < p.length; i++) if (!Object.is(p[i], q[i])) return false;
-  return true;
-}
+const sameLine = (p: ArrayLike<number> | undefined, q: ArrayLike<number> | undefined) => !!p && !!q && sameNumbers(p, q);
 
 /** Whether `a` and `b` are one complex's: `a` is the earlier in node order, as in `buildComplexes`
  * (the platform gap is not bit-for-bit symmetric). */
@@ -508,8 +504,8 @@ function linked(a: Rec, b: Rec): boolean {
 /** `?patch=check`: `got` against a whole build of the same stations and inputs; what differs, or null. */
 export function complexesDiffer(got: Complexes, stations: readonly Geo[], links: readonly Pair[], kAt: (y: number) => number, apart: ReadonlySet<string> = NO_PAIRS, buildings: readonly BuildingInput[] = NO_BUILDINGS): string | null {
   const want = buildComplexes(stations, withBuildingLinks(links, buildings, stations, kAt), kAt, apart);
-  if (got.of.size !== want.of.size || got.members.size !== want.members.size) return `sizes ${got.of.size}/${got.members.size} against ${want.of.size}/${want.members.size}`;
-  for (const [id, c] of want.of) if (got.of.get(id) !== c) return `station ${id} in ${got.of.get(id)} against ${c}`;
-  for (const [c, m] of want.members) if (got.members.get(c)?.join() !== m.join()) return `complex ${c}: ${got.members.get(c)?.join()} against ${m.join()}`;
+  if (got.of.size !== want.of.size || got.members.size !== want.members.size) return `sizes ${got.of.size}/${got.members.size} against ${want.of.size}/${want.members.size}`; // i18n-ignore: diagnostics, not shown to players
+  for (const [id, c] of want.of) if (got.of.get(id) !== c) return `station ${id} in ${got.of.get(id)} against ${c}`; // i18n-ignore: diagnostics, not shown to players
+  for (const [c, m] of want.members) if (got.members.get(c)?.join() !== m.join()) return `complex ${c}: ${got.members.get(c)?.join()} against ${m.join()}`; // i18n-ignore: diagnostics, not shown to players
   return null;
 }

@@ -1,0 +1,170 @@
+//! Re-expressing a save's network in another coordinate frame (`convert_frame`).
+
+use super::super::frame::FrameKind;
+use super::super::net::{PlatformAt, PlatformPlace, Where};
+use super::super::params::quant;
+use super::{decode, encode};
+
+/// Re-express a save's network in another frame (T-125). Converts in place so every non-geometric
+/// block (schedules, phases, splits, paces, offsets, moves, ranks, rows/hours, daily schedules,
+/// shares, exact stops, an older save's stop blocks (the load table), move_plan off-set) is preserved automatically. Every plane
+/// coordinate goes through longitude and latitude onto the 1 mm grid, and piece-chainage quantities
+/// (anchor mids, stored spread pushes, stored track eases, rail waypoints, move_plan anchors) rescale
+/// by each piece's new-to-old length ratio.
+pub fn convert_frame(bytes: &[u8], to: FrameKind) -> Result<Vec<u8>, String> {
+    let mut net = decode(bytes)?;
+    // T-3974: a save from before bundles has them found by the load's rule, which leaves out its old crossover diagonals
+    // (`loaded_crossovers`); the bytes written below keep neither, so the bundles are found here and written (`LBN1`)
+    if !net.bundles_known {
+        net.touch_all();
+        let t = net.take_touch();
+        net.derive(&t);
+        super::super::legacy::find_bundles(&mut net);
+    }
+    if net.frame_kind == to {
+        return Ok(encode(&net));
+    }
+    // The target frame at the save's home origin (a Mercator frame keeps it but does not use it).
+    let (from, into) = (net.frame(), super::super::frame::Frame::new(to, net.origin_lon, net.origin_lat));
+    let at = |x: f64, y: f64| {
+        let (lon, lat) = from.to_lonlat(x, y);
+        let (x, y) = into.from_lonlat(lon, lat);
+        (quant(x), quant(y))
+    };
+    let at_pt = |p: [f64; 2]| {
+        let (x, y) = at(p[0], p[1]);
+        [x, y]
+    };
+    let was_len: Vec<f64> = (0..net.edge_count() as u32)
+        .map(|e| if net.edge_ok(e) { net.fit_edge(e, &net.edge_vertices(e)).len } else { 0.0 })
+        .collect();
+
+    for n in 0..net.node_count() {
+        if net.node_ok(n as u32) {
+            (net.node_x[n], net.node_y[n]) = at(net.node_x[n], net.node_y[n]);
+        }
+    }
+    for st in net.stations.iter_mut().flatten() {
+        if let Some(b) = st.berth.as_mut() {
+            *b = at_pt(*b);
+        }
+    }
+    for e in 0..net.edge_count() {
+        if !net.edge_ok(e as u32) {
+            continue;
+        }
+        let s = net.edge_pis[e];
+        for p in &mut net.pis.data[s.off as usize..(s.off + s.len) as usize] {
+            (p.x, p.y) = at(p.x, p.y);
+        }
+        for p in &mut net.edge_thru[e] {
+            (p.x, p.y) = at(p.x, p.y);
+        }
+    }
+    for bus in net.line_bus.iter_mut().flatten() {
+        for p in &mut bus.points {
+            *p = at_pt(*p);
+        }
+        if let Some(hand) = bus.hand.as_mut() {
+            for p in hand {
+                *p = at_pt(*p);
+            }
+        }
+        for p in &mut bus.exact {
+            *p = at_pt(*p);
+        }
+        for (p, _) in &mut bus.only {
+            *p = at_pt(*p);
+        }
+    }
+    for ferry in net.line_ferry.iter_mut().flatten() {
+        for p in &mut ferry.points {
+            *p = at_pt(*p);
+        }
+    }
+    for drops in &mut net.line_xo_drops {
+        for p in drops {
+            *p = at_pt(*p);
+        }
+    }
+    for k in net.keeps.iter_mut().flatten() {
+        (k.x, k.y) = at(k.x, k.y);
+    }
+    for b in net.buildings.iter_mut().flatten() {
+        for c in &mut b.corners {
+            *c = at_pt(*c);
+        }
+    }
+    for (x, y, _) in net.move_plan.nodes.values_mut() {
+        (*x, *y) = at(*x, *y);
+    }
+    for (pis, _) in net.move_plan.edges.values_mut() {
+        for p in pis {
+            (p.x, p.y) = at(p.x, p.y);
+        }
+    }
+
+    net.set_frame(to);
+    // Per edge: `Some((was_len, now_len))` for live edges, `None` for dead edges.
+    let edge_lens: Vec<Option<(f64, f64)>> = (0..net.edge_count() as u32)
+        .map(|e| net.edge_ok(e).then(|| (was_len[e as usize], net.fit_edge(e, &net.edge_vertices(e)).len)))
+        .collect();
+    let ratio = |piece: u32| -> Option<(f64, f64)> {
+        let (was, now) = edge_lens.get(piece as usize).copied().flatten()?;
+        (was > 0.0).then(|| (now / was, now))
+    };
+
+    for p in net.platforms.iter_mut().flatten() {
+        if let PlatformPlace::Track(PlatformAt::On { piece, along: Where::Mid(mid), .. }) = &mut p.place {
+            if let Some((r, now)) = ratio(*piece) {
+                *mid = (*mid * r).clamp(0.0, now);
+            }
+        }
+    }
+    if net.spreads_known {
+        for st in net.stations.iter_mut().flatten() {
+            st.spread.retain_mut(|p| {
+                let Some((was, now)) = edge_lens.get(p.piece as usize).copied().flatten() else {
+                    return false;
+                };
+                let r = if was > 0.0 { now / was } else { 1.0 };
+                p.s = [p.s[0] * r, p.s[1] * r];
+                p.l = [p.l[0] * r, p.l[1] * r];
+                true
+            });
+        }
+    }
+    for e in 0..net.edge_count() {
+        if !net.edge_ok(e as u32) || net.edge_recs[e].eases().is_empty() {
+            continue;
+        }
+        if let Some((r, now)) = ratio(e as u32) {
+            let scaled = net.edge_recs[e].eases().iter().filter_map(|te| te.scaled_chainage(r, now)).collect();
+            net.edge_recs[e].set_eases(scaled);
+        }
+    }
+    for vias in &mut net.line_vias {
+        for v in vias {
+            if let Some((r, now)) = ratio(v.piece) {
+                v.s = ((v.s as f64 * r).clamp(0.0, now)) as f32;
+            }
+        }
+    }
+    let anchor_scales: Vec<(u32, f64, f64)> = net
+        .move_plan
+        .anchors
+        .keys()
+        .filter_map(|&m| {
+            let (e, _) = net.anchor_of(m)?;
+            let (r, now) = ratio(e)?;
+            Some((m, r, now))
+        })
+        .collect();
+    for (m, r, now) in anchor_scales {
+        if let Some(mid) = net.move_plan.anchors.get_mut(&m) {
+            *mid = (*mid * r).clamp(0.0, now);
+        }
+    }
+
+    Ok(encode(&net))
+}

@@ -7,6 +7,17 @@
 import { fitOcti } from "./borders";
 import { chamfer } from "./waterReal";
 
+export interface ThinWasm {
+  smoothEdgesU8: (d: Uint8Array, pill: Uint8Array, band: Uint8Array, w: number, h: number, outVal: number, nozVal: number) => void;
+  smoothEdgesU16: (d: Uint16Array, pill: Uint8Array, band: Uint8Array, w: number, h: number, outVal: number, nozVal: number) => void;
+  skeleton: (img: Uint8Array, bw: number, bh: number) => void;
+  thinPassU8: (d: Uint8Array, pill: Uint8Array, band: Uint8Array, w: number, h: number, cell: number, x0: number, y0: number, outVal: number, nozVal: number, water: boolean, thinW: number, tolMax: number, minW: number, tolCell: number) => Uint32Array;
+  thinPassU16: (d: Uint16Array, pill: Uint8Array, band: Uint8Array, w: number, h: number, cell: number, x0: number, y0: number, outVal: number, nozVal: number, water: boolean, thinW: number, tolMax: number, minW: number, tolCell: number) => Uint32Array;
+}
+let thinWasm: ThinWasm | null = null;
+/** use the WASM smoothEdges/skeleton (sim/src/diagram.rs, T-2589) when set, or JavaScript when null */
+export const setThinWasm = (w: ThinWasm | null) => void (thinWasm = w);
+
 /** the drawn grid: per cell its label (0 water, OUT off the carried map, NOZ land in no zone, else a zone), `cell`
  * pitches a side from (x0, y0); `pill` cells are a station's own land, `band` cells drawn as a band */
 export interface MapGrid {
@@ -43,6 +54,17 @@ const isZone = (G: MapGrid, v: number) => v > 0 && v < G.OUT && v !== G.NOZ;
 export function thinPass(G: MapGrid, water: boolean, o: ThinOptions, stats: ThinStats): void {
   const t0 = performance.now();
   const { w: W, h: H, cell } = G, N = W * H, CAP = 60000;
+  if (thinWasm && N >= 4096) {
+    const res = G.D instanceof Uint8Array
+      ? thinWasm.thinPassU8(G.D, G.pill, G.band, W, H, cell, G.x0, G.y0, G.OUT, G.NOZ, water, o.thinW, o.tolMax, o.minW, o.tolCell)
+      : thinWasm.thinPassU16(G.D, G.pill, G.band, W, H, cell, G.x0, G.y0, G.OUT, G.NOZ, water, o.thinW, o.tolMax, o.minW, o.tolCell);
+    stats.pieces += res[0];
+    stats.bands += res[1];
+    stats.skipped += res[2];
+    if (res[3]) stats.kept = (stats.kept ?? 0) + res[3];
+    stats.ms += performance.now() - t0;
+    return;
+  }
   const M = classMask(G, water);
   const dIn = chamfer(M, W, H, false, CAP);
   const r3 = Math.round((3 * o.thinW) / 2 / cell);
@@ -237,17 +259,35 @@ export function thinPass(G: MapGrid, water: boolean, o: ThinOptions, stats: Thin
  * band's cells, and only a cell whose eight neighbours hold one run of each kind, so no shape is cut in two or joined to
  * another. A straight edge at 0, 45 or 90 degrees is kept as it is. */
 export function smoothEdges(G: MapGrid) {
+  if (thinWasm && G.w * G.h >= 4096) {
+    if (G.D instanceof Uint8Array) thinWasm.smoothEdgesU8(G.D, G.pill, G.band, G.w, G.h, G.OUT, G.NOZ);
+    else thinWasm.smoothEdgesU16(G.D, G.pill, G.band, G.w, G.h, G.OUT, G.NOZ);
+    return;
+  }
   const { w: W, h: H } = G, N = W * H;
+  const R = new Uint8Array(N), O = new Uint8Array(N);
   // a 3 by 3 square's min (or max) as a row pass then a column pass
   const box3 = (A: Uint8Array, max: boolean) => {
-    const R = new Uint8Array(N), O = new Uint8Array(N);
-    for (let j = 0; j < H; j++) for (let i = 0, c = j * W; i < W; i++, c++) {
-      const l = i > 0 ? A[c - 1] : A[c], r = i + 1 < W ? A[c + 1] : A[c];
-      R[c] = max ? l | A[c] | r : l & A[c] & r;
-    }
-    for (let c = 0; c < N; c++) {
-      const u = c >= W ? R[c - W] : R[c], d = c + W < N ? R[c + W] : R[c];
-      O[c] = max ? u | R[c] | d : u & R[c] & d;
+    if (max) {
+      for (let j = 0; j < H; j++) {
+        const row = j * W, end = row + W - 1;
+        R[row] = W > 1 ? A[row] | A[row + 1] : A[row];
+        for (let c = row + 1; c < end; c++) R[c] = A[c - 1] | A[c] | A[c + 1];
+        if (W > 1) R[end] = A[end - 1] | A[end];
+      }
+      for (let i = 0; i < W; i++) O[i] = H > 1 ? R[i] | R[i + W] : R[i];
+      for (let c = W, lim = N - W; c < lim; c++) O[c] = R[c - W] | R[c] | R[c + W];
+      if (H > 1) for (let c = N - W; c < N; c++) O[c] = R[c - W] | R[c];
+    } else {
+      for (let j = 0; j < H; j++) {
+        const row = j * W, end = row + W - 1;
+        R[row] = W > 1 ? A[row] & A[row + 1] : A[row];
+        for (let c = row + 1; c < end; c++) R[c] = A[c - 1] & A[c] & A[c + 1];
+        if (W > 1) R[end] = A[end - 1] & A[end];
+      }
+      for (let i = 0; i < W; i++) O[i] = H > 1 ? R[i] & R[i + W] : R[i];
+      for (let c = W, lim = N - W; c < lim; c++) O[c] = R[c - W] & R[c] & R[c + W];
+      if (H > 1) for (let c = N - W; c < N; c++) O[c] = R[c - W] & R[c];
     }
     return O;
   };
@@ -293,6 +333,10 @@ export function fillZones(G: MapGrid, fresh: Uint8Array) {
 
 /** Zhang and Suen's thinning (1984) of a 0/1 image with a blank border, in place */
 function skeleton(img: Uint8Array, bw: number, bh: number) {
+  if (thinWasm && bw * bh >= 1024) {
+    thinWasm.skeleton(img, bw, bh);
+    return;
+  }
   const del: number[] = [];
   for (let changed = true; changed; ) {
     changed = false;

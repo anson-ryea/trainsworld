@@ -2,28 +2,30 @@
 
 import { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
 import { anchor, EARTH_C, makeAnchor, toMerc01, type Anchor } from "../map/geo";
-import { type NetworkBuffers } from "../map/network";
+import { drawSetSince, pointsSetSince, writesOf } from "../map/network";
+import { DrawMap, type DrawnEdge, type NetworkBuffers } from "../map/networkTypes";
+import { fault } from "../map/selfTest";
 import { besideSamples } from "../map/corridors";
-import { sameCorridor } from "../map/lineBands";
-import { bandEdges, diagramGraph, type DiagramGraph } from "../diagram/graph";
+import { sameSlotTable } from "../map/ribbonSlots";
+import { bandEdges, diagramGraph, placedOnPieces, type DiagramGraph } from "../diagram/graph";
 import { nodeLngLat, regionGroups } from "../diagram/regions";
 import { busGraph, stopsIn } from "../diagram/busGraph";
 import { cutLines } from "../diagram/cut";
-import { StrokeSender, strokesOfPieces, type StrokeKind, type StrokeMode } from "../map/strokePost";
+import { StrokeSender, strokesOfPieces, type BendRange, type StrokeKind, type StrokeMode } from "../map/strokePost";
 import { NO_CITIES } from "./saveFile";
 import { StateRows, weekendsOf } from "./stateRows";
 import type { ClockEdge, ClockLine, ClockNode, ClockState, EditTouched, MoneyPatch, MoneyState } from "./protocol";
 import { diffValue } from "./valuePatch";
+import { sameBytes, sameNumbers } from "../same";
 import { complexOfNodes } from "./clockDemand";
 import { diagramIn, drawnAllMoved, edgeMerc, pathsAllMoved, pathsMoved, pathsPosted, rowEnv, stateRows } from "./clockMain";
-import { diagramCities, diagramInside, frame, send, timing } from "./clockState";
+import { cs, send } from "./clockState";
+import { workedState } from "./clockWorked";
 
 // ---------------------------------------------------------------- the network diagram's graph (T-2159)
 
-/** whether the page shows the diagram, and the last network's lines, edges and polylines */
-export let diagramOn = false;
-/** T-3409: while cities are chosen, post the whole network's graphs too (a share sends the whole network) */
-export let diagramWhole = false;
+/** whether the page shows the diagram, whether whole-network graphs are also posted while cut (T-3409), and `?patch=` mode */
+export const postCfg = { diagramOn: false, diagramWhole: false, patchMode: "1" };
 export type DiagramIn = { lines: ClockLine[]; edges: ClockEdge[]; pts: ReadonlyMap<number, Float32Array> };
 
 /** T-2261: the graph's points are float32 local units, so they are made from the kept float64 mercator points, from an
@@ -73,19 +75,20 @@ export function postDiagram() {
   const t0 = performance.now(), keep: typeof diagramPts = new Map(), ends = new Map(diagramIn.edges.map((e) => [e.id, e]));
   // T-3409: chosen cities: their lines cut to the runs inside them, and the graphs built from those runs and their track
   // alone; none chosen, or none of their stations on a line, the whole network
-  const none = diagramCities.includes(NO_CITIES);
-  const c = diagramCities.length && !none ? cutLines(diagramIn.lines, ends, diagramIn.pts, complexOfNodes(), diagramInside.stations, diagramInside.stops) : null;
-  const graphs = none ? [] : diagramGraphs(c ? { ...diagramIn, lines: c.lines, pts: c.pts } : diagramIn, c ? c.complexOf : complexOfNodes(), ends, keep);
-  const whole = c && diagramWhole ? diagramGraphs(diagramIn, complexOfNodes(), ends, keep) : undefined;
+  const none = cs.diagramCities.includes(NO_CITIES), cx = complexOfNodes(), on = placedOnPieces(cx, (e) => ends.get(e)?.lengthM, (n) => cs.api!.station_anchor(n));
+  const c = cs.diagramCities.length && !none ? cutLines(diagramIn.lines, ends, diagramIn.pts, cx, cs.diagramInside.stations, cs.diagramInside.stops) : null;
+  const graphs = none ? [] : diagramGraphs(c ? { ...diagramIn, lines: c.lines, pts: c.pts } : diagramIn, c ? c.complexOf : cx, ends, keep, on);
+  const whole = c && postCfg.diagramWhole ? diagramGraphs(diagramIn, cx, ends, keep, on) : undefined;
   diagramPts = keep;
   send({ kind: "diagramGraph", graphs, ms: performance.now() - t0, ...(c || none ? { cut: true } : {}), ...(whole ? { whole } : {}) }, [...graphs, ...(whole ?? [])].flatMap((g) => [g.key.buffer, g.x.buffer, g.y.buffer, g.ea.buffer, g.eb.buffer, g.first.buffer, g.on.buffer]));
 }
-/** the graphs of the network `diagramIn`, stations by `cx` (T-3409: a cut network's has those outside made no station) */
-function diagramGraphs(diagramIn: DiagramIn, cx: Uint32Array, ends: Map<number, ClockEdge>, keep: typeof diagramPts): DiagramGraph[] {
+/** the graphs of the network `diagramIn`, stations by `cx` (T-3409: a cut network's has those outside made no station),
+ * `on` the stations placed on pieces (graph.ts `placedOnPieces`) */
+function diagramGraphs(diagramIn: DiagramIn, cx: Uint32Array, ends: Map<number, ClockEdge>, keep: typeof diagramPts, on: ReadonlyMap<number, readonly number[]>): DiagramGraph[] {
   const { lines, edges } = diagramIn;
   const build = (ls: ClockLine[], pts0: ReadonlyMap<number, Float32Array>) => {
     const { pts, at } = diagramFrame(pts0, keep);
-    return diagramGraph(ls, edges, pts, cx, besideSamples(bandEdges(ls), pts, ends), at);
+    return diagramGraph(ls, edges, pts, cx, besideSamples(bandEdges(ls), pts, ends), at, on);
   };
   const whole = build(lines, diagramIn.pts), groups = regionGroups(whole);
   let graphs = [whole];
@@ -153,22 +156,24 @@ const runKey = (l: { id: number; from?: number }): number | string => (l.from ==
 
 // ---------------------------------------------------------------- posting only what changed (T-1029)
 
-/** `?patch=` of the page: "0" posts every state and network whole, "check" also builds each network
- * from scratch and compares (the client compares the merged state too); otherwise changes only */
-export let patchMode = "1";
 /** the network's typed arrays that, when as last posted, are left out of the message (`NetPatch.same`) */
-export const SAME_FIELDS = ["phases", "meta", "samples", "lineTable", "sampleBend", "bends", "lineCars", "lineColours", "sampleLane", "sampleBand", "samplePass", "passing", "corridor", "sampleStretch", "sampleStroke", "stations", "stationAxis", "stationShape", "stationLine", "stationLength", "stationLinkIdx", "stationLinks", "lots", "junctions", "marks"] as const;
+export const SAME_FIELDS = ["phases", "meta", "samples", "lineTable", "sampleBend", "bends", "lineCars", "lineTail", "lineColours", "sampleLane", "sampleBand", "sampleCurve", "sampleSide", "corridor", "sampleStretch", "sampleStroke", "sampleStrokeBase", "stations", "stationAxis", "stationShape", "stationLine", "stationPlatforms", "stationLength", "stationLinkIdx", "stationLinks", "lots", "junctions", "marks", "oneWay", "oneWayTrack"] as const;
 type SameField = (typeof SAME_FIELDS)[number];
 /** What the client holds: the last network posted (its serial, draw anchor, a copy of each
  * `SAME_FIELDS` array and its edges' points) and the rows of the last state, by id. Cleared to post
  * the next state whole. */
 export const posted = {
-  net: null as null | { serial: number; anchor: number; pts: Map<number, Float32Array> },
+  net: null as null | { serial: number; anchor: number; pts: Map<number, Float32Array>; draw?: ReadonlyMap<number, DrawnEdge> },
   arrays: new Map<string, ArrayBufferView>(),
+  /** T-4153 stage 12: per array kept by reference, how many times its maker had written it in place when it was posted
+   * (map/network.ts `writesOf`) */
+  writes: new Map<string, number>(),
   edges: new Map<number, ClockEdge>(), nodes: new Map<number, ClockNode>(), lines: new Map<number, ClockLine>(),
   edgeIds: [] as number[], nodeIds: [] as number[], lineIds: [] as number[],
   /** T-4291: the first rows read (workers/rowLog.ts) the client has not had, once a state was posted */
   read: undefined as number | undefined,
+  /** T-4363: the states posted: the page holds the patches sent since the last (clockPatch.ts `laid`) */
+  posts: 0,
 };
 export const sender = new StrokeSender();
 export function postWhole() {
@@ -199,40 +204,35 @@ function heldMoney(m: MoneyState): MoneyState {
   return out as unknown as MoneyState;
 }
 export function moneyPost(m: MoneyState): { money: MoneyState; moneySerial: number; checkMoney?: undefined } | { money: undefined; moneyPatch: MoneyPatch; checkMoney?: MoneyState } {
-  if (!moneyHeld || patchMode === "0") {
+  if (!moneyHeld) {
     moneyHeld = heldMoney(m);
     return { money: m, moneySerial: ++moneySerial };
   }
   const patch = diffValue(moneyHeld, m);
   if (patch) moneyHeld = heldMoney(m);
   const base = moneySerial;
-  return { money: undefined, moneyPatch: { base, serial: ++moneySerial, patch }, ...(patchMode === "check" ? { checkMoney: m } : {}) };
+  return { money: undefined, moneyPatch: { base, serial: ++moneySerial, patch }, ...(postCfg.patchMode === "check" ? { checkMoney: m } : {}) };
 }
 
-const bytesOf = (v: ArrayBufferView) => new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-export function sameBytes(a: ArrayBufferView | undefined, b: ArrayBufferView): boolean {
-  if (a === b) return true;
-  if (!a || a.byteLength !== b.byteLength || a.constructor !== b.constructor) return false;
-  if (a.byteLength % 4 === 0 && a.byteOffset % 4 === 0 && b.byteOffset % 4 === 0) {
-    const x = new Int32Array(a.buffer, a.byteOffset, a.byteLength / 4), y = new Int32Array(b.buffer, b.byteOffset, b.byteLength / 4);
-    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
-    return true;
-  }
-  const x = bytesOf(a), y = bytesOf(b);
-  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
-  return true;
-}
 export function keepPosted(k: string, v: ArrayBufferView) {
   posted.arrays.set(k, (v as Float32Array).slice());
 }
-/** arrays kept by reference and posted as a copy: their makers keep them as they are, never changed in place, and hand
- * out the same array while unchanged: the rows' phase tables (`StateRows.phases`) and the bands' Traffic table (T-4187,
- * `LineBands.corridor`, which the bands read again) */
-const BY_REFERENCE: ReadonlySet<SameField> = new Set(["phases", "corridor"]);
+/** arrays kept by reference and posted as a copy, their makers handing out the same array while unchanged: the rows' phase
+ * tables (`StateRows.phases`), the lines' slots' Traffic table (T-4187, T-6077, `SlotState.table`, the same while no line's
+ * slots change), and the
+ * one-way track chevrons (`OneWayCache.out`), never changed in place, and the train samples' tables (T-4153, `NetCache.tables`),
+ * which the next build writes in place where they differ, counting it (`writesOf`) */
+const BY_REFERENCE: ReadonlySet<SameField> = new Set(["phases", "corridor", "sampleStroke", "sampleLane", "sampleBand", "sampleCurve", "sampleStretch", "oneWayTrack"]);
+/** the train samples' tables, which `?patch=check` follows as the page holds them (`checkPosted`) */
+const SAMPLE_TABLES = ["sampleStroke", "sampleLane", "sampleBand", "sampleCurve", "sampleStretch"] as const;
 function keepPostedField(out: NetworkBuffers, k: SameField, v: ArrayBufferView) {
   if (!BY_REFERENCE.has(k)) return keepPosted(k, v);
-  posted.arrays.set(k, v);
+  keepReference(k, v);
   (out as Record<SameField, unknown>)[k] = (v as Float32Array).slice();
+}
+function keepReference(k: SameField, v: ArrayBufferView) {
+  posted.arrays.set(k, v);
+  posted.writes.set(k, writesOf(v));
 }
 /** the phase tables of a state that does not use them (the network's are posted as changes) */
 export const NO_PHASES = new Float32Array(0);
@@ -242,11 +242,12 @@ export const NO_PHASES = new Float32Array(0);
 export function netForPost(n: NetworkBuffers, scratch?: NetworkBuffers): NetworkBuffers {
   const anchorNow = anchor().version;
   const pts = n.edgePts;
-  const whole = patchMode === "0" || !n.patch || !posted.net || posted.net.serial !== n.patch.base || posted.net.anchor !== anchorNow;
+  const whole = !n.patch || !posted.net || posted.net.serial !== n.patch.base || posted.net.anchor !== anchorNow;
   const pieces = n.strokePieces!;
   const out: NetworkBuffers = { ...n };
   delete out.strokePieces;
   const t0 = performance.now();
+  const bendRanges: Partial<Record<StrokeKind, BendRange>> = {};
   const modes = {} as Record<StrokeKind, StrokeMode>, ranges = {} as Record<StrokeKind, Int32Array>, moves = {} as Record<StrokeKind, Int32Array>;
   for (const kind of ["track", "lines"] as const) {
     const r = sender.post(kind, pieces[kind], n[kind].count, whole ? null : n.patch![kind], whole ? 0 : kind === "track" ? n.patch!.oldTrack : n.patch!.oldLines);
@@ -254,9 +255,10 @@ export function netForPost(n: NetworkBuffers, scratch?: NetworkBuffers): Network
     modes[kind] = r.mode;
     ranges[kind] = r.ranges;
     moves[kind] = r.moves;
+    if (r.bendRange) bendRanges[kind] = r.bendRange;
   }
-  timing.strokes = performance.now() - t0;
-  timing.modes = (["whole", "same", "patch"] as const).indexOf(modes.track) * 10 + (["whole", "same", "patch"] as const).indexOf(modes.lines);
+  cs.timing.strokes = performance.now() - t0;
+  cs.timing.modes = (["whole", "same", "patch"] as const).indexOf(modes.track) * 10 + (["whole", "same", "patch"] as const).indexOf(modes.lines);
   if (scratch) {
     const full = { track: strokesOfPieces("track", pieces.track), lines: strokesOfPieces("lines", pieces.lines) };
     checkNet({ ...n, ...full }, scratch);
@@ -274,53 +276,103 @@ export function netForPost(n: NetworkBuffers, scratch?: NetworkBuffers): Network
       at += p.length;
     }
     out.edgePts = mine;
-    for (const k of SAME_FIELDS) { const v = n[k]; if (v) keepPostedField(out, k, v); }
+    if (n.edgeDraw?.size) {
+      let ptsLen = 0, laneLen = 0;
+      for (const d of n.edgeDraw.values()) {
+        for (const p of d.rails) ptsLen += p.length;
+        if (typeof d.lane !== "number") laneLen += d.lane.length;
+      }
+      const allPts = new Float32Array(ptsLen), allLane = laneLen ? new Uint8Array(laneLen) : null;
+      const mineDraw = new Map<number, DrawnEdge>();
+      let pa = 0, la = 0;
+      for (const [id, d] of n.edgeDraw) {
+        const dp = d.rails.map((p) => { allPts.set(p, pa); const s = allPts.subarray(pa, pa + p.length); pa += p.length; return s; });
+        let dl: number | Uint8Array = d.lane;
+        if (typeof d.lane !== "number") { allLane!.set(d.lane, la); dl = allLane!.subarray(la, la + d.lane.length); la += d.lane.length; }
+        mineDraw.set(id, { rails: dp, order: d.order.slice(), lane: dl });
+      }
+      out.edgeDraw = mineDraw;
+    } else delete out.edgeDraw;
+    // (an optional array left out of this network is not the client's any more: never "same" next time, T-4038)
+    for (const k of SAME_FIELDS) { const v = n[k]; if (v) keepPostedField(out, k, v); else posted.arrays.delete(k); }
   } else {
-    const patch = { ...n.patch!, same: [] as string[], modes, ranges, moves };
+    const patch = { ...n.patch!, same: [] as string[], modes, ranges, moves, bendRanges };
     const ts0 = performance.now();
     for (const k of SAME_FIELDS) {
       const v = n[k];
-      if (!v) continue;
-      // the phase tables are one array until a table changes (`StateRows.phases`)
-      if (k === "phases" ? posted.arrays.get(k) === v : sameBytes(posted.arrays.get(k), v)) {
+      if (!v) {
+        posted.arrays.delete(k);
+        continue;
+      }
+      // the phase tables are one array until a table changes (`StateRows.phases`); T-4153 stage 12: an array written in
+      // place since it was posted no longer holds what the page has, whatever it holds now
+      const was = posted.arrays.get(k), clean = fault === "posted" || writesOf(was) === (posted.writes.get(k) ?? 0);
+      if (clean && (k === "phases" ? was === v : sameBytes(was, v))) {
         patch.same.push(k);
         (out as Record<SameField, unknown>)[k] = undefined;
         // (T-4187: the maker's new array alike, held in place of the last, which it no longer keeps)
-        if (BY_REFERENCE.has(k)) posted.arrays.set(k, v);
+        if (BY_REFERENCE.has(k)) keepReference(k, v);
       } else keepPostedField(out, k, v);
     }
-    timing.pSame = performance.now() - ts0;
+    cs.timing.pSame = performance.now() - ts0;
     const changed = new Map<number, Float32Array>();
     const was = posted.net!.pts;
-    for (const [id, p] of pts) if (was.get(id) !== p) changed.set(id, p.slice());
+    // T-4291: by the ids the builds since the last post set again, else every edge's
+    const named = pointsSetSince(pts, was);
+    if (named) for (const id of named) { const p = pts.get(id); if (p && was.get(id) !== p) changed.set(id, p.slice()); }
+    else for (const [id, p] of pts) if (was.get(id) !== p) changed.set(id, p.slice());
+    if (postCfg.patchMode === "check" && named) {
+      let bad = 0;
+      for (const [id, p] of pts) if (was.get(id) !== p && !changed.has(id)) bad++;
+      if (bad) console.error(`T-4291 check: ${bad} edges' points changed that the builds since the last post did not name`);
+    }
     out.edgePts = changed;
+    const draw = n.edgeDraw, wasDraw = posted.net!.draw;
+    if (draw === wasDraw) {
+      delete out.edgeDraw;
+    } else {
+      const cloneDraw = (d: DrawnEdge): DrawnEdge => ({ rails: d.rails.map((p) => p.slice()), order: d.order.slice(), lane: typeof d.lane === "number" ? d.lane : d.lane.slice() });
+      const changedDraw = new Map<number, DrawnEdge>(), goneDraw = new Set<number>();
+      if (!draw) {
+        for (const id of wasDraw!.keys()) goneDraw.add(id);
+      } else if (!wasDraw) {
+        for (const [id, d] of draw) changedDraw.set(id, cloneDraw(d));
+      } else {
+        const namedDraw = drawSetSince(draw, wasDraw);
+        if (namedDraw) {
+          for (const id of namedDraw) {
+            const d = draw.get(id);
+            if (d) { if (wasDraw.get(id) !== d && !changedDraw.has(id)) changedDraw.set(id, cloneDraw(d)); }
+            else if (wasDraw.has(id)) goneDraw.add(id);
+          }
+        } else {
+          for (const [id, d] of draw) if (wasDraw.get(id) !== d) changedDraw.set(id, cloneDraw(d));
+          for (const id of wasDraw.keys()) if (!draw.has(id)) goneDraw.add(id);
+        }
+      }
+      if (changedDraw.size) out.edgeDraw = changedDraw; else delete out.edgeDraw;
+      if (goneDraw.size) patch.edgeDrawGone = [...goneDraw];
+    }
     out.patch = patch;
   }
-  posted.net = { serial: n.serial!, anchor: anchorNow, pts };
+  // T-5837: now that `wasDraw` has been diffed, fold `n.edgeDraw`'s O(|dirty|) delta into its base Map
+  if (n.edgeDraw instanceof DrawMap) n.edgeDraw.commit();
+  posted.net = { serial: n.serial!, anchor: anchorNow, pts, draw: n.edgeDraw };
+  if (postCfg.patchMode === "check") checkPosted(n, out);
   return out;
 }
 
-/** T-1170's check (`?patch=shiftcheck`): a build from pieces moved to a new anchor against one from
- * scratch: the same segments, positions near the anchor and distances along within a few
- * centimetres (logged), anything else an error. */
-export function checkShift(n: NetworkBuffers, full: NetworkBuffers) {
-  /** the most off anywhere, within 100 km or so of the anchor, and along strokes (`dist`) */
-  let most = 0, near = 0, along = 0;
+/** `?patch=check` (T-4153 stage 12): each train samples' table as the page holds it, the copy last sent, against the
+ * network's own, which its build writes in place */
+const pageHas = new Map<string, ArrayBufferView>();
+function checkPosted(n: NetworkBuffers, out: NetworkBuffers) {
   const bad: string[] = [];
-  for (const kind of ["track", "lines"] as const) {
-    const a = strokesOfPieces(kind, n.strokePieces![kind]), b = full[kind];
-    if (a.count !== b.count) { bad.push(`${kind} count`); continue; }
-    for (let i = 0; i < a.seg.length; i++) {
-      const d = Math.abs(a.seg[i] - b.seg[i]);
-      most = Math.max(most, d);
-      if (Math.abs(b.seg[i - (i % 2)]) < 1e5 && Math.abs(b.seg[i - (i % 2) + 1]) < 1e5) near = Math.max(near, d);
-    }
-    for (let i = 0; i < a.dist.length; i++) along = Math.max(along, Math.abs(a.dist[i] - b.dist[i]));
-    for (const f of ["colour", "edge", "level", "flags"] as const) if (!sameBytes(a[f], b[f])) bad.push(`${kind}.${f}`);
+  for (const k of SAMPLE_TABLES) {
+    const v = n[k], sent = out[k];
+    if (sent) pageHas.set(k, sent.slice());
+    else if (v && !sameBytes(pageHas.get(k), v)) bad.push(k);
   }
-  if (!sameBytes(n.stations, full.stations)) bad.push("stations");
-  console.log(`T-1170 check: pieces moved to the new anchor are off by up to ${most.toFixed(4)} local units, ${near.toFixed(4)} near it, distances along by ${along.toFixed(4)}`);
-  if (bad.length || near > 0.2 || along > 0.5) console.error(`T-1170 check: moved pieces differ in ${bad.join(", ") || "position"} (near ${near.toFixed(3)}, along ${along.toFixed(3)})`);
+  if (bad.length) console.error(`T-4153 check: the page keeps ${bad.join(", ")} as last posted, which differ from the network's`);
 }
 
 /** T-1029's check (`?patch=check`): the network built from the cache against one built from scratch. */
@@ -333,14 +385,21 @@ function checkNet(n: NetworkBuffers, full: NetworkBuffers) {
   for (const k of Object.keys(full) as (keyof NetworkBuffers & string)[]) {
     if (k === "serial" || k === "patch" || k === "anchor") continue;
     const a = n[k], b = full[k];
-    // (T-4153: the Traffic table numbers its ribbons and recipes as they came, a build from scratch as the lines use them)
+    // (T-6077: the Traffic table numbers its ribbons as they came, a build from scratch as the lines use them)
     if (k === "corridor") {
-      if (!(a instanceof Float32Array) || !(b instanceof Float32Array) || !sameCorridor(a, b)) bad.push(k);
+      if (!(a instanceof Float32Array) || !(b instanceof Float32Array) || !sameSlotTable(a, b)) bad.push(k);
       continue;
     }
     if (k === "edgePts") {
       const x = a as Map<number, Float32Array>, y = b as Map<number, Float32Array>;
       if (x.size !== y.size || [...x.keys()].join() !== [...y.keys()].join() || [...y].some(([id, p]) => !sameBytes(x.get(id), p))) bad.push(k);
+    } else if (k === "edgeDraw") {
+      const x = a as ReadonlyMap<number, DrawnEdge> | undefined, y = b as ReadonlyMap<number, DrawnEdge> | undefined;
+      const sameDrawn = (u: DrawnEdge | undefined, v: DrawnEdge) =>
+        !!u && u.rails.length === v.rails.length && u.rails.every((p, i) => sameBytes(p, v.rails[i])) &&
+        sameNumbers(u.order, v.order) &&
+        (typeof v.lane === "number" ? u.lane === v.lane : typeof u.lane !== "number" && sameBytes(u.lane, v.lane));
+      if ((x?.size ?? 0) !== (y?.size ?? 0) || (y && [...y].some(([id, d]) => !sameDrawn(x?.get(id), d)))) bad.push(k);
     } else if (b && typeof b === "object" && "seg" in b) for (const f of Object.keys(b)) cmp(`${k}.${f}`, (a as any)?.[f], (b as any)[f]);
     else cmp(k, a, b);
   }
@@ -351,9 +410,11 @@ function checkNet(n: NetworkBuffers, full: NetworkBuffers) {
 /** `?patch=check`: the rows just read against a fresh read of the whole model (T-1382). The fresh
  * read leaves the kept rows alone and its bus rows are the same ones. Pricing a planned line (an ok
  * line not running) runs a trial that moves headway lines a little, so with one the lines are not
- * compared here; checks/t1382-rows.mjs compares them with two models. */
+ * compared here; checks/incremental-state-rows.mjs compares them with two models. */
 export function checkRows(got: { edges: ClockEdge[]; nodes: ClockNode[]; lines: ClockLine[] }, a: TrackApi, ups: Map<number, number>) {
-  const fresh = new StateRows(), full = fresh.read(a, rowEnv, frame, ups);
+  const fresh = new StateRows("check"), full = fresh.read(a, rowEnv, cs.frame, ups);
+  const tracks = stateRows.tracksDiffer(fresh);
+  if (tracks) console.error(`T-6556 check: track records differ from a whole read (${tracks})`);
   const planned = got.lines.some((l) => l.ok && !l.running);
   const keys: ("edges" | "nodes" | "lines")[] = planned ? ["edges", "nodes"] : ["edges", "nodes", "lines"];
   const bad = keys.filter((k) => !sameValue(got[k], full[k]));
@@ -459,40 +520,40 @@ function listsPosted(s: ClockState) {
  * (T-648, T-1029: copying them to the main thread and back into objects was most of a state's time
  * there on a big network). */
 export function postState(s: ClockState, transfer: Transferable[]) {
+  posted.posts++;
   const read = s.rowsRead;
   delete s.rowsRead;
-  if (patchMode === "0" || !posted.edgeIds.length && !posted.nodeIds.length && !posted.lineIds.length) {
+  if (!posted.edgeIds.length && !posted.nodeIds.length && !posted.lineIds.length) {
     rowsDelta(s.edges, posted.edges, posted.edgeIds);
     rowsDelta(s.nodes, posted.nodes, posted.nodeIds);
     rowsDelta(s.lines, posted.lines, posted.lineIds);
     posted.edgeIds = s.edges.map((e) => e.id); posted.nodeIds = s.nodes.map((n) => n.id); posted.lineIds = s.lines.map((l) => l.id);
     posted.read = read === undefined ? undefined : read + 1;
     listsPosted(s);
+    workedState(s, null);
     send({ kind: "state", state: { ...s, ...moneyPost(s.money!), touched: touchedAll() } }, transfer);
     return;
   }
   const t0 = performance.now();
   // T-4291: the rows the reads since the client's last changed, when this state holds the last read's lists; else every row
-  // compared (a state built before a later read, a whole read among them, `?patch=walk`)
-  const since = read !== undefined && read === stateRows.lastRead && posted.read !== undefined && patchMode !== "walk" ? stateRows.log.since(posted.read) : null;
+  // compared (a state built before a later read, a whole read among them)
+  const since = read !== undefined && read === stateRows.lastRead && posted.read !== undefined ? stateRows.log.since(posted.read) : null;
   const [de, dn, dl] = since
     ? [loggedDelta(s.edges, posted.edges, since.ids[0], since.order[0], (id) => stateRows.edgeNow(id)), loggedDelta(s.nodes, posted.nodes, since.ids[1], since.order[1], (id) => stateRows.nodeNow(id)),
       loggedDelta(s.lines, posted.lines, since.ids[2], since.order[2], (id) => stateRows.lineNow(id))]
     : [rowsDelta(s.edges, posted.edges, posted.edgeIds), rowsDelta(s.nodes, posted.nodes, posted.nodeIds), rowsDelta(s.lines, posted.lines, posted.lineIds)];
-  if (patchMode === "check" && since) checkLogged(s, [de, dn, dl]);
+  if (postCfg.patchMode === "check" && since) checkLogged(s, [de, dn, dl]);
   posted.read = read === undefined ? undefined : read + 1;
   if (de.ids) posted.edgeIds = de.ids;
   if (dn.ids) posted.nodeIds = dn.ids;
   if (dl.ids) posted.lineIds = dl.ids;
-  const full = patchMode === "check" ? { edges: s.edges, nodes: s.nodes, lines: s.lines } : undefined;
+  const full = postCfg.patchMode === "check" ? { edges: s.edges, nodes: s.nodes, lines: s.lines } : undefined;
   const touched = touchedOf(s, de, dn, dl);
+  workedState(s, { edges: [...de.rows.map((r) => r.id), ...de.gone], nodes: [...dn.rows.map((r) => r.id), ...dn.gone] });
   const t1 = performance.now(), money = moneyPost(s.money!), t2 = performance.now();
   // T-4149: the post's parts, for the edit's answer
-  timing.pRows = t1 - t0; timing.pMoney = t2 - t1;
+  cs.timing.pRows = t1 - t0; cs.timing.pMoney = t2 - t1;
   const delta = { edges: { ids: de.ids, rows: de.rows }, nodes: { ids: dn.ids, rows: dn.rows }, lines: { ids: dl.ids, rows: dl.rows } };
-  send({ kind: "state", state: { ...s, ...money, edges: [], nodes: [], lines: [], delta, touched, ...(full ? { checkRows: full } : {}) }, ...(import.meta.env.DEV ? { timing: { ...timing } } : {}) }, transfer);
-  timing.pSend = performance.now() - t2;
+  send({ kind: "state", state: { ...s, ...money, edges: [], nodes: [], lines: [], delta, touched, ...(full ? { checkRows: full } : {}) }, ...(import.meta.env.DEV ? { timing: { ...cs.timing } } : {}) }, transfer);
+  cs.timing.pSend = performance.now() - t2;
 }
-export function putDiagramOn(v: typeof diagramOn) { diagramOn = v; }
-export function putDiagramWhole(v: typeof diagramWhole) { diagramWhole = v; }
-export function putPatchMode(v: typeof patchMode) { patchMode = v; }

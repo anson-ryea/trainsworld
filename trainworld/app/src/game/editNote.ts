@@ -134,6 +134,7 @@ function figuresOf(w: WorldView, d: DayDemand | null, kind: number, inc: Income,
     const lm = inc.lines.get(l.id);
     if (lm) lm.perHour.forEach((v, p) => { fares += v * PERIOD_HOURS[p] * 1e6; });
     if (st.status === "running") run = lineRunningADay(l, st, m);
+    // T-5001: a line on both pairs already carries its whole upkeep
     lines.set(l.id, { riders: r, money: fares - run - st.upkeep });
   }
   const coarse = new Map<string, boolean>(), rough = roughZones.peek();

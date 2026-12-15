@@ -34,6 +34,8 @@ import { queryClock } from "../workers/clockClient";
 import { setGrabbing } from "./nodeDrag";
 import type { Overlay } from "./overlay";
 import { LONG_PRESS_MS, TOUCH_HANDLE_PX, TOUCH_SLOP_PX, touchInput, type TouchCtl } from "./touch";
+import { doubleClick } from "./toolParts";
+import type { DrawTool } from "./drawTool";
 
 type Pt = { x: number; y: number };
 
@@ -53,7 +55,7 @@ const SQUARE_RAD = (1 * Math.PI) / 180;
 
 interface Quote { key: string; m2: number; price: number; members: number; built: number; issues: string[] }
 
-export class BuildingDraw {
+export class BuildingDraw implements DrawTool {
   private pts: Pt[] = [];
   private closed = false;
   /** the building being reshaped, and its outline when the tool began */
@@ -267,7 +269,7 @@ export class BuildingDraw {
 
   click(e: MapMouseEvent) {
     if (this.busy || this.dragEnded || this.closed) return;
-    if (e.originalEvent.detail >= 2) {
+    if (doubleClick(e.originalEvent)) {
       // the first click of the two placed a corner already
       if (this.pts.length >= 3) this.close();
       return;
@@ -553,7 +555,8 @@ export class BuildingDraw {
     const f = (v: number) => v.toFixed(1);
     const parts: string[] = [];
     const d = xy.map(([x, y], i) => `${i ? "L" : "M"}${f(x)} ${f(y)}`).join("") + (this.closed ? "Z" : "");
-    const bad = !!this.quote && this.quote.key === this.quoted()?.join() && this.quote.issues.length > 0;
+    const quoted = this.quoted();
+    const bad = !!this.quote && this.quote.issues.length > 0 && (this.quote.key === quoted?.join() || !!quoted);
     const edge = bad ? "var(--bad, #d33)" : ink;
     if (this.closed && xy.length >= 3) parts.push(`<path d="${d}" style="fill:#f9f7f3;fill-opacity:.3;stroke:${edge};stroke-width:2px;stroke-linejoin:round"/>`);
     else if (xy.length) {
@@ -604,7 +607,7 @@ export class BuildingDraw {
     else if (u.kind === "mid") rows.push(row(t("buildingDraw.addCorner")));
     else if (u.kind === "first") rows.push(row(t("buildingDraw.clickClose")));
     const q = this.quote, c = this.quoted();
-    if (q && c && q.key === c.join() && !this.drag) {
+    if (q && c && (q.key === c.join() || q.issues.length > 0) && !this.drag) {
       if (q.issues.length) rows.push(...q.issues.map((k) => row(describeIssue(k).replace(/\.$/, ""), true)));
       else {
         rows.push(row(area(q.m2)));

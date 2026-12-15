@@ -10,32 +10,37 @@
 // T-4126: before anything reads storage
 import "./game/trackStorage";
 import "./ui/style.css";
+import "./ui/style-inspector.css";
+import "./ui/style-main.css";
+import "./ui/style-screens.css";
 import "./ui/zenmaru.css";
 // each language's font faces (T-2636); here, not in i18n/index.ts, which the workers import and where CSS injection throws
 import "./i18n/huninn.css";
 import "./i18n/hanziround.css";
 import { computed, effect } from "@preact/signals";
-import { h, render } from "preact";
+import { Fragment, h, render } from "preact";
 import { clock, startClock } from "./game/clock";
 import { getWorldFrame, HOME_CITY } from "./game/cities";
 import { ZONE_LOAD_ZOOM } from "./game/zones";
 import { packToLngLat, lngLatToPack } from "./game/coords";
-import { ask, buildLevel, display, isBuildTool, mapShade, selection, selectMode, shade, snapRealTram, snapRoads, snapStreets, stopEditing, tab, tool, tramTrack, VIDEO } from "./game/ui";
+import { ask, buildLevel, display, stopRowAdd, isBuildTool, loopTap, mapShade, offeredLevel, selection, selectMode, shade, snapRealTram, snapRoads, snapStreets, stopEditing, tab, tool, tramTrack, viaTap, VIDEO } from "./game/ui";
 import { groupHover, lineGroups } from "./game/lineGroups";
 import { complexOf, dotGroups, inComplexView, openAlone, singleStation } from "./game/complexView";
 import { hot, onHot } from "./map/hovered";
-import { cancelLink, linkPicked, linking } from "./game/links";
-import { ACTION_KEYS, DEMAND_KEY, levelOfKeyCode, pickTool, TAB_KEYS, TOOL_KEYS, TRIP_KEY } from "./ui/toolKeys";
+import { cancelLink, linkHolds, linkPicked, linkTarget, linking } from "./game/links";
+import { ACTION_KEYS, DEMAND_KEY, levelBumpOfKeyCode, levelOfKeyCode, pickTool, TAB_KEYS, TOOL_KEYS, MAP_KEYS } from "./ui/toolKeys";
 import { addAllPassedSelected, constructBlueprints, newLineKey, toggleEditStopsSelected } from "./game/lineActions";
 import { hideUiKey } from "./ui/hideUi";
 import { helpKey } from "./ui/HelpPanel";
-import { followCapsLock, keyIsTheirs, releaseSelectsAfterMousePick } from "./ui/keys";
-import { stationsById, world } from "./game/world";
+import { followCapsLock, keyIsTheirs, releaseSelectsAfterMousePick } from "./game/keys";
+import { noticeLog, stationsById, world } from "./game/world";
 import { aheadMapMoved } from "./map/aheadShow"; // T-4145: draws the edits waiting to show (game/pending.ts)
 import { pendingNetIn, pendingTaken } from "./game/pending";
 import { drawnEdgesOf } from "./map/lineAhead";
-import type { NetworkBuffers } from "./map/network";
-import { hiddenLevels, hiddenLines, hideBlueprints, hideBlueprintsView, hideBuses, levelBits } from "./game/lineVisibility";
+import type { NetworkBuffers } from "./map/networkTypes";
+import { buildMovePlanDraw } from "./map/movePlan";
+import { hiddenLevels, hiddenLines, hiddenModes, hideBlueprints, hideBlueprintsView, levelBits, modeBits, stationModes, trackModes } from "./game/lineVisibility";
+import { modeOf } from "./game/vehicle";
 import { setBlueprintsHidden, setHidden } from "./map/visibility";
 import { removeThing, setTrackHider } from "./game/remove";
 import { redo, undo } from "./game/fareUndo";
@@ -45,7 +50,7 @@ import { lineRunFactor } from "./game/regionMoney";
 import { stretchMoney } from "./game/stretchMoney";
 import { faresOf } from "./game/fareCurve";
 import { live } from "./map/live";
-import { setBasemapLabels, setBasemapShade, setSatellite, setBusRoadHint, setHillshade, setRailRoadHint, setTramRoadHint, townChanged } from "./map/basemap";
+import { setBasemapLabels, setBasemapLanguage, setBasemapShade, setSatellite, setBusRoadHint, setHillshade, setRailRoadHint, setTramRoadHint, townChanged } from "./map/basemap";
 import { townVersion } from "./map/townArea";
 import { createMap } from "./map/mapView";
 import { startRealNetwork } from "./map/realNetwork";
@@ -56,22 +61,22 @@ import { startRealmOverlay } from "./map/realmOverlay";
 import { openedZones } from "./game/openedZones";
 import { startZoneFocus } from "./map/zoneFocus";
 import { StationLabels } from "./map/stationLabels";
-import { stationIndexOf, tripAt } from "./map/network";
+import { phaseAt, profileV, stationIndexOf, tripAt } from "./map/networkEval";
 import { cityOverview } from "./map/intercityView";
 import { Overlay } from "./map/overlay";
-import { carryGrids, pick } from "./map/pick";
+import { badgeAt, carryGrids, pick } from "./map/pick";
+import { directionClick, directionTargetAt } from "./map/directionClicks";
 import { floorAt } from "./map/buildingFloors";
 import { carryEdgeGrid } from "./map/snapIndex";
 import { timed } from "./game/stepTimes";
-import { clickNetIn, clickPatched, clickWorld, patchClickNet } from "./map/clickMap";
+import { clickNetIn, clickPatched, patchClickNet } from "./map/clickMap";
 import { NetworkRenderer } from "./map/renderer";
 import { followTrain } from "./map/trainFollow";
 import { rebaseFollow, startFollow } from "./map/cameraFollow";
-import { makeSynth } from "./map/synth";
 import { Tools } from "./map/tools";
 import { busDraft } from "./map/busDraw";
 import { ferryDraft } from "./map/ferryDraw";
-import { touchInput, watchInput } from "./map/touch";
+import { consumeHandledTap, touchInput, watchInput } from "./map/touch";
 import { TouchBar } from "./ui/TouchBar";
 import { StopMarkers } from "./map/stopMarkers";
 import { BusStopMarkers } from "./map/busStops";
@@ -79,24 +84,29 @@ import { busPlaceOf } from "./game/busLinks";
 import { EdgeEditor } from "./map/edgeEdit";
 import { BlueprintBox } from "./map/blueprintBox";
 import { FareZoneTool } from "./map/fareZoneTool";
-import { bpPicked, clearBpPicked, dropPicked, levelPicked, pickedState, removePicked, selectPicked } from "./game/blueprintPick";
+import { bpPicked, clearBpPicked, dropPicked, levelPicked, oneAsked, onlyOneKind, pickedState, pickedTracks, removePicked, selectPicked } from "./game/blueprintPick";
+import { clickTracks, narrowsAt } from "./map/trackPick";
 import { NodeDrag } from "./map/nodeDrag";
 import { EndMarkers } from "./map/endMarkers";
 import { JoinButtons } from "./map/joinButtons";
 import { hoverAbove } from "./map/demandHover";
 import { CapacityMarkers } from "./map/capacityMarkers";
 import { ReversalMarks } from "./map/reversalMarks";
+import { RouteMarks } from "./map/routeMarks";
+import { startRouteFaults } from "./game/routeFaults";
 import { lineSizeAt, startTrackHover } from "./map/trackHover";
 import { startTerrainTint } from "./map/terrainTint";
 import { startRestList } from "./map/hoverRest";
 import { startOverChrome } from "./map/overChrome";
 import { startStationLife } from "./map/stationLife";
 import { soundLog, startBuildSounds } from "./map/buildSound";
+import { startLegacyRetry } from "./game/legacyRetry";
 import { openings, startOpeningDay } from "./game/openingDay";
 import { startLineFigures } from "./game/lineFigures";
 import { startEditNote } from "./game/editNote";
+import { startBorderMults } from "./game/borderMults";
 import { perfOff } from "./perfFlags";
-import type { Selection } from "./game/types";
+import { fifths, type Selection } from "./game/types";
 import { anchor, kAtY, toLngLat, toLocal } from "./map/geo";
 import { Debug, perfText } from "./ui/Debug";
 import { Dock } from "./ui/Dock";
@@ -106,6 +116,8 @@ import { NewVersion } from "./ui/NewVersion";
 import { FiguresStopped } from "./ui/FiguresStopped";
 import { figuresPeaks, figuresStopped, watchFigures } from "./game/figuresStopped";
 import { ModelStopped } from "./ui/ModelStopped";
+import { InvariantPill } from "./ui/InvariantPill";
+import { INVARIANTS_ON, invariantBreaks } from "./game/runtimeInvariants";
 import { DeviceNote, deviceNoteApplies } from "./ui/DeviceNote";
 import { RetryNote } from "./ui/RetryNote";
 import { BasemapNote } from "./ui/BasemapNote";
@@ -115,7 +127,7 @@ import { MapSky, TopBar } from "./ui/TopBar";
 import { cycleDemandEnd, MapTopLeft } from "./ui/DemandSelector";
 import { diagramShown, startDiagramView } from "./diagram/view";
 import { BlueprintBar } from "./ui/Blueprint";
-import { MapToolBar } from "./ui/ToolBar";
+import { MapToolBar, ModeAura } from "./ui/ToolBar";
 import { startTroubleList } from "./ui/TroubleList";
 import { startZoomButtons } from "./ui/ZoomButtons";
 import { mountGuide } from "./ui/Guide";
@@ -134,9 +146,9 @@ import { choiceFromUrl, showStartMenu, START_LOGO, worldCover } from "./ui/Start
 import { viewStart } from "./ui/locate";
 import { enterGame, fitAhead, startOpenFit } from "./ui/locate";
 import { realmsAhead } from "./game/realms";
-import { ClockClient, clockWorkerStatus, manageSaveSlot, onNetAhead, onNetworkSnapshot, onSaveRoom, onStationsAhead, retryGround, saveSlotsState, saveThen, setFilesGate } from "./workers/clockClient";
+import { ClockClient, clockWorkerStatus, manageSaveSlot, onNetAhead, onNetworkSnapshot, onSaveRoom, onStationsAhead, retryGround, saveSlotsState, saveThen, setFilesGate, stayInSlot } from "./workers/clockClient";
 import { warmWorkerFiles, workerFilesIn } from "./workers/workerWarm";
-import { t } from "./i18n";
+import { language, t } from "./i18n";
 import { demandStuckSince, netAhead, retryPackDownloads, saveRoom, startDemand, stationsAhead, submitNetwork } from "./workers/demandClient";
 import { startDemandViews, viewStats } from "./map/demandViews";
 import { startTripView } from "./map/tripView";
@@ -154,12 +166,7 @@ const STOP_EDIT_DIM = 0.3;
 const SELECT_DIM = 0.55;
 
 const params = new URLSearchParams(location.search);
-const num = (k: string, d: number) => {
-  const v = Number(params.get(k));
-  return Number.isFinite(v) && v > 0 ? v : d;
-};
 const DEBUG = params.get("debug") === "1";
-const SYNTH = params.get("synth") === "1";
 
 // T-210: the game's own hover tag for every panel and control, never the browser's
 startTips();
@@ -206,8 +213,7 @@ const startFailed = (err: unknown) => {
 };
 // Demand pool (T-026) first: its downloads and pack opening are the longest part of startup, so
 // they start before the map is set up (T-172). The clock worker's network snapshots go to
-// `submitNetwork` below (workers/demandClient.ts); `?demandTest=1` solves T-005's hand-made
-// network instead.
+// `submitNetwork` below (workers/demandClient.ts).
 // T-4725: the pool starts once the worker files are in the browser's cache (workers/workerWarm.ts), so a slow line
 // is not made slower by workers asking for them again; the clock worker's start reads the same outcome and reports a
 // failure
@@ -239,29 +245,33 @@ if (!VIDEO) {
 const demandSelectorRoot = document.createElement("div");
 map.getContainer().appendChild(demandSelectorRoot);
 render(h(MapTopLeft, null), demandSelectorRoot); // the demand buttons and the stations full alert (T-231)
-// T-2657: demand stopped for good: the notice at the top centre; Reload writes the autosave first
-const demandStoppedRoot = document.createElement("div");
-map.getContainer().appendChild(demandStoppedRoot);
 // the notices below can fire before the clock client exists (the graphics lost while the game loads): nothing to save then
 let earlyClient: ClockClient | null = null;
 const saveGame = () => earlyClient ? earlyClient.saveBeforeReload() : Promise.resolve();
 // T-4408: through the slot switch's own save, which waits for the write and says if it failed
-retryLoadsInPage(() => new Promise<void>((done, fail) => (earlyClient ? saveThen(done, fail) : done()))); // T-3933: a load the page sees run out of memory opens again with fewer workers
-render(h(DemandStopped, { save: saveGame }), demandStoppedRoot);
+retryLoadsInPage(() => new Promise<void>((done, fail) => (earlyClient ? saveThen(done, fail) : done())), stayInSlot); // T-3933: a load the page sees run out of memory opens again with fewer workers
 // T-3582: the browser refused the page graphics mid-game: the game is saved before the player restarts the browser
 onGraphicsGone(() => { void saveGame(); });
-// T-2962: a file of this tab gone from the server after a publish: a notice with Reload, which saves first
-const newVersionRoot = document.createElement("div");
-map.getContainer().appendChild(newVersionRoot);
-render(h(NewVersion, { save: saveGame }), newVersionRoot);
-// T-3314: the clock worker or the demand pool has gone quiet for minutes: a notice with Reload
-const figuresStoppedRoot = document.createElement("div");
-map.getContainer().appendChild(figuresStoppedRoot);
-render(h(FiguresStopped, { save: saveGame }), figuresStoppedRoot);
-// T-4109: the track model stopped: a notice with Reload
-const modelStoppedRoot = document.createElement("div");
-map.getContainer().appendChild(modelStoppedRoot);
-render(h(ModelStopped, null), modelStoppedRoot);
+// T-5512: single top-centre stack so tool bars, selection bar, and error notices (T-2657, T-2962, T-3314, T-4109) never overlap
+const topCenterRoot = document.createElement("div");
+topCenterRoot.className = "map-top-center";
+map.getContainer().appendChild(topCenterRoot);
+render(h(Fragment, null,
+  h(MapToolBar, null),
+  h(BlueprintBar, null),
+  h("div", { class: "map-top-notices" },
+    h(DemandStopped, { save: saveGame }),
+    h(NewVersion, { save: saveGame }),
+    h(FiguresStopped, { save: saveGame }),
+    h(ModelStopped, null),
+  ),
+), topCenterRoot);
+// T-5477: a runtime invariant of the track model broken (dev builds and 8800 only)
+if (INVARIANTS_ON) {
+  const invariantRoot = document.createElement("div");
+  map.getContainer().appendChild(invariantRoot);
+  render(h(InvariantPill, null), invariantRoot);
+}
 // T-2802, T-2839: a phone has no trips between cities, and a device reporting 4 GB or less may not run well; said once per game load
 if (deviceNoteApplies()) {
   const noMarketRoot = document.createElement("div");
@@ -284,12 +294,9 @@ if (lastDied) {
   map.getContainer().appendChild(retryRoot);
   render(h(RetryNote, null), retryRoot);
 }
-const blueprintBarRoot = document.createElement("div");
-map.getContainer().appendChild(blueprintBarRoot);
-render(h(BlueprintBar, null), blueprintBarRoot); // T-353: the Select tool's Disable and Enable at the top centre
-const toolBarRoot = document.createElement("div");
-map.getContainer().appendChild(toolBarRoot);
-render(h(MapToolBar, null), toolBarRoot); // T-2282, T-2284: the track and station bars in its place, and the mode's aura
+const modeAuraRoot = document.createElement("div");
+map.getContainer().appendChild(modeAuraRoot);
+render(h(ModeAura, null), modeAuraRoot); // T-2284: the mode's aura round the whole map
 const skyRoot = document.createElement("div");
 map.getContainer().appendChild(skyRoot);
 render(h(MapSky, null), skyRoot); // T-1868: the day and night picture at the map's top right
@@ -299,11 +306,13 @@ mountGuide(map.getContainer()); // T-1822: the Getting started card under the da
 mountKeepDot(); // T-1832: counts the hour of play before the yellow dot by the search glass shows
 const renderer = new NetworkRenderer();
 renderer.checkPatch = params.get("patch") === "check"; // T-1029
-// T-2763: whether a line is drawn over track the player removes
+// T-2763: whether a line is drawn over track the player removes; fail closed when renderer.net.lines may miss an edge
+// (patched edges or broken lines with waypoints).
 setTrackHider({
   onLine: (edge) => {
-    // T-4214: track patched in since the network drawn (no line moved under a patch: the world's rows say it)
-    if (clickPatched(edge)) return !!clickWorld()?.edges.find((e) => e.id === edge)?.lines.length;
+    if (clickPatched(edge)) return true;
+    const w = world.peek();
+    if (!w || w.save.lines.some((l) => { const st = w.lineStats[l.id]; return !st?.bus && st?.status === "broken"; })) return true;
     const l = renderer.net?.lines;
     if (!l) return true;
     for (let i = 0; i < l.count; i++) if (l.edge[i] === edge) return true;
@@ -323,19 +332,21 @@ const overlay = new Overlay(map, renderer, () => {
   const hovered = groupHover.peek();
   // T-1812: a selected group draws all its lines selected, until the pointer is on one of its columns
   const groupLines = sel?.kind === "group" && hovered === null ? (lineGroups(world.peek()?.save.lines ?? []).get(sel.group) ?? []).map((l) => l.num) : undefined;
+  // T-5735, T-5748: plain selecting's pick is the selected track (blueprintPick.ts): every piece of it drawn selected, one
+  // narrowed to one track where requested (blueprintBox `refreshHighlight`)
+  const pick = bpPicked.peek();
+  const selEdges = tool.peek() === "select" ? pick.edges : sel?.kind === "track" && !pick.edges.includes(sel.edge) ? [sel.edge] : [];
   return {
     showTrains: d.trains,
     showStations: d.stations || tool.peek() === "station", // T-3625: the station tool shows what it places
-    byLevel: d.trackColour === "height",
-    bySpeed: d.trackColour === "speed",
-    byProfit: d.trackColour === "profit",
+    paint: d.trackColour === "height" ? "level" : d.trackColour === "speed" || d.trackColour === "profit" || d.trackColour === "direction" ? d.trackColour : undefined,
     selLine: hovered ?? (sel?.kind === "line" || sel?.kind === "train" ? Number(sel.line) : -1),
     selLines: groupLines,
     selTrain: sel?.kind === "train" ? sel : null, // T-242: drawn over the others with a halo
     // T-233: the other lines recede while stops are edited, and past the group view's hovered line (T-1791);
-    // T-1812: a little for a selected line or group
-    dimOthers: stopEditing.peek() || hovered !== null ? STOP_EDIT_DIM : sel?.kind === "line" || groupLines?.length ? SELECT_DIM : 1,
-    selEdge: sel?.kind === "track" ? sel.edge : -1,
+    // T-1812: a little for a selected line or group, T-5735: or track
+    dimOthers: stopEditing.peek() || hovered !== null ? STOP_EDIT_DIM : sel?.kind === "line" || selEdges.length || groupLines?.length ? SELECT_DIM : 1,
+    selEdges,
     selStation: sel?.kind === "station" && n ? stationIndexOf(n, sel.station) : -1,
     // complex view: every member's box drawn selected (T-163)
     selStations: [
@@ -344,15 +355,19 @@ const overlay = new Overlay(map, renderer, () => {
       ...(n ? bpPicked.value.stations.map((id) => stationIndexOf(n, String(id))) : []),
     ],
     flatMarks: d.flatMarks,
+    allFlatMarks: tool.peek() === "track",
+    showOneWayTrack: d.trackColour === "direction" || tool.peek() === "track" || tool.peek() === "station" || tool.peek() === "delete" || stopEditing.peek(),
     rampMarks: d.rampMarks,
     groups: dotGroups.peek(), // zoomed out, the stations the distance rule groups are one dot (T-217, T-225)
     hotLine: hot().line,
-    hotEdge: hot().edge,
+    // The hover lights a whole piece, so not while a click would take one track of it
+    hotEdge: oneAsked(false) ? -1 : hot().edge,
     hotStations: n ? hot().stations.map((id) => stationIndexOf(n, id)) : [],
     hotBuses: hot().buses,
     // T-3890: the hovered stop's place, and the selected stop's
     hotStops: [...hot().stops, ...(sel?.kind === "busStop" && world.peek() ? busPlaceOf(world.peek()!, Number(sel.stop))?.stops.map((s) => s.id) ?? [] : [])],
     lineScale: d.lineWidth, // T-1248
+    dotScale: d.stationDotSize, // T-4850
   };
 });
 onHot(() => overlay.invalidate()); // T-730: what the pointer is on lightens
@@ -366,7 +381,7 @@ effect(() => {
 // T-2420: the Profit view's colours, worked out only while it is shown
 effect(() => {
   const sm = display.value.trackColour === "profit" ? stretchMoney.value : null;
-  renderer.setProfit(sm?.ratio ?? null);
+  renderer.setProfit(sm ? { ratio: sm.ratio, edgeN: sm.edgeN } : null);
   renderer.buses.setProfit(sm?.buses ?? null); // T-2452
   overlay.invalidate();
 });
@@ -397,82 +412,78 @@ if (urlChoice) {
 }
 startSaveSafety();
 startDiagramView(client, document.getElementById("map")!); // T-2160
-if (SYNTH) {
-  const s = makeSynth(Math.round(num("lines", 500)), Math.round(num("trains", 10000)));
-  renderer.setNetwork(s);
-  renderer.onEpoch = (e) => renderer.setTrips(e, 0, s.trips);
-} else {
-  // Demand views (T-084): network layers, the commuter dot map, a station's riders.
-  const views = startDemandViews(overlay, map);
-  demandClick = views.click;
-  demandHover = views.hover;
-  let trackSoon = false;
-  // T-4214: an edit's edges laid on the network the tools pick on, when it is drawn at the patch's anchor
-  client.onPatch = (set, gone, order, at) => {
-    const n = renderer.net;
-    if (!n || (n.anchor?.version ?? 0) !== at) return false;
-    patchClickNet(n, order, set, gone);
-    // (stage E: what is drawn ahead from that map, once the patch's rows are laid too)
-    queueMicrotask(aheadMapMoved);
-    return true;
-  };
-  client.onState = (s) => {
-    const put = () => {
-      // a train count: the same buffers with the new run profiles (T-229)
-      if (s.service && renderer.net) renderer.setService(s.render.phases, s.render.meta, s.touched);
-      else if (s.net) {
-        const was = renderer.net;
-        // T-4145: what is drawn ahead of the edits this network holds goes with it (built once, by setNetwork)
-        const held = pendingTaken(client.orderOf(s), { net: true });
-        renderer.setNetwork(s.net, s.touched); // built in the worker (T-063)
-        if (import.meta.env.DEV) timed("dev.checkHeld", () => checkHeld(s.net!, held));
-        renderer.netVersion = s.version;
-        timed("net.grids", () => { carryGrids(was, s.net!, renderer.checkPatch); carryEdgeGrid(was, s.net!, renderer.checkPatch); }); // T-1030
-        // T-4214: the patches of the edits it holds go from the map the tools pick on, later ones are laid on it again
-        timed("net.clickNetIn", () => clickNetIn(s.net!, client.orderOf(s)));
-        aheadMapMoved();
-        // T-4214: the map clicks pick on holds these edits now (a click waiting for them goes, map/toolWait.ts)
-        pendingNetIn(client.orderOf(s));
-        // T-1047; T-1021: a task of its own right after, so a big network's first state is two tasks
-        if (!trackSoon) { trackSoon = true; setTimeout(() => { trackSoon = false; followTrack(renderer.net, world.peek()); }, 0); }
-        // the placers that follow the network (the select tool's squares) run on map frames, which a paused game has none of (T-1537)
-        map.triggerRepaint();
-      }
-      views.networkChanged();
-      blueprintBox.refreshHighlight();
-      overlay.invalidate();
-    };
-    // T-1071: a train count is drawn from the moment it takes effect, with its own trips
-    if (s.effectiveAt !== undefined) {
-      renderer.stage(s.version, s.effectiveAt, put, !!s.loadsFollow);
-      overlay.invalidate();
-    } else {
-      renderer.flushStaged();
-      put();
+// Demand views (T-084): network layers, the commuter dot map, a station's riders.
+const views = startDemandViews(overlay, map);
+demandClick = views.click;
+demandHover = views.hover;
+let trackSoon = false;
+// T-4214: an edit's edges laid on the network the tools pick on, when it is drawn at the patch's anchor
+client.onPatch = (set, gone, order, at, draw) => {
+  const n = renderer.net;
+  if (!n || (n.anchor?.version ?? 0) !== at) return false;
+  patchClickNet(n, order, set, gone, draw);
+  // (stage E: what is drawn ahead from that map, once the patch's rows are laid too)
+  queueMicrotask(aheadMapMoved);
+  return true;
+};
+client.onState = (s) => {
+  const put = () => {
+    // a train count: the same buffers with the new run profiles (T-229)
+    if (s.service && renderer.net) renderer.setService(s.render.phases, s.render.meta, s.touched);
+    else if (s.net) {
+      const was = renderer.net;
+      // T-4145: what is drawn ahead of the edits this network holds goes with it (built once, by setNetwork)
+      const held = pendingTaken(client.orderOf(s), { net: true });
+      renderer.setNetwork(s.net, s.touched); // built in the worker (T-063)
+      if (import.meta.env.DEV) timed("dev.checkHeld", () => checkHeld(s.net!, held));
+      renderer.netVersion = s.version;
+      timed("net.grids", () => { carryGrids(was, s.net!, renderer.checkPatch); carryEdgeGrid(was, s.net!, renderer.checkPatch); }); // T-1030
+      // T-4214: the patches of the edits it holds go from the map the tools pick on, later ones are laid on it again
+      timed("net.clickNetIn", () => clickNetIn(s.net!, client.orderOf(s)));
+      aheadMapMoved();
+      // T-4214: the map clicks pick on holds these edits now (a click waiting for them goes, map/toolWait.ts)
+      pendingNetIn(client.orderOf(s));
+      // T-1047; T-1021: a task of its own right after, so a big network's first state is two tasks
+      if (!trackSoon) { trackSoon = true; setTimeout(() => { trackSoon = false; followTrack(renderer.net, world.peek()); }, 0); }
+      // the placers that follow the network (the select tool's squares) run on map frames, which a paused game has none of (T-1537)
+      map.triggerRepaint();
     }
-  };
-  if (DEBUG) (window as any).twViews = { stats: viewStats, overlay: views.overlay, hover: views.hover, click: views.click };
-  client.onTrips = (epoch, version, trips, board, ends, nexts, bays) => {
-    renderer.setTrips(epoch, version, trips, board, ends, nexts, bays);
+    views.networkChanged();
+    const mp = buildMovePlanDraw(world.peek(), renderer.net);
+    renderer.setMovePlan(mp?.strokes ?? null, mp?.stations ?? null, mp?.stationIds ?? []);
+    blueprintBox.refreshHighlight();
     overlay.invalidate();
   };
-  renderer.onEpoch = (e) => client.setEpoch(e);
-  // The draw anchor follows the view (T-307, map/geo.ts): asked for when a move ends far from it;
-  // once the network drawn at the new one is in, a MapLibre frame moves everything placed on it
-  // (names, tags, the trip view) with the same camera.
-  const bounds = () => { const b = map.getBounds(); client.followBounds(b.getWest(), b.getSouth(), b.getEast(), b.getNorth()); };
-  map.on("moveend", () => {
-    const c = map.getCenter();
-    client.followView(c.lng, c.lat, map.getZoom());
-    // T-871: zoomed out, water masks are left to the edits that need them
-    if (map.getZoom() > ZONE_LOAD_ZOOM) bounds();
-  });
-  bounds();
-  client.onAnchor = () => {
-    map.triggerRepaint();
+  // T-1071: a train count is drawn from the moment it takes effect, with its own trips
+  if (s.effectiveAt !== undefined) {
+    renderer.stage(s.version, s.effectiveAt, put, !!s.loadsFollow);
     overlay.invalidate();
-  };
-}
+  } else {
+    renderer.flushStaged();
+    put();
+  }
+};
+if (DEBUG) (window as any).twViews = { stats: viewStats, overlay: views.overlay, hover: views.hover, click: views.click };
+client.onTrips = (epoch, version, trips, board, ends, nexts, bays) => {
+  renderer.setTrips(epoch, version, trips, board, ends, nexts, bays);
+  overlay.invalidate();
+};
+renderer.onEpoch = (e) => client.setEpoch(e);
+// The draw anchor follows the view (T-307, map/geo.ts): asked for when a move ends far from it;
+// once the network drawn at the new one is in, a MapLibre frame moves everything placed on it
+// (names, tags, the trip view) with the same camera.
+const bounds = () => { const b = map.getBounds(); client.followBounds(b.getWest(), b.getSouth(), b.getEast(), b.getNorth()); };
+map.on("moveend", () => {
+  const c = map.getCenter();
+  client.followView(c.lng, c.lat, map.getZoom());
+  // T-871: zoomed out, water masks are left to the edits that need them
+  if (map.getZoom() > ZONE_LOAD_ZOOM) bounds();
+});
+bounds();
+client.onAnchor = () => {
+  map.triggerRepaint();
+  overlay.invalidate();
+};
 const tools = new Tools(map, overlay, client);
 // T-1260: on a touch screen a build tool's tap previews, and a control bar by it confirms
 watchInput();
@@ -483,10 +494,12 @@ const blueprintBox = new BlueprintBox(map, overlay, client);
 const fareZoneTool = new FareZoneTool(map, overlay);
 live.tools = tools;
 // Stop editing (T-233): a toggle marker on every station; the page class hides the demand views
-tools.stops = new StopMarkers(map, overlay, (station, oneWay) => tools.toggleStop(station, oneWay), (station, tier) => tools.loopStop(station, tier));
+tools.stops = new StopMarkers(map, overlay, (station, oneWay) => tools.toggleStop(station, oneWay), (station, tier) => tools.loopStop(station, tier), (station, side, place) => tools.platformStop(station, side, place), (index) => tools.dropVia(index), (px, py) => tools.viaTrack(px, py), (at) => tools.addVia(at), (index, at) => tools.moveVia(index, at));
 tools.busStops = new BusStopMarkers(map, overlay);
 // T-797: a large icon over every station where a line reverses partway
-if (!SYNTH) new ReversalMarks(map, overlay);
+new ReversalMarks(map, overlay);
+startRouteFaults();
+const routeMarks = tools.routeMarks = new RouteMarks(tools);
 // The trip explorer (T-195): its clicks, its query and its drawing over the demand views.
 const tripTool = startTripView(map, overlay);
 // Reshaping a selected stretch of blueprint track (T-064).
@@ -513,8 +526,8 @@ const prevAbove = hoverAbove.at;
 const buildAbove = (x: number, y: number) => isBuildTool(tool.peek()) && (tools.tagShown || !!pick(overlay, x, y, display.peek().trains));
 // T-1515 (Anita): with the select tool a line, bus line, station or train within its own reach is
 // picked over a demand bubble drawn above it, for clicks and hovers alike; a bubble keeps its wider
-// reach (MIN_PICK_PX, bubblePad) only where none of those is near
-const NET_FIRST = new Set(["line", "station", "train", "busStop"]);
+// reach (MIN_PICK_PX, bubblePad) only where none of those is near; so is a badge, a bus stop or a junction's mark (T-6167)
+const NET_FIRST = new Set(["line", "station", "train"]);
 let netFirstAt = { x: NaN, y: NaN, t: 0, hit: false };
 const netFirst = (x: number, y: number) => {
   if (tool.peek() !== "select" || linking.peek() !== null) return false;
@@ -523,33 +536,41 @@ const netFirst = (x: number, y: number) => {
   // a pointer move asks this several times (the tag, the cursor, the track tag): one pick serves them
   const t = performance.now();
   if (netFirstAt.x === x && netFirstAt.y === y && t - netFirstAt.t < 8) return netFirstAt.hit;
-  const hit = NET_FIRST.has(pick(overlay, x, y, display.peek().trains && !onMark(x, y))?.kind ?? "");
+  const hit = NET_FIRST.has(pick(overlay, x, y, display.peek().trains && !onMark(x, y))?.kind ?? "") || !!badgeAt(overlay, x, y);
   netFirstAt = { x, y, t, hit };
   return hit;
 };
-hoverAbove.at = (x, y) => onMark(x, y) || buildAbove(x, y) || netFirst(x, y) || !!prevAbove?.(x, y);
+hoverAbove.at = (x, y) => onMark(x, y) || !!routeMarks.hoverAt(x, y) || buildAbove(x, y) || netFirst(x, y) || !!prevAbove?.(x, y);
 effect(() => {
   document.documentElement.classList.toggle("building", isBuildTool(tool.value));
 });
 const demandOnTop = (x: number, y: number, add: boolean) => (onMark(x, y) || netFirst(x, y) ? undefined : demandClick?.(x, y, add));
 
-// T-3420: the lines and levels the player hid; a hidden line's twin with it (T-3333)
+// T-3420: the lines, levels and kinds (T-4400) the player hid (quad share trains and strokes hide with their parent line)
 /** Settings' Show blueprints, as it stands in the game in hand: a viewed community network has its own (T-4002) */
 const blueprintsOff = computed(() => (saveSlotsState.value.viewing ? hideBlueprintsView : hideBlueprints).value);
 const hiddenNums = computed(() => {
-  const ids = hiddenLines.value, w = world.value, out = new Set<number>();
+  const ids = hiddenLines.value, w = world.value, modes = hiddenModes.value, out = new Set<number>();
   for (const id of ids) out.add(Number(id));
-  if (hideBuses.value && w) for (const l of w.save.lines) if (w.lineStats[l.id]?.bus) out.add(l.num);
+  if (modes.size && w) for (const l of w.save.lines) { const st = w.lineStats[l.id]; if (st && modes.has(modeOf(st))) out.add(l.num); }
   // a planned bus line is a blueprint too; hidden as a bus line is, so the picks pass over it
   if (blueprintsOff.value && w) for (const l of w.save.lines) { const st = w.lineStats[l.id]; if (st?.bus && st.status === "planned") out.add(l.num); }
-  if (w && ids.size) for (const [twin, of] of w.twins) if (ids.has(of)) out.add(Number(twin));
   return out;
 });
 effect(() => {
   const w = world.value;
-  // (T-4150 stage 2: the stations by id only once a hidden level asks)
-  const changed = setHidden(hiddenNums.value, levelBits(hiddenLevels.value), (id) => (w ? stationsById(w).get(id)?.level : undefined), (id) => w?.nodes.get(id)?.level);
-  if (changed) overlay.invalidate();
+  // (T-4150 stage 2: the stations by id only once a hidden level or kind asks)
+  const changed = setHidden(hiddenNums.value, levelBits(hiddenLevels.value), modeBits(hiddenModes.value), {
+    stationLevel: (id) => (w ? stationsById(w).get(id)?.level : undefined),
+    nodeLevel: (id) => w?.nodes.get(id)?.level,
+    stationModes: (id) => (w ? stationModes(w).get(id) ?? 0 : 0),
+    nodeModes: (id) => (w ? trackModes(w).nodes.get(id) ?? 0 : 0),
+    edgeModes: (id) => (w ? trackModes(w).edges.get(id) ?? 0 : 0),
+    stationBuilt: (id) => (w ? stationsById(w).get(id)?.built : undefined),
+    nodeBuiltPorts: (id) => w?.nodes.get(id)?.builtPorts,
+  });
+  // (a MapLibre frame too: the station names, capacity gauges and reversal signs are placed on its frames)
+  if (changed) overlay.invalidate(), map.triggerRepaint();
 });
 // Settings' Show blueprints: every blueprint piece is not drawn or picked (map/visibility.ts)
 effect(() => {
@@ -571,6 +592,7 @@ effect(() => {
   selection.value;
   display.value;
   tool.value; // T-3625: the station tool draws stations while they are hidden
+  stopEditing.value; // T-5264: one-way track chevrons show while editing stops
   overlay.invalidate();
 });
 
@@ -579,16 +601,17 @@ fareZoneTool.nameBoxes = () => labels.shownBoxes();
 const joinButtons = new JoinButtons(map, overlay); // T-4048
 effect(() => {
   const w = world.value;
-  if (w && !SYNTH) labels.set(w);
+  if (w) labels.set(w);
 });
-effect(() => labels.setVisible(display.value.stationNames && display.value.stations && !SYNTH));
+effect(() => labels.setVisible(display.value.stationNames && display.value.stations));
 startOpeningDay(); // T-1434
 startLineFigures(); // T-1665
 startEditNote(); // T-2125
+startBorderMults(); // T-4617
 effect(() => {
   openings.value;
   const w = world.peek();
-  if (w && !SYNTH) labels.set(w);
+  if (w) labels.set(w);
 });
 const capacity = new CapacityMarkers(map.getContainer(), overlay, map);
 joinButtons.nameBoxes = () => [...labels.shownBoxes(), ...capacity.shownBoxes()];
@@ -596,9 +619,9 @@ capacity.demandClick = demandOnTop;
 effect(() => {
   const w = world.value;
   // T-3542: the period's markers
-  if (w && !SYNTH) capacity.set(w, clock.period.value);
+  if (w) capacity.set(w, clock.period.value);
 });
-effect(() => capacity.setVisible(display.value.capacity && !SYNTH));
+effect(() => capacity.setVisible(display.value.capacity));
 // T-819, T-1125: in the traffic view, lines on track at capacity at the level in force, and those whose trains usually run full, get a red outline
 effect(() => {
   const w = world.value, traffic = display.value.trackColour === "traffic" && display.value.fullMarks; // T-1152's switch
@@ -610,14 +633,16 @@ effect(() => {
 startTrackHover(map, overlay);
 startOverChrome(map); // T-4009
 // T-732: resting the pointer lists what else is under it
-if (!SYNTH) startRestList(map, overlay, (x, y) => demandClick?.(x, y, false, true));
+startRestList(map, overlay, (x, y) => demandClick?.(x, y, false, true));
 // T-686: from the platforms' zoom, chimes, pops and faces as trains let riders off and on
-const stationLife = SYNTH ? null : startStationLife(map, overlay, (notes) => client.post({ kind: "lineNotes", notes }));
-if (DEBUG && stationLife) (window as any).twLife = stationLife;
-if (!SYNTH) startBuildSounds(); // T-1282: placing and constructing blueprint
+const stationLife = startStationLife(map, overlay, (notes) => client.post({ kind: "lineNotes", notes }));
+if (DEBUG) (window as any).twLife = stationLife;
+startBuildSounds(); // T-1282: placing and constructing blueprint
+startLegacyRetry();
 map.on("load", () => {
   // T-974: no city names behind the start menu; T-1567: no names at all behind its logo
   effect(() => setBasemapLabels(map, display.value.basemapLabels && !(choosing.value && START_LOGO), choosing.value));
+  effect(() => setBasemapLanguage(map, language.value)); // T-2586
   const contrast = computed(() => display.value.basemapContrast);
   effect(() => { shade.value; setBasemapShade(map, mapShade.value, contrast.value); });
   effect(() => setSatellite(map, display.value.satellite)); // T-3249
@@ -638,8 +663,8 @@ effect(() => {
   map.triggerRepaint();
 });
 
-// A double click never zooms with a mouse: with the select tool it adds a point to track (T-2951,
-// map/edgeEdit.ts), with the track tool it ends a run. A finger's double tap zooms with the select tool.
+// A double click never zooms with a mouse: on track it only picks (never edits, so a pick can't be refused),
+// and with the track tool it ends a run. A finger's double tap zooms with the select tool.
 effect(() => {
   if (tool.value === "select" && touchInput.value) map.doubleClickZoom.enable();
   else map.doubleClickZoom.disable();
@@ -652,37 +677,56 @@ effect(() => {
 
 // ---- picking and tools ----
 map.on("click", (e) => {
+  if (consumeHandledTap()) return;
   if (tool.peek() === "trip") tripTool.click(e); // T-195
   else if (pickingBubbles()) pickBubble(e.point.x, e.point.y, e.originalEvent.shiftKey);
   else if (tool.peek() === "blueprint" || tool.peek() === "fares") return; // their pointer handlers pick (map/blueprintBox.ts, map/fareZoneTool.ts)
   else if (tool.peek() !== "select") touchInput.peek() ? tools.tap(e) : tools.click(e);
-  else selectAt(e.point.x, e.point.y, e.originalEvent.shiftKey);
+  else selectAt(e.point.x, e.point.y, e.originalEvent.shiftKey, e.originalEvent.ctrlKey || e.originalEvent.metaKey);
 });
 // T-3361: a double click on a train follows it with the camera (and a finger's double tap does not zoom there)
 map.on("dblclick", (e) => {
   if (tool.peek() !== "select" || linking.peek() !== null) return;
   const { x, y } = e.point, cur = selection.peek();
   const hit = pick(overlay, x, y, display.peek().trains && !onMark(x, y), cur);
+  // T-3957: a double click on track picked there traces it, as in the Select tool (map/blueprintBox.ts)
+  const ctrl = e.originalEvent.ctrlKey || e.originalEvent.metaKey;
+  if ((hit?.kind === "track" || (hit?.kind === "line" && oneAsked(ctrl))) && bpPicked.peek().edges.length) {
+    e.preventDefault();
+    if (blueprintBox.dblClickAt(x, y, e.originalEvent.shiftKey, ctrl)) selectPicked();
+    return;
+  }
   if (hit?.kind !== "train") return;
   e.preventDefault();
   if (!(cur?.kind === "train" && cur.profile === hit.profile && cur.dep === hit.dep)) selection.value = hit;
   startFollow();
 });
 /** The select tool's click at a map point (px): from the map, or from a capacity tag over it (T-256). */
-function selectAt(x: number, y: number, add: boolean) {
+function selectAt(x: number, y: number, add: boolean, ctrl = false) {
   // linking a station into a complex (T-197): the station clicked is the other end
   if (linking.peek() !== null) void linkPicked(pick(overlay, x, y, false, selection.peek()));
+  else if (!add && !ctrl && routeMarks.dismissAt(x, y)) return;
+  // T-6135: Shift+click in Direction view sets or toggles the track's direction instead of adding to the pick
+  else if (add && directionClick(overlay, x, y, false, true)) return;
   // T-3746: Shift with track picked adds to the pick by the Select tool's rule (the track between, a line on it
-  // or not); one piece left opens its panel, more none. A Shift+click that misses keeps the pick, as in the tool.
+  // or not); one piece left opens its panel, more only their lines'. A Shift+click that misses keeps the pick, as in the tool.
   else if (add && hasPick()) {
-    if (blueprintBox.shiftClick(x, y)) selectPicked();
+    if (blueprintBox.shiftClick(x, y, ctrl)) selectPicked();
   }
   // lines, stations and trains, then commuter bubbles while they are shown, then the rest (T-1515)
   else {
-    // a plain click drops the pick; track clicked becomes the pick again (game/blueprintPick.ts)
+    // a plain click drops the pick; track clicked becomes the pick again (game/blueprintPick.ts), T-3950: whole by
+    // the shared rule, a second click on the whole pick narrowing it
+    const was = { edges: bpPicked.peek().edges, tracks: pickedTracks(bpPicked.peek()) ?? undefined };
+    blueprintBox.noteClick(was);
     clearBpPicked();
     const cur = selection.peek();
-    const hit = demandOnTop(x, y, add) ?? pick(overlay, x, y, display.peek().trains && !onMark(x, y), cur, true, (num, seg) => lineSizeAt(overlay, num, seg));
+    let hit = demandOnTop(x, y, add) ?? pick(overlay, x, y, display.peek().trains && !onMark(x, y), cur, true, (num, seg) => lineSizeAt(overlay, num, seg), (edge) => narrowsAt(was, edge, overlay.screenToLocal(x, y)));
+    // The view decides what the first click on a line picks, All tracks or One track only how much a track pick takes:
+    // in the Line and Traffic views the line comes first (T-5689), in the others asking for one track passes it over (T-5542)
+    const one = oneAsked(ctrl), view = display.peek().trackColour;
+    const under = one && view !== "line" && view !== "traffic" && hit?.kind === "line" ? blueprintBox.trackAt(x, y) : null;
+    if (under !== null) hit = { kind: "track", edge: under };
     // a station of the selected complex, or another of a station opened alone from it: that station alone (T-3539);
     // the same station again goes back to its complex
     const alone = singleStation.peek();
@@ -690,6 +734,7 @@ function selectAt(x: number, y: number, add: boolean) {
       const members = complexOf(cur.station);
       if (members.length > 1 && members.includes(hit.station)) { openAlone(hit.station); live.overlay?.invalidate(); return; }
     }
+    if (hit?.kind === "track") bpPicked.value = onlyOneKind({ ...clickTracks(was, hit.edge, overlay.screenToLocal(x, y), one), stations: [] });
     // T-4341: a floor pick() left is an empty building's (pick() stays without it for the hovers, the cursor and the build tools)
     const floor = hit ? null : floorAt(overlay, x, y);
     selection.value = hit ?? (floor ? { kind: "building", id: floor.id } : null);
@@ -705,18 +750,27 @@ function pickBubble(x: number, y: number, add: boolean) {
   else if (!add) selection.value = null;
 }
 const hasPick = () => bpPicked.peek().edges.length + bpPicked.peek().stations.length > 0;
-// T-3634, T-3746: a Shift press on track or a station with something picked is a click, not the start of
-// MapLibre's zoom box (which would swallow the click); elsewhere Shift+drag zooms as before
+// T-3634, T-3746, T-6135: a Shift press on track or a station with something picked (or on track in Direction view)
+// is a click, not the start of MapLibre's zoom box (which would swallow the click); elsewhere Shift+drag zooms as before
 map.on("mousedown", (e) => {
   const o = e.originalEvent;
-  if (o.shiftKey && o.button === 0 && tool.peek() === "select" && linking.peek() === null && hasPick() && blueprintBox.hitAt(e.point.x, e.point.y)) e.preventDefault();
+  if (o.shiftKey && o.button === 0 && tool.peek() === "select" && linking.peek() === null
+    && ((hasPick() && blueprintBox.hitAt(e.point.x, e.point.y)) || !!directionTargetAt(overlay, e.point.x, e.point.y))) {
+    e.preventDefault();
+  }
 });
-// Linking stops when its station is no longer the selection or a tool is picked.
+// T-6135: right-click (and shift-right-click) on track in Direction view sets or resets its direction
+map.on("contextmenu", (e) => {
+  if (tool.peek() === "select" && linking.peek() === null && directionClick(overlay, e.point.x, e.point.y, true, e.originalEvent.shiftKey)) {
+    e.preventDefault();
+  }
+});
+// Linking stops when its station or bus stop is no longer the selection or a tool is picked.
 effect(() => {
   const s = selection.value, from = linking.value;
-  if (from !== null && (tool.value !== "select" || s?.kind !== "station" || s.station !== from)) linking.value = null;
+  if (from !== null && (tool.value !== "select" || !linkHolds(from, s))) linking.value = null;
 });
-if (!SYNTH && !perfOff("hover")) // ?perfOff=hover: T-045 measurement only
+if (!perfOff("hover")) // ?perfOff=hover: T-045 measurement only
   map.on("mousemove", (e) => {
     if (e.originalEvent.buttons) return; // dragging the map: no hover
     if (touchInput.peek()) return; // the mouse events a browser makes of a tap (T-1260)
@@ -735,18 +789,26 @@ if (!SYNTH && !perfOff("hover")) // ?perfOff=hover: T-045 measurement only
     if (tool.peek() === "track") {
       tools.move(e);
       // T-3897: a blueprint point drags with the track tool too
-      const c = nodeDrag.hit(e.point.x, e.point.y)?.movable ? "grab" : "crosshair";
+      const c = nodeDrag.hit(e.point.x, e.point.y) ? "grab" : "crosshair";
       if (map.getCanvas().style.cursor !== c) map.getCanvas().style.cursor = c;
       return;
     }
-    if (tool.peek() !== "select") return tools.move(e);
+    if (tool.peek() !== "select") {
+      tools.move(e);
+      if (stopEditing.peek() && !e.originalEvent.shiftKey && routeMarks.hoverAt(e.point.x, e.point.y)) map.getCanvas().style.cursor = "pointer";
+      return;
+    }
+    if (routeMarks.at(e.point.x, e.point.y)) {
+      map.getCanvas().style.cursor = "pointer";
+      return;
+    }
     // a blueprint point drags even over a demand bubble (T-474), so its grab cursor comes first
-    const cur = linking.peek() !== null ? (pick(overlay, e.point.x, e.point.y, false)?.kind === "station" ? "pointer" : "crosshair") : nodeDrag.hit(e.point.x, e.point.y)?.movable ? "grab" : demandHover?.(e.point.x, e.point.y) ? "pointer" : pick(overlay, e.point.x, e.point.y, display.peek().trains) ? "pointer" : "";
+    const cur = linking.peek() !== null ? (linkTarget(pick(overlay, e.point.x, e.point.y, false)?.kind) ? "pointer" : "crosshair") : nodeDrag.hit(e.point.x, e.point.y) ? "grab" : demandHover?.(e.point.x, e.point.y) ? "pointer" : pick(overlay, e.point.x, e.point.y, display.peek().trains) ? "pointer" : "";
     // (written only when it changes: a style write each mouse move costs a restyle)
     if (map.getCanvas().style.cursor !== cur) map.getCanvas().style.cursor = cur;
   });
 // The focused control's own keys stay with it: all of them in a text field, the arrows, Enter and
-// Space in a select (ui/keys.ts, T-183, the same rule as the search box's "/").
+// Space in a select (game/keys.ts, T-183, the same rule as the search box's "/").
 releaseSelectsAfterMousePick();
 followCapsLock();
 hideUiKey(); // F2 hides the interface for screenshots (T-1491)
@@ -758,6 +820,25 @@ window.addEventListener("keydown", (e) => {
     if (!e.repeat) manageSaveSlot("save");
   }
 }, true);
+// T-5279: Shift+= / Shift+- raise or lower the drawing elevation by 1 (or the picked blueprint track's).
+// Handled on document capture so it runs after blockKeysOutside (window capture) and before MapLibre's
+// canvas keyboard handler, which would otherwise zoom the map on Shift+= / Shift+-.
+document.addEventListener("keydown", (e) => {
+  if (!e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || keyIsTheirs(e)) return;
+  const delta = levelBumpOfKeyCode(e.code);
+  if (delta === null || document.querySelector("dialog:modal, .start-menu")) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.repeat) return;
+  const ps = pickedState.peek(), t = tool.peek();
+  if ((t === "blueprint" || t === "select") && !ps.built && ps.edges > 0) {
+    const to = offeredLevel(fifths((ps.level ?? 0) + delta));
+    if (to !== ps.level) void levelPicked(to);
+  } else {
+    const cur = buildLevel.peek(), to = offeredLevel(fifths(cur + delta));
+    if (to !== cur) buildLevel.value = to;
+  }
+}, true);
 let lastSpeedStep = 0;
 window.addEventListener("keydown", (e) => {
   if (keyIsTheirs(e)) return;
@@ -765,7 +846,7 @@ window.addEventListener("keydown", (e) => {
   // node or corner being dragged goes back (T-093, T-064); a half-drawn route is dropped, and the
   // next Esc leaves the tool (tools.key); with no tool on, the selection clears, then the diagram closes (below).
   if (e.key === "Escape" && ask.peek()) {
-    ask.value = null;
+    if (!ask.peek()?.update) ask.value = null;
     e.preventDefault();
     return;
   }
@@ -775,12 +856,12 @@ window.addEventListener("keydown", (e) => {
   }
   // 1, 2, 3, 4: draw track, place stations, delete, select (TOOL_KEYS), from any tab (T-096); the Build tab opens. The
   // key of the tool already on does nothing (Esc is the way out), so a half-drawn route survives.
-  // T: the trip explorer (T-195, T-444), from any tab; the tab stays (the inspector shows the trip)
-  if (e.key.toLowerCase() === TRIP_KEY &&!e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) {
+  const mapTool = MAP_KEYS[e.key.toLowerCase()];
+  if (mapTool && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) {
     e.preventDefault();
     nodeDrag.cancel();
     edgeEditor.cancel();
-    if (tool.peek() !== "trip") pickTool("trip");
+    if (tool.peek() !== mapTool) pickTool(mapTool);
     return;
   }
   // N new line, S edit stops of the selected line, C construct blueprints (T-670); not under a question
@@ -848,15 +929,15 @@ window.addEventListener("keydown", (e) => {
   // Remove button; with nothing selected, Delete picks the delete tool
   if ((e.key === "Delete" || e.key === "Backspace") && tool.peek() === "select" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !ask.peek()) {
     const s = selection.peek();
-    if (s?.kind === "track" || (s?.kind === "station" && !inComplexView(s.station))) {
-      e.preventDefault();
-      void removeThing(s.kind === "track" ? { kind: "track", edge: s.edge } : { kind: "station", node: Number(s.station) });
-      return;
-    }
-    // T-3746: a pick of more than one piece (no panel) goes as by the selection bar's Remove
-    if (!s && hasPick()) {
+    // T-6441: any selected track or pick goes as by the selection bar's Remove
+    if (s?.kind === "track" || (!s && hasPick())) {
       e.preventDefault();
       void removePicked();
+      return;
+    }
+    if (s?.kind === "station" && !inComplexView(s.station)) {
+      e.preventDefault();
+      void removeThing({ kind: "station", node: Number(s.station) });
       return;
     }
     if (!s && e.key === "Delete") {
@@ -871,11 +952,17 @@ window.addEventListener("keydown", (e) => {
     const k = e.key.toLowerCase();
     if (k === "z" && !e.shiftKey) {
       e.preventDefault();
+      stopRowAdd.value = null;
+      loopTap.value = false;
+      viaTap.value = false;
       void undo();
       return;
     }
     if (k === "y" || (k === "z" && e.shiftKey)) {
       e.preventDefault();
+      stopRowAdd.value = null;
+      loopTap.value = false;
+      viaTap.value = false;
       void redo();
       return;
     }
@@ -911,8 +998,8 @@ render(h(ToolNotes, null), document.getElementById("tools-root")!);
 // ---- demand (the pool started at the top, or with the pick) ----
 onNetworkSnapshot(submitNetwork);
 onSaveRoom(saveRoom); // T-3869
-onStationsAhead((frame, xy, fine, built, home) => {
-  stationsAhead(frame, xy, fine, built);
+onStationsAhead((frame, xy, fine, built, home, costs) => {
+  stationsAhead(frame, xy, fine, built, costs ?? null);
   // T-1539: the camera on the loading save's network now, so its cached figures can show before it is worked out
   if (perfOff("cacheAhead")) return;
   if (client.fitPending) fitAhead(frame, xy, home);
@@ -965,8 +1052,10 @@ if (DEBUG) {
     const mapPerS = ((overlay.mapFrames - lastMapFrames) * 1000) / (now - lastAt);
     lastMapFrames = overlay.mapFrames;
     lastAt = now;
+    const { hide, back, jump } = renderer.guard.steadyCounts;
     perfText.value = [
-      `${renderer.tripCount.toLocaleString()} trips this hour${SYNTH ? " (synthetic)" : ""}`, // i18n-ignore
+      `${renderer.tripCount.toLocaleString()} trips this hour`, // i18n-ignore
+      `Steady ${hide} hidden, ${back} back, ${jump} jumps`, // i18n-ignore
       `Draw   ${overlay.drawMs.avg().toFixed(3)} ms avg, ${overlay.drawMs.max().toFixed(2)} max`, // i18n-ignore
       `Map    ${mapN ? (mapMs / mapN).toFixed(2) + " ms, " + mapPerS.toFixed(0) + " frames/s" : "idle"}`, // i18n-ignore
       `GPU    ${renderer.gpuMs === null ? "no timer" : renderer.gpuMs.toFixed(2) + " ms"}`, // i18n-ignore
@@ -1009,29 +1098,56 @@ if (DEBUG) {
     r.init(gl);
     r.setNetwork(n);
     const errs: number[] = [];
+    let worst: { profile: number; t: number; tau: number; xyM: number; sideM: number; phase: number; start: number; next: number | null; speed: number } | undefined;
+    let maxM = -1, maxSideM = 0, shortMaxM = 0, longMaxM = 0, longCount = 0, longResidualM = 0;
     for (let f = 0; f < (opts.frames ?? 60); f++) {
       const t = opts.t + f * (opts.dt ?? 1);
       const e = Math.floor(t / 3600) * 3600;
       const src = (renderer as any).tripsBy.get(e);
       if (!src) continue;
       r.setTrips(e, src.version, src.data, undefined, src.ends);
-      const gpu = r.probe(t);
+      const gpu = r.probe(t, true);
       for (let i = 0; i < r.tripCount; i++) {
         const at = tripAt(n, src.data[i * 2], src.data[i * 2 + 1] + e, t, src.ends ? src.ends[i] + e : -Infinity);
         if (!at) continue;
-        errs.push(Math.hypot(gpu[i * 2] - at.x, gpu[i * 2 + 1] - at.y) / kAtY(at.y, n.anchor));
+        const [x, y, side] = at.row;
+        const xyM = Math.hypot(gpu[i * 3] - x, gpu[i * 3 + 1] - y) / kAtY(y, n.anchor);
+        const sideM = Math.abs(gpu[i * 3 + 2] - side), error = Math.hypot(xyM, sideM);
+        const tau = t - (src.data[i * 2 + 1] + e);
+        maxSideM = Math.max(maxSideM, sideM);
+        // T-6538 tracks elapsed-time precision separately once float32 seconds reach 2^16.
+        if (tau < 65536) shortMaxM = Math.max(shortMaxM, error);
+        else {
+          longCount++;
+          longMaxM = Math.max(longMaxM, error);
+          // Allow one float32 step each for the departure and elapsed seconds, at this sample's speed.
+          const step = 2 ** (Math.floor(Math.log2(tau)) - 23);
+          longResidualM = Math.max(longResidualM, error - 2 * step * profileV(n, src.data[i * 2], tau));
+        }
+        errs.push(error);
+        if (error > maxM) {
+          maxM = error;
+          const profile = src.data[i * 2];
+          const first = n.meta[profile * 4], count = n.meta[profile * 4 + 1];
+          const phase = phaseAt(n, first, count, tau), k = phase * 4, start = n.phases[k];
+          const next = phase + 1 < first + count ? n.phases[k + 4] : null;
+          const speed = n.phases[k + 2] + n.phases[k + 3] * Math.max(0, tau - start);
+          worst = { profile, t, tau, xyM, sideM, phase, start, next, speed };
+        }
       }
     }
     // browsers keep a dozen or so contexts and drop the oldest past that, the game's own among them
     gl.getExtension("WEBGL_lose_context")?.loseContext();
     errs.sort((a, b) => a - b);
-    return { n: errs.length, p50M: errs[errs.length >> 1], maxM: errs[errs.length - 1] };
+    return { anchor: n.anchor ?? anchor(), n: errs.length, p50M: errs[errs.length >> 1], maxM: errs[errs.length - 1],
+      maxSideM, shortMaxM, longCount, longMaxM, longResidualM, worst };
   };
 
   (window as any).tw = {
+    invariants: () => invariantBreaks.peek().map(({ examples, ...row }) => ({ ...row, worst: examples[0] })),
     failDemand: (why = "forced by ?debug=1") => loadCannotFinish(why), // T-2657: stop demand as if a worker died
     figures: { peaks: figuresPeaks, stopped: figuresStopped }, // T-3314: the longest quiet seen, and the notice's signal
-    soundLog, map, overlay, renderer, labels, capacity, clock, world, selection, singleStation, complexOf, display, shade, tools, client, checkPrecision, moneyState, incomeByDay, lastSaved, pick, tripAt, lineRunFactor,
+    soundLog, noticeLog, map, overlay, renderer, labels, capacity, clock, world, selection, singleStation, complexOf, display, shade, tools, client, checkPrecision, moneyState, incomeByDay, lastSaved, pick, tripAt, lineRunFactor,
     profiles: PROFILES, // T-3542: a trip's profile index, for checks (map/profiles.ts)
     fareZoneTool, // T-3740: its draw and last numbers, for checks
     // the current draw anchor (T-307), mercator 0..1, and conversions with it

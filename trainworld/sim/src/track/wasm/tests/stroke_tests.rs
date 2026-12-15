@@ -16,13 +16,13 @@ fn a_stroke_is_one_piece_per_corner() {
     assert_eq!(joints.len(), 3);
     for &p in &edges {
         let corners = a.edge_pis(p);
-        assert_eq!(corners.len(), 9, "one corner");
+        assert_eq!(corners.len(), 1 + EDGE_PI_N, "one corner");
         assert_eq!(corners[3], 0.0, "auto radius");
     }
     let whole = b.edge_pis(e);
     let used: Vec<f64> = edges.iter().map(|&p| a.edge_pis(p)[5]).collect();
     for k in 0..4 {
-        assert!((used[k] - whole[5 + 8 * k]).abs() < 0.01, "corner {k}: {} against {}", used[k], whole[5 + 8 * k]);
+        assert!((used[k] - whole[5 + EDGE_PI_N * k]).abs() < 0.01, "corner {k}: {} against {}", used[k], whole[5 + EDGE_PI_N * k]);
     }
     // the very same track, price and preview
     same_track(&a, &b, e, 0.005);
@@ -51,8 +51,8 @@ fn a_stroke_is_one_piece_per_corner() {
     let (_, pis_flat) = stroke(&|k| if k >= 2 { 1 } else { 0 });
     let mut e2 = api();
     let (n0, n1, x) = (e2.new_node_id(), e2.new_node_id(), e2.new_edge_id());
-    assert_eq!(e2.set_node(n0, 0.0, 0.0, 0, false), 0);
-    assert_eq!(e2.set_node(n1, 7600.0, 2400.0, 0, false), 0);
+    assert_eq!(e2.set_node(n0, 0.0, 0.0, 0.0, false), 0);
+    assert_eq!(e2.set_node(n1, 7600.0, 2400.0, 0.0, false), 0);
     assert_eq!(e2.set_edge(x, n0, n1, 2, &pis_flat), 0, "{}", e2.issues());
     same_track(&d, &e2, x, 0.005);
     assert!((d.total_cost() - e2.total_cost()).abs() < 1e-6);
@@ -147,9 +147,10 @@ fn stations_go_anywhere_on_a_curve() {
 /// T-244: a station placed next to a joint joins the two pieces again first, so the platform
 /// has room; the track and the lines over it are as they were.
 #[test]
-fn a_station_next_to_a_joint_joins_the_pieces() {
+fn a_station_next_to_a_joint_runs_across_it() {
     let (ends, pis) = stroke(&|_| 0);
     let mut a = api();
+    a.set_auto_crossovers(false);
     assert_eq!(a.add_route(&ends, &pis, 2, false), 0, "{}", a.issues());
     let end = |t: &TrackApi, x: f64| t.nodes_info().chunks(10).find(|c| (c[1] - x).abs() < 1e-6).unwrap()[0] as u32;
     let (w, east) = (end(&a, 0.0), end(&a, 7600.0));
@@ -164,11 +165,13 @@ fn a_station_next_to_a_joint_joins_the_pieces() {
     let len = a.w.net.edge_len[edges[1] as usize];
     let (x, y, _) = geom::pos_at(a.w.net.edge_pieces(edges[1]), len - 30.0);
     assert_eq!(a.add_station(2, edges[1], x, y, 200, "Middle".into()), 0, "{}", a.issues());
-    assert!(!a.w.net.node_ok(j), "the joint went");
-    assert_eq!(live_edges(&a).len(), 4, "two pieces joined, then split at the station");
+    assert!(a.w.net.node_ok(j), "R41: the joint stays");
+    assert_eq!(live_edges(&a).len(), edges.len(), "R41: pieces stay separate under the platform");
     let (b, e) = one_edge(&pis);
     same_track(&a, &b, e, 0.005);
     assert!(!a.w.net.line_broken[id as usize]);
+    // (the station is answered from what it touches: its services owed until the follow-up works them out)
+    a.settle_owed();
     let t1 = a.stop_times(id, 0, 0);
     assert!((t0.last().unwrap() - t1.last().unwrap()).abs() < 1e-3, "{t0:?} {t1:?}");
     assert_eq!(a.undo(), 0);
@@ -192,8 +195,9 @@ fn tangent_start() -> (TrackApi, u32) {
     (a, east)
 }
 /// T-442: the same straight in quad track, and its drawn pair's east end.
-fn quad_start() -> (TrackApi, u32) {
+fn quad_start(old_quads: bool) -> (TrackApi, u32) {
     let mut a = api();
+    a.old_quads = old_quads;
     a.set_route_tangent(true);
     let ends: Vec<f64> = free(0.0, 0.0).iter().chain(free(1000.0, 0.0).iter()).copied().collect();
     assert_eq!(a.add_route(&ends, &[], 4, false), 0);
@@ -251,7 +255,7 @@ fn a_tangent_segment_is_one_arc_through_the_click() {
     // the first segment's corner dragged sideways: the joint after it follows
     let e = live_edges(&a).into_iter().find(|&e| a.w.net.edge_b[e as usize] == joint).unwrap();
     let pis = a.edge_pis(e);
-    assert_eq!(pis.len(), 9, "one corner");
+    assert_eq!(pis.len(), 1 + EDGE_PI_N, "one corner");
     assert_eq!(a.set_edge_pis(e, &[pis[1] - 5.0, pis[2] + 10.0, 0.0, pis[4]]), 0, "{}", a.issues());
     assert!((a.w.net.node_x[joint as usize] - x).hypot(a.w.net.node_y[joint as usize] - y) > 1.0, "the joint moved");
     // with tangent drawing off, the same click gives the old curve then straight
@@ -274,7 +278,7 @@ fn the_ghost_tangent_is_the_previewed_route() {
             let (x, y) = (1000.0 + d * off.cos(), d * off.sin());
             let pv = a.preview_route(&from_node(east, x, y), &[], 2, false);
             assert_eq!(pv[0], 1.0, "{kmh} km/h, {d} m at {deg}: {}", a.issues());
-            let g = ghost_tangent(1000.0, 0.0, 0.0, x, y, 0, false, kmh, 0, false);
+            let g = ghost_tangent(1000.0, 0.0, 0.0, x, y, 0.0, false, kmh, 0, false, 2, TRACK_PITCH_M);
             let n = g[4] as usize;
             let block = &g[5 + n..];
             assert_eq!(block.len(), pv.len(), "{kmh} km/h, {d} m at {deg}: same layout");
@@ -291,6 +295,53 @@ fn the_ghost_tangent_is_the_previewed_route() {
             } else {
                 assert!(g[3].is_nan(), "{kmh} km/h, {d} m at {deg}: no circle");
             }
+        }
+    }
+}
+
+/// T-5858: `ghost_tangent` lays each track of a 4-track piece at the same positions as `preview_route`, at pitch 4 and 6.
+#[test]
+fn t5858_the_ghost_tangent_lays_each_track_as_the_preview() {
+    fn parts_of(pts: &[f64], speeds: &[f64]) -> Vec<Vec<[f64; 3]>> {
+        let n = pts.len() / 3;
+        assert_eq!(speeds.len(), n - 1);
+        let mut out = vec![vec![[pts[0], pts[1], pts[2]]]];
+        for (k, &s) in speeds.iter().enumerate() {
+            let p = [pts[(k + 1) * 3], pts[(k + 1) * 3 + 1], pts[(k + 1) * 3 + 2]];
+            if s < 0.0 {
+                out.push(vec![p]);
+            } else {
+                out.last_mut().unwrap().push(p);
+            }
+        }
+        out
+    }
+    for pitch in [4.0, 6.0] {
+        let mut a = api();
+        a.set_route_tangent(true);
+        a.set_track_spacing(pitch);
+        // Free start to free end (one straight piece)
+        let pv = a.preview_route(&crate::track::wasm::test_util::ends(free(0.0, 0.0), free(1000.0, 0.0)), &[], 4, false);
+        assert_eq!(pv[0], 1.0, "pitch={pitch}: {}", a.issues());
+        assert_eq!(a.route_pieces.len(), 1, "pitch={pitch}: single piece");
+        let pv_vn = pv[3] as usize;
+        let pv_speeds: Vec<f64> = a.preview_render_speeds().into_iter().map(|v| v as f64).collect();
+        let pv_parts = parts_of(&pv[5 + 4 * pv_vn..], &pv_speeds);
+        assert_eq!(pv_parts.len(), 4);
+
+        let g = ghost_tangent(0.0, 0.0, 0.0, 1000.0, 0.0, 0.0, false, 160.0, 0, false, 4, pitch);
+        let gn = g[4] as usize;
+        let g_block = &g[5 + gn..];
+        let g_vn = g_block[3] as usize;
+        let g_parts = parts_of(&g_block[5 + 4 * g_vn..], &g[5..5 + gn]);
+        assert_eq!(g_parts.len(), 4);
+
+        for gp in &g_parts {
+            let matched = pv_parts.iter().any(|pp| {
+                pp.len() == gp.len()
+                    && pp.iter().zip(gp).all(|(u, v)| (u[0] - v[0]).hypot(u[1] - v[1]) < 1e-3 && (u[2] - v[2]).abs() < 1e-3)
+            });
+            assert!(matched, "pitch={pitch}: ghost part did not match any preview part within 1 mm");
         }
     }
 }
@@ -315,8 +366,8 @@ fn design_speed_lays_wider_curves() {
     let clicks = [(500.0, 30.0), (5000.0, 40.0), (9000.0, -100.0), (20000.0, 30.0), (3000.0, 8.0)];
     for tracks in [2u8, 4] {
         // 160, named or by default, draws exactly what the default does
-        let (mut plain, east) = if tracks == 4 { quad_start() } else { tangent_start() };
-        let (mut at160, _) = if tracks == 4 { quad_start() } else { tangent_start() };
+        let (mut plain, east) = if tracks == 4 { quad_start(false) } else { tangent_start() };
+        let (mut at160, _) = if tracks == 4 { quad_start(false) } else { tangent_start() };
         at160.set_design_speed(160.0);
         for (d, deg) in clicks {
             let off: f64 = (deg as f64).to_radians();
@@ -328,7 +379,7 @@ fn design_speed_lays_wider_curves() {
         for kmh in [200.0, 250.0, 320.0] {
             let cap = design_radius(kmh);
             for (d, deg) in clicks {
-                let (mut a, east) = if tracks == 4 { quad_start() } else { tangent_start() };
+                let (mut a, east) = if tracks == 4 { quad_start(false) } else { tangent_start() };
                 a.set_design_speed(kmh);
                 let what = format!("{tracks} tracks at {kmh}, {d} m at {deg}");
                 let off: f64 = (deg as f64).to_radians();
@@ -393,6 +444,7 @@ fn high_speed_track_costs_half_again_and_is_saved() {
     let mut plain = api();
     assert_eq!(plain.add_route(&ends, &[], 2, false), 0, "{}", plain.issues());
     let mut a = api();
+    a.old_quads = true;
     a.set_route_hsr(true);
     let pv = a.preview_route(&ends, &[], 2, false);
     assert_eq!(pv[0], 1.0, "{}", a.issue_kinds());
@@ -437,11 +489,11 @@ fn high_speed_track_costs_half_again_and_is_saved() {
     assert!(a.issue_kinds().contains("Alongside"), "{}", a.issue_kinds());
 }
 
-/// T-817 b1: a split keeps high-speed track high speed; two high-speed pieces join under a
-/// platform as double track does, but never with ordinary track, which still meets it at a
-/// plain node.
+/// T-817 b1 / T-5773 (R41, R42): a split keeps high-speed track high speed; a platform runs across a joint between
+/// two high-speed pieces (keeping them separate, R41), but never across a joint with ordinary track (refused as
+/// `PlatformRoom:Kind`, R42).
 #[test]
-fn high_speed_track_survives_split_and_join() {
+fn high_speed_track_platform_runs_across_same_kind_joint() {
     for second in [true, false] {
         let mut a = api();
         a.set_route_hsr(true);
@@ -458,14 +510,14 @@ fn high_speed_track_survives_split_and_join() {
         let r = a.add_station(2, e, 960.0, 0.0, 200, "P".into());
         if second {
             assert_eq!(r, 0, "{}", a.issues());
-            assert_eq!(live_edges(&a).len(), 2, "joined, then split at the station");
+            assert_eq!(live_edges(&a).len(), 2, "R41: both high-speed pieces stay separate under the platform");
             assert_eq!(a.hsr_edges(), live_edges(&a), "both halves high speed");
         } else {
-            assert_ne!(r, 0, "high-speed and ordinary track are not joined");
-            assert!(a.issue_kinds().contains("PlatformJoint"), "{}", a.issue_kinds());
-            // a station clear of the joint splits the high-speed piece into two high-speed halves
+            assert_ne!(r, 0, "R42: platform cannot cross high-speed to ordinary joint");
+            assert!(a.issue_kinds().contains("PlatformRoom:Kind:"), "{}", a.issue_kinds());
+            // a station clear of the joint splitting the high-speed piece (as stations did before T-4037): two high-speed halves
             let e = edge_under(&a, 400.0, 0.0);
-            assert_eq!(a.add_station(2, e, 400.0, 0.0, 200, "Q".into()), 0, "{}", a.issues());
+            assert_eq!(a.add_station(4, e, 400.0, 0.0, 200, "Q".into()), 0, "{}", a.issues());
             assert_eq!(a.hsr_edges().len(), 2);
             assert_eq!(live_edges(&a).len(), 3);
         }
@@ -479,7 +531,7 @@ fn high_speed_track_survives_split_and_join() {
 fn a_tangent_segment_turns_past_a_half_turn() {
     for tracks in [2u8, 4] {
         for (d, deg) in [(400.0, 84.0), (400.0, -100.0), (300.0, 150.0), (200.0, -170.0), (60.0, 174.0), (4000.0, 120.0), (3600.0, 170.0), (9000.0, -100.0), (5000.0, 40.0)] {
-            let (mut a, east) = if tracks == 4 { quad_start() } else { tangent_start() };
+            let (mut a, east) = if tracks == 4 { quad_start(true) } else { tangent_start() };
             let off: f64 = (deg as f64).to_radians();
             let (x, y) = (1000.0 + d * off.cos(), d * off.sin());
             let ends = from_node(east, x, y);
@@ -563,18 +615,19 @@ fn a_station_spans_several_short_segments() {
     let mid = segs[2];
     let (x, y, _) = geom::pos_at(a.w.net.edge_pieces(mid), a.w.net.edge_len[mid as usize] / 2.0);
     assert_eq!(a.add_station(2, mid, x, y, 400, "Long".into()), 0, "{}", a.issues());
-    assert!(a.w.net.node_platform.contains(&400));
+    assert!((0..a.w.net.node_count() as u32).any(|n| a.w.net.platform_len(n) == 400));
     assert_eq!(a.undo(), 0);
     assert_eq!(live_edges(&a).len(), 6);
 }
 
 /// T-859: removing stations a line stops at takes them out of its stops and routes it again;
 /// where the track between its stops is gone too it is left broken. One undo restores it all.
+/// (The last stretch is a piece of its own: deleting the part of a piece past a station is T-4627.)
 #[test]
 fn removing_a_stop_reroutes_or_breaks_the_line() {
     let mut a = api();
-    let ends: Vec<f64> = free(0.0, 0.0).iter().chain(free(3000.0, 0.0).iter()).copied().collect();
-    assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
+    let joint = piece(&mut a, Err((0.0, 0.0, 0)), &[], (2500.0, 0.0, 0));
+    piece(&mut a, Ok(joint), &[], (3000.0, 0.0, 0));
     let node_at = |a: &TrackApi, x: f64| (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && (a.w.net.node_x[n as usize] - x).abs() < 1.0 && a.w.net.node_y[n as usize].abs() < 1.0).unwrap();
     for x in [1000.0, 2000.0] {
         let e = edge_under(&a, x, 0.0);
@@ -584,26 +637,32 @@ fn removing_a_stop_reroutes_or_breaks_the_line() {
         let n = node_at(&a, x);
         assert_eq!(a.add_station(1, n, 0.0, 0.0, 200, format!("S{x}")), 0, "{}", a.issues());
     }
+    // Lay a crossover west of S2000 so deleting the last piece + S3000 leaves a valid turnback at S2000.
+    let e12 = edge_under(&a, 1700.0, 0.0);
+    let s_xo = a.w.net.project(e12, 1700.0, 0.0).0;
+    let plan = a.plan_crossover(e12, [s_xo - 40.0, s_xo + 40.0], [0, 1], 3, false).expect("crossover west of S2000");
+    assert_eq!(a.run(Op::Batch(plan.ops)), 0, "{}", a.issues());
     let st: Vec<u32> = [0.0, 1000.0, 2000.0, 3000.0].iter().map(|&x| node_at(&a, x)).collect();
     let l = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l, &st, 0, 0, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issues());
     assert!(!a.w.net.line_broken[l as usize]);
     // a middle stop, its track kept: the line runs on past it
-    assert_eq!(a.removal_lines(&[], &[st[1]]), vec![l as f64, 1.0, 0.0]);
+    assert_eq!(a.removal_lines(&[], &[st[1]]), vec![l as f64, 1.0, 0.0, 0.0]);
     assert_eq!(a.remove_station(st[1]), 0, "{}", a.issues());
     assert_eq!(a.w.net.line_stops(l), &[st[0], st[2], st[3]]);
     assert!(!a.w.net.line_broken[l as usize]);
     assert_eq!(a.undo(), 0);
     assert_eq!(a.w.net.line_stops(l), &st[..]);
     // the end stop and its track: the line ends a stop sooner
-    let last = edge_under(&a, 2500.0, 0.0);
+    let last = edge_under(&a, 2750.0, 0.0);
+    assert_ne!(last, edge_under(&a, 2250.0, 0.0), "two pieces");
     assert_eq!(a.delete_pieces(&[last], &[st[3]]), 0, "{}", a.issues());
     assert_eq!(a.w.net.line_stops(l), &st[..3]);
     assert!(!a.w.net.line_broken[l as usize]);
     assert_eq!(a.undo(), 0);
     // a middle stop and the track on to the next: broken, until undone
     let mid = edge_under(&a, 1500.0, 0.0);
-    assert_eq!(a.removal_lines(&[mid], &[st[1]]), vec![l as f64, 1.0, 1.0]);
+    assert_eq!(a.removal_lines(&[mid], &[st[1]]), vec![l as f64, 1.0, 1.0, 0.0]);
     assert_eq!(a.delete_pieces(&[mid], &[st[1]]), 0, "{}", a.issues());
     assert!(a.w.net.line_broken[l as usize]);
     assert_eq!(a.undo(), 0);
@@ -622,9 +681,76 @@ fn a_station_on_a_short_last_segment_end() {
     assert_eq!(a.preview_station(1, end, 0.0, 0.0, 200), 0, "{}", a.issues());
     assert_eq!(a.add_station(1, end, 0.0, 0.0, 200, "End".into()), 0, "{}", a.issues());
     assert_eq!(live_edges(&a).len(), 1, "joined under the platform");
-    assert_eq!(a.w.net.node_platform[end as usize], 200);
+    assert_eq!(a.w.net.platform_len(end), 200);
     assert_eq!(a.undo(), 0);
     assert_eq!(live_edges(&a).len(), 2);
+}
+
+/// T-5297: drawing a wye's third leg directly from the branch node to the main line (in either
+/// direction) at 50 km/h succeeds without CrossingOverlap, across asymmetric and ray-overshoot
+/// geometries, while drawing straight on top of an existing track is still refused.
+#[test]
+fn wye_third_leg_from_branch_node_at_50kmh_no_overlap() {
+    let build_wye = |branch_y: f64, join_x: f64, reverse: bool| {
+        let mut a = api();
+        a.set_design_speed(50.0);
+        // E-W double-track main line
+        let main_ends: Vec<f64> = free(-500.0, 0.0).into_iter().chain(free(500.0, 0.0)).collect();
+        assert_eq!(a.add_route(&main_ends, &[], 2, false), 0, "main: {}", a.issues());
+        // Straight north stem ending at the branch node (0, branch_y)
+        let stem_ends: Vec<f64> = free(0.0, branch_y + 300.0).into_iter().chain(free(0.0, branch_y)).collect();
+        assert_eq!(a.add_route(&stem_ends, &[], 2, false), 0, "stem: {}", a.issues());
+        let branch = a.route_end();
+        // West leg from branch node to (-join_x, 0) on the main line
+        let main_w = edge_under(&a, -join_x, 0.0);
+        let leg1 = [1.0, branch as f64, 0.0, 0.0, 0.0, 2.0, main_w as f64, -join_x, 0.0, 0.0];
+        assert_eq!(a.add_route(&leg1, &[], 2, false), 0, "y={branch_y} x={join_x} leg1: {}", a.issues());
+        // Third leg: directly between branch node and (+join_x, 0) on the main line
+        let main_e = edge_under(&a, join_x, 0.0);
+        let leg2 = if reverse {
+            [2.0, main_e as f64, join_x, 0.0, 0.0, 1.0, branch as f64, 0.0, 0.0, 0.0]
+        } else {
+            [1.0, branch as f64, 0.0, 0.0, 0.0, 2.0, main_e as f64, join_x, 0.0, 0.0]
+        };
+        let pv = a.preview_route(&leg2, &[], 2, false);
+        assert_eq!(pv[0], 1.0, "y={branch_y} x={join_x} rev={reverse} preview: {}", a.issue_kinds());
+        let f = a.w.net.fit(&a.route_vertices);
+        assert!(f.pieces.first().is_some_and(|p| p.k != 0.0 || p.len < 1.0), "y={branch_y} x={join_x} rev={reverse}: starts with arc, got {:?}", f.pieces.first());
+        assert!(f.pieces.last().is_some_and(|p| p.k != 0.0 || p.len < 1.0), "y={branch_y} x={join_x} rev={reverse}: ends with arc, got {:?}", f.pieces.last());
+        assert_eq!(a.add_route(&leg2, &[], 2, false), 0, "y={branch_y} x={join_x} rev={reverse} add: {}", a.issues());
+    };
+    for (branch_y, join_x) in [(250.0, 100.0), (100.0, 250.0), (400.0, 125.0), (200.0, 200.0)] {
+        build_wye(branch_y, join_x, false);
+        build_wye(branch_y, join_x, true);
+    }
+    // Curved branch off main line, then third leg from a split on the branch stem to the east main line
+    for reverse in [false, true] {
+        let mut a = api();
+        a.set_design_speed(50.0);
+        let main_ends: Vec<f64> = free(-500.0, 0.0).into_iter().chain(free(500.0, 0.0)).collect();
+        assert_eq!(a.add_route(&main_ends, &[], 2, false), 0, "main: {}", a.issues());
+        let main_w = edge_under(&a, -200.0, 0.0);
+        let br_ends = [2.0, main_w as f64, -200.0, 0.0, 0.0, 0.0, 0.0, 0.0, 450.0, 0.0];
+        assert_eq!(a.add_route(&br_ends, &[], 2, false), 0, "curved branch: {}", a.issues());
+        let br_e = *live_edges(&a).last().unwrap();
+        let (bx, by, _) = geom::pos_at(a.w.net.edge_pieces(br_e), a.w.net.edge_len[br_e as usize] * 0.7);
+        let main_e = edge_under(&a, 200.0, 0.0);
+        let leg3 = if reverse {
+            [2.0, main_e as f64, 200.0, 0.0, 0.0, 2.0, br_e as f64, bx, by, 0.0]
+        } else {
+            [2.0, br_e as f64, bx, by, 0.0, 2.0, main_e as f64, 200.0, 0.0, 0.0]
+        };
+        assert_eq!(a.add_route(&leg3, &[], 2, false), 0, "curved branch rev={reverse}: {}", a.issues());
+    }
+    // Drawing straight on top of an existing track is still refused with CrossingOverlap
+    let mut a = api();
+    a.set_design_speed(50.0);
+    let main_ends: Vec<f64> = free(-500.0, 0.0).into_iter().chain(free(500.0, 0.0)).collect();
+    assert_eq!(a.add_route(&main_ends, &[], 2, false), 0, "{}", a.issues());
+    let main_e = edge_under(&a, -100.0, 0.0);
+    let dup = [2.0, main_e as f64, -100.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0];
+    assert_ne!(a.add_route(&dup, &[], 2, false), 0);
+    assert!(a.issue_kinds().contains("CrossingOverlap"), "straight overlap: {}", a.issue_kinds());
 }
 
 // ---- T-622: a platform beside a crossing or a joint

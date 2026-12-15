@@ -2,6 +2,7 @@
 // none of it is in the save. Settings and theme are remembered per browser (localStorage), which
 // may be unavailable (private window), so every read and write is guarded.
 
+import type { Icon } from "../map/icons";
 import { t } from "../i18n";
 import { batch, computed, effect, signal } from "@preact/signals";
 import { AVERAGE_DAY, AWAY_DAY, awayNear, BACK_DAY, DEMAND_DAY_ON, DEMAND_DAY_PHRASE, OUT_DAY, rushRun, whenAway, whenBack, whenOut, type DemandDay } from "./days";
@@ -10,12 +11,23 @@ import { loadNunito } from "./fonts";
 import { mobileDevice } from "../workers/deviceMemory";
 import { DEFAULT_RAMP, setBubbleColours, setBubbleShade, type BubbleScheme } from "./palette";
 import type { PurposeFilter } from "./purposes";
-import { LEVELS, type BubbleEnd, type Level, type Selection } from "./types";
+import { BASE_LEVELS, BASE_REACH, fifths, LEVEL_CAP, LEVEL_MAX, LEVELS, type BubbleEnd, type Level, type Selection } from "./types";
+import { TRACK_SPECS } from "./trackKinds";
 import { isLineShape, MODE_SHAPES, type LineShape } from "./lineShape";
+import type { GearMode } from "./modes";
 import type { Vehicle } from "./vehicle";
 import type { SnapMode } from "./realFollow";
 
 export type Tab = "build" | "lines" | "stations" | "money" | "cities" | "settings";
+/** T-4711: Settings' Track levels: -3 to +3, -5 to +5, or any level */
+export type TrackLevels = "three" | "five" | "any";
+export const TRACK_LEVELS: readonly TrackLevels[] = ["three", "five", "any"];
+/** T-2586: Settings' New station names: follow the game's language, English/Latin, or local names */
+export type StationNameLang = "auto" | "english" | "local";
+export const STATION_NAME_LANGS: readonly StationNameLang[] = ["auto", "english", "local"];
+/** T-5703: Settings' Sort lines by (game/placeLineOrder.ts); Default is each list's own order */
+const PLACE_LINE_ORDERS = ["default", "name", "bullet", "mode", "riders"] as const;
+export type PlaceLineOrder = (typeof PLACE_LINE_ORDERS)[number];
 /** Tabs a remembered choice can name. */
 const TABS: Tab[] = ["build", "lines", "stations", "money", "cities", "settings"];
 export type Theme = "pink" | "blue" | "green";
@@ -33,8 +45,8 @@ export type MapRow = "bubbles" | "stations" | "track";
 export type RealNetworkShown = "none" | "passenger" | "all";
 
 export interface DisplaySettings {
-  /** Track display: plain lines, traffic-weighted lines, height, or geometry speed limit. */
-  trackColour: "line" | "traffic" | "height" | "speed" | "profit";
+  /** Track display: plain lines, traffic-weighted lines, height, geometry speed limit, profit, or direction. */
+  trackColour: "line" | "traffic" | "height" | "speed" | "profit" | "direction";
   trains: boolean;
   /** T-3625: false draws no stations (or their names) and none can be picked */
   stations: boolean;
@@ -42,7 +54,7 @@ export interface DisplaySettings {
   capacity: boolean;
   /** T-1152: the traffic view's red edges where track is at capacity or trains run packed full */
   fullMarks: boolean;
-  /** T-673: the marks on flat crossings and junctions (ramps, portals and refused crossings stay) */
+  /** Track issues on the map and stop diagram share the original browser preference. */
   flatMarks: boolean;
   /** T-3048: the triangles and semicircles on ramps (a refused crossing's mark stays) */
   rampMarks: boolean;
@@ -74,6 +86,8 @@ export interface DisplaySettings {
   bubbleOpacity: number;
   /** T-1565: the station ridership circles' size, as a multiple of their own (0.5-2; map/stationCircles.ts) */
   stationCircleSize: number;
+  /** T-4850: the station dots' size, as a multiple of their own (0.5-2; map/stationGeometry.ts `stationRadii`) */
+  stationDotSize: number;
   /** T-795: how fine the bubbles are, in steps of one aggregation level: 0 groups trips as before
    * the setting existed (res 8 from zoom 11.8 in), 1 is a level finer (the default), and the finest
    * res 9 is never passed (map/demandOverlay.ts `bubbleLevel`) */
@@ -93,10 +107,13 @@ export interface DisplaySettings {
   usUnits: boolean;
   /** T-2798: the currency money is shown in (game/currency.ts); the game itself counts US$ */
   currency: Currency;
-  /** T-381: demand workers by the old rule (half the threads less one, up to 5); read at the next load */
-  moreCores: boolean;
+  /** T-3932: the solving workers Settings' Cores slider picked (workers/demandClient.ts `coresPicked`), null for Auto
+   * (the device's rule, fewer on a big game); read when the demand pool starts */
+  cores: number | null;
   /** T-5382: tiles each map source keeps off screen (map/tileCache.ts), null for Auto (fewer on a phone) */
   tileCache: number | null;
+  /** T-5703: the order of the lines at a place */
+  placeLineOrder: PlaceLineOrder;
   /** T-826: the clock keeps running while the page is hidden (game/clock.ts) */
   runInBackground: boolean;
   /** T-3427: edits made while the game is paused start a demand solve; off, one solve covers them once
@@ -120,6 +137,12 @@ export interface DisplaySettings {
   busOneWay: boolean;
   /** T-3759: new stations start bound to their complex's name (game/stationBinding.ts), in every game */
   bindNew: boolean;
+  /** T-2586: language for new station names: Auto (match game language), English, or Local */
+  stationNameLang: StationNameLang;
+  /** T-3691, T-4711: the level buttons offer -3 to +3, -5 to +5, or any level (one level between a down and an up
+   * arrow, to `LEVEL_CAP`), and the game's own tools (a ramp over track, a flyover) may go as far. Track already
+   * further up or down draws and works whichever is picked */
+  trackLevels: TrackLevels;
   /** T-3268: the plus and minus buttons at the map's right edge (ui/ZoomButtons.tsx) */
   zoomButtons: boolean;
   /** T-3765: the top bar's pause, 1x, 4x and custom-speed buttons instead of pause, slower, speed and faster (ui/TopBar.tsx `Speed`) */
@@ -128,6 +151,12 @@ export interface DisplaySettings {
   transitModes: boolean;
   /** T-2660: the timetable chart draws other lines' trains where they share its track or cross it */
   chartOtherLines: boolean;
+  /** T-4510: the schedule window's Offset column, for nudging a row's departures; off by default */
+  scheduleOffsets: boolean;
+  /** T-5224: the station timetable shows each line's departures on its own board, side by side */
+  timetableByLine: boolean;
+  /** T-4712: the dock's tab area and inspector side by side (the phone layout) instead of one over the other; off by default (ui/Dock.tsx) */
+  sideBySide: boolean;
   /** T-2838, T-3630: trips between cities are calculated (the market opens); per browser, since it is about the
    * device: on by default on a computer, off on a phone or tablet. Read at each solve, so it applies from the next
    * one; the start menu's ticked box is what a game opened there gets. */
@@ -137,6 +166,8 @@ export interface DisplaySettings {
   coarseDemand: boolean;
   /** T-3319: the bullet shape of each mode's lines that have none of their own (game/lineShapeState.ts) */
   modeShapes: Record<Vehicle, LineShape>;
+  /** T-5054: automatically build needed crossovers when leaving Edit stops (temporary blueprint previews while editing); default ON */
+  autoCrossovers: boolean;
 }
 
 /** T-247: the UI scale setting's steps */
@@ -167,6 +198,7 @@ const DEFAULT_DISPLAY: DisplaySettings = {
   bubbleSize: 1,
   bubbleOpacity: 0.7,
   stationCircleSize: 1,
+  stationDotSize: 1,
   bubbleDetail: 1,
   bubbleColours: "mode",
   rampFrom: DEFAULT_RAMP.from,
@@ -175,8 +207,9 @@ const DEFAULT_DISPLAY: DisplaySettings = {
   dayShown: "average",
   usUnits: false,
   currency: defaultCurrency(),
-  moreCores: false,
+  cores: null,
   tileCache: null,
+  placeLineOrder: "default",
   runInBackground: false,
   recalcWhilePaused: true,
   projection: "flat",
@@ -191,10 +224,16 @@ const DEFAULT_DISPLAY: DisplaySettings = {
   busOneWay: false,
   // T-3814: a new player names stations independently (an existing one keeps on, below)
   bindNew: false,
+  stationNameLang: "auto",
+  trackLevels: "three",
   chartOtherLines: true,
+  scheduleOffsets: false,
+  timetableByLine: false,
+  sideBySide: false,
   intercityTrips: !mobileDevice(),
   coarseDemand: mobileDevice(),
   modeShapes: { ...MODE_SHAPES },
+  autoCrossovers: true,
 };
 
 const STORE = "trainworld-ui";
@@ -207,6 +246,8 @@ export interface DockLayout {
   paneW?: number | null;
   /** on a phone held upright, the dock's share of the window's height (T-1884) */
   phoneH?: number | null;
+  /** with the panels side by side, the dock's own width, px (T-4712) */
+  splitW?: number | null;
 }
 
 /** The stored settings' version: 2 since complex view became the default (T-192), 3 since Nunito and
@@ -214,7 +255,7 @@ export interface DockLayout {
  * saved the old default with everything else, so that setting is dropped once and the new default applies; 9 since the ramp's ends are lighter (T-1138); 10 since the track display starts on Line (T-1244); 11 since the station circles start off (T-1585); 12 since lines side by side are on (T-2346); 13 since everyone starts on High map detail (T-2840); 14 since the currency starts from the browser's region (T-2860). */
 const VERSION = 16;
 
-function load(): Partial<{ tab: Tab; theme: Theme; shade: Shade; display: Partial<DisplaySettings>; dock: DockLayout; build: Partial<{ level: Level; ramp: boolean; tracks: 1 | 2 | 4; hsr: boolean; tram: boolean; busway: boolean; keep: boolean; snap: boolean; tramSnap: boolean; streets: boolean; roads: boolean; beside: boolean; design: number; fly: number; advanced: boolean; platform: number; tramPlatform: number; oneTrack: boolean; stationKind: StationChoice; selectMode: SelectMode }>; guide: boolean; v: number }> {
+function load(): Partial<{ tab: Tab; theme: Theme; shade: Shade; display: Partial<DisplaySettings>; dock: DockLayout; build: Partial<{ level: Level; ramp: boolean; tracks: 1 | 2 | 4; more: number; hsr: boolean; tram: boolean; busway: boolean; keep: boolean; snap: boolean; tramSnap: boolean; streets: boolean; roads: boolean; beside: boolean; design: number; fly: number; spacing: number; advanced: boolean; platform: number; tramPlatform: number; oneTrack: boolean; platforms: boolean; template: StationTemplate; stationTracks: number; stationKind: StationChoice; selectMode: SelectMode; deleteMode: TrackScope; selectScope: TrackScope; modes: Partial<Record<GearMode, boolean>> }>; guide: boolean; v: number }> {
   try {
     return JSON.parse(localStorage.getItem(STORE) || "{}");
   } catch {
@@ -226,12 +267,12 @@ const saved = load();
 function playedBefore(): boolean {
   try { return !!localStorage.getItem("anitabuilder-save-slot"); } catch { return false; }
 }
-const oldDisplay = saved.display as (Partial<DisplaySettings> & { mobileIntercity?: boolean; lineLoad?: boolean; intercity?: boolean; stationRiders?: boolean; unbuiltColour?: string; trainLoadBasis?: string; complexView?: boolean; font?: unknown; trainLoad?: boolean; platformCrowds?: string }) | undefined;
+const oldDisplay = saved.display as (Partial<DisplaySettings> & { mobileIntercity?: boolean; lineLoad?: boolean; intercity?: boolean; stationRiders?: boolean; unbuiltColour?: string; trainLoadBasis?: string; complexView?: boolean; font?: unknown; trainLoad?: boolean; platformCrowds?: string; moreCores?: boolean; allLevels?: boolean }) | undefined;
 // `lineLoad` (the old width checkbox) and `intercity` (hide the longer-trip bubbles) are no longer settings (T-222), nor `stationRiders`
 // (the demand circles, T-482), nor `unbuiltColour` (T-1120), nor `trainLoadBasis` (T-164), nor
 // `complexView` (one ridership circle per station complex is the only way since T-1449), nor `font`
 // (Nunito is the only font, T-1524), nor `trainLoad` and `platformCrowds` (train and platform fullness are always drawn, T-3579): dropped from storage
-const { mobileIntercity: _mobileIntercity, lineLoad: _lineLoad, intercity: _intercity, stationRiders: _stationRiders, unbuiltColour: _unbuiltColour, trainLoadBasis: _trainLoadBasis, complexView: _complexView, font: _font, trainLoad: _trainLoad, platformCrowds: _platformCrowds, ...migratedDisplay } = oldDisplay ?? {};
+const { mobileIntercity: _mobileIntercity, lineLoad: _lineLoad, intercity: _intercity, stationRiders: _stationRiders, unbuiltColour: _unbuiltColour, trainLoadBasis: _trainLoadBasis, complexView: _complexView, font: _font, trainLoad: _trainLoad, platformCrowds: _platformCrowds, moreCores: _moreCores, allLevels: _allLevels, ...migratedDisplay } = oldDisplay ?? {};
 // T-703: the size default changed, and settings stored before had saved the old one with
 // everything else, so it is dropped once
 if ((saved.v ?? 1) < 3) delete migratedDisplay.uiScale;
@@ -267,6 +308,14 @@ if (migratedDisplay.legacyTime === undefined && !Object.keys(saved).length && !p
 // T-3630: the phones-only toggle became a setting on every device; every computer had the old off stored, so only a
 // phone's choice carries over
 if (migratedDisplay.intercityTrips === undefined && mobileDevice() && _mobileIntercity !== undefined) migratedDisplay.intercityTrips = _mobileIntercity;
+// T-3932: "Use more cores" ticked became the count it gave on the Cores slider (half the threads less one, 1 to 5), a
+// pick as it was (stage A's share off); unticked is Auto
+if (_moreCores && migratedDisplay.cores === undefined) migratedDisplay.cores = Math.max(1, Math.min(5, Math.floor((navigator.hardwareConcurrency || 4) / 2) - 1));
+// T-4711: "Use levels −5 to +5" ticked became Track levels' −5 to +5
+if (!TRACK_LEVELS.includes(migratedDisplay.trackLevels as TrackLevels)) migratedDisplay.trackLevels = _allLevels ? "five" : undefined;
+if (migratedDisplay.trackLevels === undefined) delete migratedDisplay.trackLevels;
+if (!STATION_NAME_LANGS.includes(migratedDisplay.stationNameLang as StationNameLang)) delete migratedDisplay.stationNameLang;
+if (!PLACE_LINE_ORDERS.includes(migratedDisplay.placeLineOrder as PlaceLineOrder)) delete migratedDisplay.placeLineOrder;
 // T-1244: Traffic, the default until T-1101, was stored with everything else; Elevation and Max speed stay
 const trackColour = (saved.v ?? 1) < 10
   ? oldDisplay?.trackColour === "height" || oldDisplay?.trackColour === "speed" ? oldDisplay.trackColour : DEFAULT_DISPLAY.trackColour
@@ -274,6 +323,7 @@ const trackColour = (saved.v ?? 1) < 10
 
 export const tab = signal<Tab>(saved.tab && TABS.includes(saved.tab) ? saved.tab : "lines");
 export const selection = signal<Selection>(null);
+export const troubleOpen = signal(false);
 
 /** T-2774: `?video=1`, the launch video's view (video.tsx). Its settings hold for that page only and
  * nothing is stored, so the player's own come back on the next ordinary load. */
@@ -299,7 +349,7 @@ export const coarseDemand = () => display.peek().coarseDemand;
 // bubble colours are module state in palette.ts (the bubble worker has its own); views that colour
 // bubbles read the setting and call this again before building, so the order of effects is moot
 effect(() => setBubbleColours(display.value.bubbleColours, display.value.rampFrom, display.value.rampTo));
-export const dockLayout = signal<DockLayout>({ dockW: saved.dock?.dockW ?? null, paneH: saved.dock?.paneH ?? null, paneW: saved.dock?.paneW ?? null, phoneH: saved.dock?.phoneH ?? null });
+export const dockLayout = signal<DockLayout>({ dockW: saved.dock?.dockW ?? null, paneH: saved.dock?.paneH ?? null, paneW: saved.dock?.paneW ?? null, phoneH: saved.dock?.phoneH ?? null, splitW: saved.dock?.splitW ?? null });
 const savedTheme = OLD_THEME[saved.theme as string] ?? saved.theme;
 export const theme = signal<Theme>(THEMES.includes(savedTheme as Theme) ? (savedTheme as Theme) : "pink");
 export const shade = signal<Shade>(saved.shade === "dark" ? "dark" : "light");
@@ -310,7 +360,7 @@ effect(() => setBubbleShade(mapShade.value));
 
 /** What a click on the map does: select (pick), draw track, place a station, add stops to a line,
  * remove what is clicked (T-096), pick a trip's two ends (T-195), give stations a fare zone (T-3740). */
-export type Tool = "select" | "track" | "station" | "line" | "delete" | "trip" | "blueprint" | "bus" | "ferry" | "building" | "fares";
+export type Tool = "select" | "track" | "station" | "line" | "delete" | "point" | "trip" | "blueprint" | "bus" | "ferry" | "building" | "fares";
 export const tool = signal<Tool>("select");
 /** T-4214: a tool switch the player makes while map clicks wait for the map goes after them, in order (map/toolWait.ts) */
 let switchGate: ((f: () => void) => boolean) | null = null;
@@ -330,19 +380,44 @@ const NETWORK_VIEWS = new Set(["line", "group", "busStop", "station", "track", "
 export function closeNetworkView() {
   if (NETWORK_VIEWS.has(selection.peek()?.kind ?? "")) selection.value = null;
 }
+export type AskRow = { icon: keyof typeof Icon; text: string; tip?: string; lines: number[] };
 /** A question waiting in a centered modal (T-096/T-113: removing something
  * constructed): `run` on the yes button, `stay` (if any) on the no button or Esc. `lines`: a row each
  * under the text, after the line's bullet (T-859: what a removal does to lines). */
-export const ask = signal<{ text: string; yes: string; no: string; run: () => void; stay?: () => void; alt?: { label: string; run: () => void }; plain?: boolean; lines?: { line: number; text: string }[] } | null>(null);
+type AskBase = {
+  text: string;
+  no: string;
+  stay?: () => void;
+  alt?: { label: string; run: () => void };
+  plain?: boolean;
+  safe?: boolean;
+  lines?: { line: number; text: string }[];
+  update?: { rows: AskRow[]; redraw?: string };
+};
+export type AskPrompt = AskBase & ({ yes: string; run: () => void } | { yes?: undefined; run?: undefined });
+export const ask = signal<AskPrompt | null>(null);
+/** T-5226: a loaded save has legacy unfaced anchor stations; once the game is ready, offer to update them for free. */
+export const legacyPromptPending = signal(false);
+export const loadChanges = signal<number[]>([]);
 /** The selected line whose stops the map tool is editing. */
 export const lineDraft = signal<{ line: number | null; stops: number[] }>({ line: null, stops: [] });
+/** Display order can be reversed, so keep the target in running order alongside the visible row. */
+type StopRowAdd = { line: number; index: number; n: number } & (
+  | { mode: "rail"; kind: "stop" | "waypoint"; place: number; run: number; node: number; afterRun: number; afterHop: number; afterFrom: number; afterTo: number }
+  | { mode: "ferry"; kind: "stop"; port: number }
+);
+export const stopRowAdd = signal<StopRowAdd | null>(null);
 /** Stop editing is on (T-233): the line tool with a line to edit. The map then hides the demand
  * views, dims the other lines and puts a toggle marker on every station (map/stopMarkers.ts). */
 export const stopEditing = computed(() => tool.value === "line" && lineDraft.value.line !== null);
 /** T-3118: the touch Loop button is on: the next tap on a stop, a route point or a port does a right click's work
  * (close, loop back or open a loop there), then it goes off. Off whenever the tool changes. */
 export const loopTap = signal(false);
-effect(() => { tool.value; lineDraft.value.line; loopTap.value = false; });
+/** T-4984: the touch Waypoint button is on: the next tap on a track places a waypoint, then it goes off. */
+export const viaTap = signal(false);
+/** T-5158: why the track tool's current ghost is refused (shown in #tool-notes while the ghost is red, null otherwise). */
+export const trackGhostRefusal = signal<string | null>(null);
+effect(() => { tool.value; lineDraft.value.line; loopTap.value = false; viaTap.value = false; stopRowAdd.value = null; trackGhostRefusal.value = null; });
 /** T-1899: the line whose first stops are being picked, from New line until its stop editing ends,
  * and the train type the stops last gave it: its clicks pick high-speed or ordinary trains by the
  * track and prefer stations no trains stop at. Null once the player sets the type by hand. */
@@ -355,6 +430,8 @@ export interface ListSort<K extends string> { key: K; dir: 1 | -1 }
 export const lineSort = signal<ListSort<"name" | "kind" | "city" | "riders" | "money" | "trains" | "near">>({ key: "riders", dir: -1 });
 export const stationSort = signal<ListSort<"name" | "riders" | "near">>({ key: "riders", dir: -1 });
 /** The Money tab's Cities section (T-550): by name, train share, train rides a day or money a day. */
+/** T-4631: the Cities tab lists countries, not cities; off at each load */
+export const showCountries = signal(false);
 export const citySort = signal<ListSort<"name" | "train" | "rides" | "money" | "points">>({ key: "rides", dir: -1 });
 /** The map's demand drawn for one trip purpose only, or all (T-158). Not remembered: a page
  * load starts on all purposes, so nobody returns to a map that silently leaves riders out. */
@@ -373,7 +450,24 @@ function savedLength(v: unknown, min: number, max: number, step: number, fallbac
 }
 /** T-3332: new stations have their platform on one track (on double track the one nearer the pointer; on
  * single track a stop where trains cannot pass); remembered in the browser. */
-export const stationOneTrack = signal(saved.build?.oneTrack === true);
+/** T-3963: the station tool's template (03-tools.md "The station tool"): side platforms, an island between two tracks,
+ * or a single platform (T-3332's one-track station; `oneTrack` in settings saved before). */
+export type StationTemplate = "side" | "island" | "single" | "outer";
+const savedTemplate = saved.build?.template;
+export const stationTemplate = signal<StationTemplate>(
+  savedTemplate === "side" || savedTemplate === "island" || savedTemplate === "single" || savedTemplate === "outer"
+    ? savedTemplate
+    : saved.build?.oneTrack === true ? "single" : "side",
+);
+/** the sim's number for a template (`TrackApi::add_station_as`) */
+export const TEMPLATE_CODE: Record<StationTemplate, 0 | 1 | 2 | 3> = { side: 0, island: 1, single: 2, outer: 3 };
+export { MAX_TRACKS } from "../workers/protocol";
+import { MAX_TRACKS } from "../workers/protocol";
+/** T-4774: the tracks side platforms, outer platforms and an island cover on a piece of 3 or more tracks (`TrackApi::add_station_as`'s
+ * count), 2 to `MAX_TRACKS` (3 to `MAX_TRACKS` for outer); remembered in the browser */
+const savedTracks = saved.build?.stationTracks;
+const initialTracks = Number.isInteger(savedTracks) && savedTracks! >= 2 && savedTracks! <= MAX_TRACKS ? savedTracks! : 2;
+export const stationTracks = signal<number>(stationTemplate.peek() === "outer" && initialTracks < 3 ? 4 : initialTracks);
 /** T-3999: what the station tool places: a train station or a tram stop (on its own kind of track, or on open ground with its own
  * piece), a BRT station beside a road, or a port with no ferry line yet; remembered in the browser. */
 export type StationKind = "rail" | "tram" | "bus" | "port";
@@ -384,15 +478,41 @@ export const stationChoice = signal<StationChoice>(["rail", "tram", "bus", "port
  * only; or demand bubbles, a box drag picking them as Shift+drag does while plain selecting. Remembered in the browser. */
 export type SelectMode = "blueprint" | "track" | "demand";
 export const selectMode = signal<SelectMode>(saved.build?.selectMode === "track" || saved.build?.selectMode === "demand" ? saved.build.selectMode : "blueprint");
-/** T-4105: the kind "auto" has found under the pointer (map/stationAuto.ts) */
-export const autoKind = signal<StationKind>("rail");
-/** the kind the station tool places now: the pick, or under "auto" what the pointer is over */
-export const stationKind = computed<StationKind>(() => (stationChoice.value === "auto" ? autoKind.value : stationChoice.value));
+/** T-5123, T-5542: what a click on multi-track takes, in the Delete tool and the Select tool: all the tracks there
+ * ("all", default) or the single track under the pointer ("one"). Ctrl temporarily flips between the two. */
+export type TrackScope = "all" | "one";
+export const deleteMode = signal<TrackScope>(saved.build?.deleteMode === "one" ? "one" : "all");
+export const selectScope = signal<TrackScope>(saved.build?.selectScope === "one" ? "one" : "all");
+export const asksOneTrack = (scope: TrackScope, ctrl: boolean) => (scope === "one") !== ctrl;
+function savedModes(v: unknown): Partial<Record<GearMode, boolean>> {
+  const out: Partial<Record<GearMode, boolean>> = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    for (const [k, val] of Object.entries(v)) if (typeof val === "boolean") out[k as GearMode] = val;
+  }
+  return out;
+}
+/** T-4479: the Build tab's mode gear (which modes are ticked); a missing entry takes its default in game/modes.ts. */
+export const buildModes = signal<Partial<Record<GearMode, boolean>>>(savedModes(saved.build?.modes));
+/** T-4105: the kind "auto" has found under the pointer (map/stationAuto.ts); null where nothing is */
+export const autoKind = signal<StationKind | null>(null);
+/** the kind the station tool places now: the pick, or under "auto" what the pointer is over (null: nothing, no station) */
+export const stationKind = computed<StationKind | null>(() => (stationChoice.value === "auto" ? autoKind.value : stationChoice.value));
 /** The tram stop kind is picked, so the station bar steps tram stops' length (T-2926, T-4010). */
 export const stationOnTram = computed(() => stationKind.value === "tram");
 /** T-468: the track bar's settings below are remembered per browser with the rest of the
  * UI state; anything unreadable falls back to the defaults. */
-export const buildLevel = signal<Level>(saved.build?.tram === true ? 0 : LEVELS.includes(saved.build?.level as Level) ? (saved.build!.level as Level) : 1);
+const savedLevel = saved.build?.level;
+export const buildLevel = signal<Level>(saved.build?.tram === true ? 0 : typeof savedLevel === "number" && fifths(savedLevel) === savedLevel && Math.abs(savedLevel) <= LEVEL_CAP ? savedLevel : 1);
+const REACH: Record<TrackLevels, number> = { three: BASE_REACH, five: LEVEL_MAX, any: LEVEL_CAP };
+/** T-3691, T-4711: how far up or down the levels offered go, from Settings' Track levels (posted to the sim as its `level_reach`). */
+export const levelReach = computed(() => REACH[display.value.trackLevels]);
+/** T-3691: the level buttons' levels, -3 to +3 or -5 to +5; with Any level the Show levels toggles' -5 to +5
+ * (the level buttons are then one level between arrows, ui/widgets.tsx `LevelButtons`). */
+export const pickLevels = computed<readonly Level[]>(() => (display.value.trackLevels === "three" ? BASE_LEVELS : LEVELS));
+/** `l` brought within the levels offered: the nearest of them (T-4754: whole levels, but with Any level any fifth). */
+export const offeredLevel = (l: Level): Level => Math.max(-levelReach.peek(), Math.min(levelReach.peek(), display.peek().trackLevels === "any" ? fifths(l) : Math.round(l)));
+// the drawing level comes back within them when the setting narrows
+effect(() => { levelReach.value; const l = buildLevel.peek(), to = offeredLevel(l); if (to !== l) buildLevel.value = to; });
 /** T-1822: this browser has finished the Getting started guide once, so new games start without it. */
 export const guideFinished = signal(saved.guide === true);
 /** T-2263: the tutorial card is up in this game, so a few hovers it leads to give a longer wording
@@ -403,6 +523,8 @@ export const guideVerbose = signal(false);
 export const autoRamp = signal(saved.build?.ramp !== false);
 /** T-445: the track tool starts each segment where the last ended. The Build tab's button and
  * Caps Lock set it; Shift continues a run for one click without it. */
+/** T-4749: the line tool draws a button for each platform of a station (Pick platforms), each on or off by itself */
+export const platformButtons = signal(saved.build?.platforms === true);
 export const keepPlacing = signal((saved.v ?? 1) < 7 || saved.build?.keep !== false);
 /** T-727: the track tool snaps to the real network (noritetsu's lines); while it does, the layer is
  * drawn at full strength */
@@ -424,13 +546,32 @@ export const snapBeside = signal(saved.build?.beside === true && saved.build?.sn
 export const DESIGN_SPEEDS = [20, 40, 60, 80, 100, 120, 140, 160, 200, 250, 320] as const;
 export const DESIGN_MIN = 20, DESIGN_MAX = 320;
 export type DesignSpeed = number;
-export const clampDesign = (kmh: number): number => (Number.isFinite(kmh) ? Math.round(Math.max(DESIGN_MIN, Math.min(DESIGN_MAX, kmh)) * 1000) / 1000 : 160);
-export const designSpeed = signal<DesignSpeed>(typeof saved.build?.design === "number" ? clampDesign(saved.build.design) : 160);
+export const clampDesign = (kmh: number): number => (Number.isFinite(kmh) ? Math.round(Math.max(DESIGN_MIN, Math.min(DESIGN_MAX, kmh)) * 1000) / 1000 : TRACK_SPECS.regular.vCapKmh);
+const defaultDesign = saved.build?.tram === true ? TRACK_SPECS.tram.vCapKmh : saved.build?.hsr === true ? TRACK_SPECS.highSpeed.vCapKmh : TRACK_SPECS.regular.vCapKmh;
+export const designSpeed = signal<DesignSpeed>(typeof saved.build?.design === "number" ? clampDesign(saved.build.design) : defaultDesign);
 /** T-3169: the speed real flyovers' crossing legs are laid out for where they have the room, km/h
  * (`TrackApi::set_flyover_speed`; the sim's FLYOVER_KMH before one is set), stepped as the design speed. */
 export const FLYOVER_SPEED = 80;
 export const flyoverSpeed = signal<DesignSpeed>(typeof saved.build?.fly === "number" ? clampDesign(saved.build.fly) : FLYOVER_SPEED);
-/** T-3169: the track bar's Advanced row (the two target speeds) is open. */
+/** T-4865: centre-to-centre spacing between parallel tracks, m (`TrackApi::set_track_spacing`), 4 to 20 m. */
+export const TRACK_SPACING_DEFAULT = 4;
+export const TRACK_SPACING_MIN = 4, TRACK_SPACING_MAX = 20;
+export const TRACK_SPACINGS = [4, 5, 6, 8, 10, 12, 16, 20] as const;
+export const clampSpacing = (m: number): number => (Number.isFinite(m) ? Math.round(Math.max(TRACK_SPACING_MIN, Math.min(TRACK_SPACING_MAX, m)) * 100) / 100 : TRACK_SPACING_DEFAULT);
+export const trackSpacing = signal<number>(typeof saved.build?.spacing === "number" ? clampSpacing(saved.build.spacing) : TRACK_SPACING_DEFAULT);
+/** T-6080: per-slot directions chosen in the track tool's Advanced picker (0 automatic, 1 forward, 2 back, 3 two-way);
+ * reset when track count changes, not saved. */
+export const buildWays = signal<number[]>([]);
+/** T-6080: effective per-slot directions (1/2/3) of the active route preview, so pale arrows show copied ways. */
+export const previewSlotWays = signal<number[]>([]);
+/** Non-empty copy of `buildWays` sized to `count` when at least one slot is set, else undefined. */
+export function buildWaysFor(count: number): number[] | undefined {
+  const w = buildWays.peek();
+  if (!w.some((v) => v > 0)) return undefined;
+  return Array.from({ length: count }, (_, i) => w[i] ?? 0);
+}
+const resetBuildWays = () => { buildWays.value = []; previewSlotWays.value = []; };
+/** T-3169: the track bar's Advanced row (the two target speeds, track count, spacing) is open. */
 export const buildAdvanced = signal(saved.build?.advanced === true);
 /** T-817: the track tool lays high-speed track, else regular. Double or quad (T-3126), never single. */
 export const highSpeed = signal(saved.build?.hsr === true && saved.build?.tram !== true);
@@ -441,9 +582,14 @@ export const tramTrack = signal(saved.build?.tram === true);
  * drawn as off-street tram track is, so `tramTrack` is on with it; the street and real network snaps are off and the
  * track double while it is picked, and come back as they were when another type is. */
 export const buswayTrack = signal(saved.build?.tram === true && saved.build?.busway === true);
-/** T-2931: the track tool lays quad track (two pairs) instead of double; high-speed (T-3126) and tram (T-3166) too. */
+/** T-2931: the track count's More is on: the track tool lays one piece of `moreTracks` tracks instead of double (T-4776; 4
+ * from an old save's two pairs carries on as pairs); high-speed (T-3126) and tram (T-3166) too. */
 export const quadTrack = signal(saved.build?.tracks === 4 && saved.build?.busway !== true);
-/** T-3262: the track count the player last picked. Single is kept here while High speed or Tram shows it as
+/** T-3968: how many tracks More lays, 3 to `MAX_TRACKS`, 4 until the Advanced row's track count picks another;
+ * remembered in the browser. */
+const savedMore = saved.build?.more;
+export const moreTracks = signal<number>(Number.isInteger(savedMore) && savedMore! >= 3 && savedMore! <= MAX_TRACKS ? savedMore! : 4);
+/** T-3262: the track count the player last picked (4: More). Single is kept here while High speed or Tram shows it as
  * double, and comes back with Regular; it is what the browser remembers. */
 const countPicked = signal<1 | 2 | 4>(saved.build?.tracks === 1 || saved.build?.tracks === 4 ? saved.build.tracks : 2);
 export function setQuadTrack(on: boolean) {
@@ -453,6 +599,7 @@ export function setQuadTrack(on: boolean) {
     quadTrack.value = on;
     if (on) singleTrack.value = false;
     if (on && tramTrack.peek()) snapStreets.value = false; // quad tram is off-street track (T-3166)
+    resetBuildWays();
   });
 }
 /** T-3093: the track tool lays single track (0.6x the cost), beside double and quad; with any track type. */
@@ -464,6 +611,7 @@ export function setSingleTrack(on: boolean): boolean {
   batch(() => {
     singleTrack.value = on;
     if (on) quadTrack.value = false;
+    resetBuildWays();
   });
   return true;
 }
@@ -472,21 +620,32 @@ export function setDoubleTrack() {
   batch(() => {
     setQuadTrack(false);
     setSingleTrack(false);
+    resetBuildWays();
   });
 }
 /** the count the browser remembers (`build.tracks`) */
 export const trackCountPicked = (): 1 | 2 | 4 => countPicked.value;
-/** The design speed before High speed was picked, put back when Regular is picked again. */
-let designBeforeHsr: DesignSpeed | null = null;
+/** T-3968: the Advanced row's track count, 1 to `MAX_TRACKS`: single, double, or More laying `n`. */
+export function setTrackCount(n: number) {
+  if (n === 1) return void setSingleTrack(true);
+  if (n === 2) return setDoubleTrack();
+  batch(() => {
+    moreTracks.value = n;
+    setQuadTrack(true);
+    resetBuildWays();
+  });
+}
+/** The regular design speed before High speed or Tram was picked, put back when Regular is picked again. */
+let designBeforeType: DesignSpeed | null = null;
 /** The level before Tram was picked, put back when another type is. */
 let levelBeforeTram: Level | null = null;
 export type TrackType = 2 | "hsr" | "tram" | "busway";
 export const trackType = computed<TrackType>(() => (buswayTrack.value ? "busway" : tramTrack.value ? "tram" : highSpeed.value ? "hsr" : 2));
 /** T-3378: the street snaps as they were before Busway was picked, put back when it is left. */
 let snapsBeforeBusway: { streets: boolean; real: boolean } | null = null;
-/** The track bar's Regular / High speed choice. High speed sets the design speed to its top (the
- * player can step it down); leaving it puts back the speed there was before. One batch, so the track
- * tool never sees the old type with the new speed (T-1001). */
+/** The track bar's Regular / High speed / Tram choice. High speed and Tram set the design speed to
+ * their track limit (the player can step it); leaving them for Regular puts back the speed there was
+ * before. One batch, so the track tool never sees the old type with the new speed (T-1001, T-5238). */
 export function setTrackType(t: TrackType) {
   const was = highSpeed.peek(), wasTram = tramTrack.peek(), wasBusway = buswayTrack.peek();
   if ((t === "hsr" && was) || (t === "busway" && wasBusway) || (t === "tram" && wasTram && !wasBusway) || (t === 2 && !was && !wasTram)) return;
@@ -499,6 +658,7 @@ export function setTrackType(t: TrackType) {
       snapsBeforeBusway = null;
       singleTrack.value = countPicked.peek() === 1;
       quadTrack.value = countPicked.peek() === 4;
+      resetBuildWays();
       if (t === "tram") return;
     }
     if (t === "busway") {
@@ -506,17 +666,18 @@ export function setTrackType(t: TrackType) {
       snapStreets.value = snapRealTram.value = false;
       singleTrack.value = quadTrack.value = false;
       buswayTrack.value = true;
+      resetBuildWays();
       if (wasTram) return;
       t = "tram";
     }
+    if (!was && !wasTram) designBeforeType = designSpeed.peek();
     if (t === "tram") {
       if (quadTrack.peek()) snapStreets.value = false;
-      if (was && designBeforeHsr !== null) designSpeed.value = designBeforeHsr;
-      designBeforeHsr = null;
       highSpeed.value = false;
       levelBeforeTram = buildLevel.peek();
       tramTrack.value = true;
       buildLevel.value = 0;
+      designSpeed.value = TRACK_SPECS.tram.vCapKmh;
       return;
     }
     if (wasTram) {
@@ -525,13 +686,12 @@ export function setTrackType(t: TrackType) {
       levelBeforeTram = null;
     }
     if (t === "hsr") {
-      designBeforeHsr = designSpeed.peek();
       highSpeed.value = true;
-      designSpeed.value = DESIGN_SPEEDS[DESIGN_SPEEDS.length - 1];
+      designSpeed.value = TRACK_SPECS.highSpeed.vCapKmh;
     } else {
       highSpeed.value = false;
-      if (was && designBeforeHsr !== null) designSpeed.value = designBeforeHsr;
-      designBeforeHsr = null;
+      designSpeed.value = designBeforeType ?? TRACK_SPECS.regular.vCapKmh;
+      designBeforeType = null;
     }
   });
 }
@@ -589,7 +749,7 @@ if (typeof window !== "undefined") {
 void loadNunito().then(() => document.dispatchEvent?.(new Event("tw-fontchange")));
 effect(() => {
   if (VIDEO) return; // T-2774
-  const s = { tab: tab.value, theme:theme.value, shade: shade.value, display: display.value, dock: dockLayout.value, build: { level: buildLevel.value, ramp: autoRamp.value, hsr: highSpeed.value, tram: tramTrack.value, busway: buswayTrack.value, tracks: countPicked.value, keep: keepPlacing.value, snap: snapReal.value, tramSnap: snapRealTram.value, streets: snapStreets.value, roads: snapRoads.value, beside: snapBeside.value, design: designSpeed.value, fly: flyoverSpeed.value, advanced: buildAdvanced.value, platform: buildPlatform.value, tramPlatform: buildTramPlatform.value, oneTrack: stationOneTrack.value, stationKind: stationChoice.value, selectMode: selectMode.value }, guide: guideFinished.value, v: VERSION };
+  const s = { tab: tab.value, theme:theme.value, shade: shade.value, display: display.value, dock: dockLayout.value, build: { level: buildLevel.value, ramp: autoRamp.value, hsr: highSpeed.value, tram: tramTrack.value, busway: buswayTrack.value, tracks: countPicked.value, more: moreTracks.value, keep: keepPlacing.value, snap: snapReal.value, tramSnap: snapRealTram.value, streets: snapStreets.value, roads: snapRoads.value, beside: snapBeside.value, design: designSpeed.value, fly: flyoverSpeed.value, spacing: trackSpacing.value, advanced: buildAdvanced.value, platform: buildPlatform.value, tramPlatform: buildTramPlatform.value, template: stationTemplate.value, stationTracks: stationTracks.value, platforms: platformButtons.value, stationKind: stationChoice.value, selectMode: selectMode.value, deleteMode: deleteMode.value, selectScope: selectScope.value, modes: buildModes.value }, guide: guideFinished.value, v: VERSION };
   try {
     localStorage.setItem(STORE, JSON.stringify(s));
   } catch {

@@ -1,0 +1,631 @@
+//! WASM API for pending built-track and station moves (`MovePlan`, T-4864).
+
+use super::*;
+use crate::track::net::{face_plan, face_planned, MovePlan, PlatformAt};
+use std::collections::{BTreeMap, BTreeSet};
+
+impl TrackApi {
+    /// Refuse an edit with multiple issues (e.g. from `TrackWorld::trial`), keeping `self.issues`
+    /// populated for `issues()` / `issue_kinds()`.
+    pub(super) fn refuse_all(&mut self, issues: Vec<Issue>) -> u32 {
+        self.money_short = None;
+        self.issues = issues;
+        self.issues.len().max(1) as u32
+    }
+
+    /// Run `f` with `self.w` temporarily sketched to the current `MovePlan` (and optionally held
+    /// `face_plan` sides), then unsketch back to the live laid network. Zero overhead when empty.
+    /// Returns the sketch error rather than silently falling back to the laid view.
+    pub(super) fn try_with_planned_view<T>(
+        &mut self,
+        include_faces: bool,
+        f: impl FnOnce(&mut Self) -> Result<T, Issue>,
+    ) -> Result<T, Vec<Issue>> {
+        let plan = self.w.net.move_plan.clone();
+        let has_faces = include_faces
+            && (0..self.w.net.node_count() as u32)
+                .any(|n| self.w.net.node_ok(n) && self.w.net.station_built(n) && self.w.net.station_planned(n));
+        if plan.is_empty() && !has_faces {
+            return f(self).map_err(|i| vec![i]);
+        }
+        let ops = self.w.net.move_plan_ops(&plan, include_faces);
+        if ops.is_empty() {
+            return f(self).map_err(|i| vec![i]);
+        }
+        let inv = self.w.sketch_followed(Op::Batch(ops), include_faces)?;
+        let out = f(self).map_err(|i| vec![i]);
+        self.w.unsketch(inv);
+        out
+    }
+
+    /// Extract updated `MovePlan` entries from a geometry `Op` produced inside `try_with_planned_view`.
+    /// For any non-rigid reshaped edge that carries anchors not directly slid by `op`, projects
+    /// each anchor's pre-edit planned `(x, y)` onto the new polyline so stations stay visually
+    /// anchored where the player put them.
+    fn merge_op_into_plan(&mut self, op: &Op, rigid_edges: &[u32]) -> MovePlan {
+        let off_items = self.w.net.move_plan.off_items(&self.w.net);
+        let mut next = self.w.net.move_plan.clone();
+        let mut touched_edges: Vec<u32> = vec![];
+        let mut slid_anchors: BTreeSet<u32> = BTreeSet::new();
+        fn collect(net: &Network, op: &Op, next: &mut MovePlan, touched_edges: &mut Vec<u32>, slid_anchors: &mut BTreeSet<u32>) {
+            match op {
+                Op::Batch(v) => v.iter().for_each(|o| collect(net, o, next, touched_edges, slid_anchors)),
+                Op::Node { id, data: Some(nd) } => {
+                    if net.anchor_of(*id).is_none() {
+                        next.nodes.insert(*id, (nd.x, nd.y, nd.level));
+                    }
+                }
+                Op::Edge { id, data: Some(ed) } => {
+                    next.edges.insert(*id, (ed.pis.clone(), ed.kind));
+                    if !touched_edges.contains(id) {
+                        touched_edges.push(*id);
+                    }
+                }
+                Op::Station { node, data: Some(sd) } => {
+                    if let Some(mid) = sd.at.all().find_map(|p| match p {
+                        PlatformAt::On { along: Where::Mid(m), .. } => Some(*m),
+                        _ => None,
+                    }) {
+                        next.anchors.insert(*node, mid);
+                        slid_anchors.insert(*node);
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect(&self.w.net, op, &mut next, &mut touched_edges, &mut slid_anchors);
+
+        // Capture pre-edit planned positions of anchors on non-rigid reshaped edges.
+        let mut follow: Vec<(u32, u32, f64, f64, f64)> = vec![];
+        for &e in &touched_edges {
+            if rigid_edges.contains(&e) {
+                continue;
+            }
+            for m in self.w.net.stops_cut_on(e) {
+                if slid_anchors.contains(&m) {
+                    continue;
+                }
+                if let Some((_, old_mid)) = self.w.net.anchor_of(m) {
+                    let i = m as usize;
+                    follow.push((m, e, self.w.net.node_x[i], self.w.net.node_y[i], old_mid));
+                }
+            }
+        }
+        if !follow.is_empty() {
+            if let Ok(inv) = self.w.sketch(op.clone(), false) {
+                let net = &self.w.net;
+                for (m, e, ox, oy, old_mid) in follow {
+                    if !net.edge_ok(e) {
+                        continue;
+                    }
+                    let (s, _) = net.project(e, ox, oy);
+                    let half = net.platform_len(m) as f64 / 2.0;
+                    let reach = |which: u32| {
+                        let o = net.end_node(e, which);
+                        if net.platform_len(o) > 0 { net.platform_reach(o) } else { 0.0 }
+                    };
+                    let lo = half + reach(0) + 1.002;
+                    let hi = net.edge_len[e as usize] - half - reach(1) - 1.002;
+                    let s = if lo > hi {
+                        s.clamp(0.0, net.edge_len[e as usize])
+                    } else {
+                        s.clamp(lo, hi)
+                    };
+                    let s = (s * 1000.0).round() / 1000.0;
+                    if (s - old_mid).abs() > 0.001 || next.anchors.contains_key(&m) {
+                        next.anchors.insert(m, s);
+                    }
+                }
+                self.w.unsketch(inv);
+            }
+        }
+        next.remap_off_from(&self.w.net, &off_items);
+        next
+    }
+
+    /// Whether reshaping `id` should enter `MovePlan` (built edge or already touched by `MovePlan`).
+    pub(super) fn edge_uses_move_plan(&self, id: u32) -> bool {
+        let net = &self.w.net;
+        net.edge_ok(id) && (net.edge_built[id as usize] || net.move_plan.touches_edge(net, id))
+    }
+
+    /// Whether moving `nodes` should enter `MovePlan`.
+    pub(super) fn nodes_use_move_plan(&self, nodes: &[u32]) -> bool {
+        let net = &self.w.net;
+        nodes.iter().any(|&n| {
+            net.node_ok(n)
+                && (net.built_ports(n) > 0
+                    || (net.platform_len(n) > 0 && net.station_built(n))
+                    || net.move_plan.touches_node(net, n))
+        })
+    }
+
+    /// Reshape a built or planned edge into `MovePlan`, validated against the planned view.
+    pub(super) fn set_edge_pis_plan(&mut self, id: u32, pis: &[f64]) -> u32 {
+        let built = self.try_with_planned_view(true, |this| {
+            this.reshaped_inner(id, pis, true).map(|r| match &r.op {
+                Op::Batch(v) if v.is_empty() => None,
+                op => Some(this.merge_op_into_plan(op, &[])),
+            })
+        });
+        let next = match built {
+            Ok(Some(p)) => p,
+            Ok(None) => return self.noop(),
+            Err(i) => return self.refuse_all(i),
+        };
+        let trial_ops = self.w.net.move_plan_ops(&next, true);
+        if let Err(issues) = self.w.trial(Op::Batch(trial_ops)) {
+            return self.refuse_all(issues);
+        }
+        self.run(Op::MovePlan(next))
+    }
+
+    /// Preview reshaping a built or planned edge into `MovePlan`.
+    pub(super) fn preview_edge_plan(&mut self, id: u32, pis: &[f64]) -> Vec<f64> {
+        self.preview_speeds.clear();
+        self.preview_lanes.clear();
+        self.preview_member = false;
+        self.preview_marks.clear();
+        self.preview_ramps.clear();
+        self.preview_corners.clear();
+        let _ramps = self.w.net.edge_ok(id).then(|| geom::ramps_scope(self.w.net.edge_ramps(id)));
+        let built = self.try_with_planned_view(true, |this| {
+            this.reshaped_inner(id, pis, true).map(|r| {
+                let next = match &r.op {
+                    Op::Batch(v) if v.is_empty() => this.w.net.move_plan.clone(),
+                    op => this.merge_op_into_plan(op, &[]),
+                };
+                (r, next)
+            })
+        });
+        let (r, next) = match built {
+            Ok(v) => v,
+            Err(i) => {
+                self.refuse_all(i);
+                return vec![0.0; 5];
+            }
+        };
+        let trial_ops = self.w.net.move_plan_ops(&next, true);
+        let pieces: Vec<u32> = r.before.into_iter().chain([id]).chain(r.after).collect();
+        let (t, drawn) = self.trial_drawn(Op::Batch(trial_ops), |_| (), |net| draw::preview_reshaped(net, &pieces, id, &r.verts));
+        let (drawn, corners) = drawn.unzip();
+        self.preview_corners = corners.unwrap_or_default();
+        let mut out = self.preview_out(t.map(|v| v.0), &r.verts, &[], r.tracks, r.kind);
+        self.put_drawn(&mut out, 5 + 4 * r.verts.len(), drawn);
+        out
+    }
+
+    /// Move built or planned nodes / slide a built anchor station into `MovePlan`.
+    pub(super) fn move_nodes_plan(&mut self, nodes: &[u32], dx: f64, dy: f64, single_to: Option<(u32, f64, f64)>) -> u32 {
+        // Trackless built stations (ferry ports, BRT stations) stay excluded.
+        for &n in nodes {
+            if self.w.net.node_ok(n) && self.w.net.trackless(n) && self.w.net.station_built(n) {
+                return self.refuse(Issue::NodeInUse { node: n });
+            }
+        }
+        let built = self.try_with_planned_view(true, |this| {
+            let (dx, dy) = if let Some((node, x, y)) = single_to {
+                let Some(nd) = this.w.net.node_data(node) else {
+                    return Err(Issue::NoSuchNode { node });
+                };
+                (quant(x) - nd.x, quant(y) - nd.y)
+            } else {
+                (dx, dy)
+            };
+            this.moved_by_inner(nodes, dx, dy, true).map(|(op, _, rigid)| match &op {
+                Op::Batch(v) if v.is_empty() => None,
+                op => Some(this.merge_op_into_plan(op, &rigid)),
+            })
+        });
+        let next = match built {
+            Ok(Some(p)) => p,
+            Ok(None) => return self.noop(),
+            Err(i) => return self.refuse_all(i),
+        };
+        let trial_ops = self.w.net.move_plan_ops(&next, true);
+        if let Err(issues) = self.w.trial(Op::Batch(trial_ops)) {
+            return self.refuse_all(issues);
+        }
+        self.run(Op::MovePlan(next))
+    }
+
+    /// Preview moving built or planned nodes / sliding a built anchor station into `MovePlan`.
+    pub(super) fn preview_move_nodes_plan(&mut self, nodes: &[u32], dx: f64, dy: f64, single_to: Option<(u32, f64, f64)>) -> Vec<f64> {
+        self.preview_speeds.clear();
+        self.preview_lanes.clear();
+        self.preview_member = false;
+        self.preview_marks.clear();
+        for &n in nodes {
+            if self.w.net.node_ok(n) && self.w.net.trackless(n) && self.w.net.station_built(n) {
+                self.refuse(Issue::NodeInUse { node: n });
+                return vec![0.0; 3];
+            }
+        }
+        let built = self.try_with_planned_view(true, |this| {
+            let (dx, dy) = if let Some((node, x, y)) = single_to {
+                let Some(nd) = this.w.net.node_data(node) else {
+                    return Err(Issue::NoSuchNode { node });
+                };
+                (quant(x) - nd.x, quant(y) - nd.y)
+            } else {
+                (dx, dy)
+            };
+            this.moved_by_inner(nodes, dx, dy, true).map(|(op, shapes, rigid)| {
+                let next = match &op {
+                    Op::Batch(v) if v.is_empty() => this.w.net.move_plan.clone(),
+                    op => this.merge_op_into_plan(op, &rigid),
+                };
+                (shapes, next)
+            })
+        });
+        let (shapes, next) = match built {
+            Ok(v) => v,
+            Err(i) => {
+                self.refuse_all(i);
+                return vec![0.0; 3];
+            }
+        };
+        let trial_ops = self.w.net.move_plan_ops(&next, true);
+        self.preview_moved(Op::Batch(trial_ops), shapes)
+    }
+
+    /// Insert a PI into a built edge that is already in `MovePlan` (instead of splitting the laid
+    /// edge, avoiding topology drift between laid and planned states).
+    pub(super) fn add_point_move_plan(&mut self, id: u32, x: f64, y: f64) -> u32 {
+        let flat = self.try_with_planned_view(true, |this| {
+            let net = &this.w.net;
+            let Some(mut d) = this.editable(id) else {
+                return Err(Issue::NoSuchEdge { edge: id });
+            };
+            let len = net.edge_len[id as usize];
+            let s = net.project(id, x, y).0;
+            if s <= SPLIT_ROOM || s >= len - SPLIT_ROOM {
+                return Err(Issue::SplitPoint { edge: id });
+            }
+            let (px, py, _) = geom::pos_at(net.edge_pieces(id), s);
+            let level = crate::track::cost::level_of(geom::height_at(net.edge_vert(id), s));
+            let verts = vertices_of(net, &d, &[]);
+            let f = net.fit_edge(id, &verts);
+            let idx = (0..f.vert_s.len().saturating_sub(1))
+                .find(|&k| s >= f.vert_s[k] && s <= f.vert_s[k + 1])
+                .unwrap_or(d.pis.len());
+            d.pis.insert(idx.min(d.pis.len()), Pi::new(quant(px), quant(py), 0.0, level));
+            let mut out = Vec::with_capacity(d.pis.len() * 4);
+            for p in &d.pis {
+                out.extend([p.x, p.y, p.radius, p.level.levels()]);
+            }
+            Ok(out)
+        });
+        match flat {
+            Ok(pis) => self.set_edge_pis_plan(id, &pis),
+            Err(i) => self.refuse_all(i),
+        }
+    }
+
+    /// Build the `Op`s to construct the specified `MovePlan` groups (or all active groups when
+    /// `only_roots` is `None`), returning `(ops, remaining_plan)`. When `include_group_faces` is
+    /// true, also lays any held `face_plan` sides (T-4829) on built stations touched by those
+    /// groups (and their joined stop nodes), so `construct_move_group` and `move_plan_group_cost`
+    /// build and price the exact same batch.
+    pub(super) fn move_plan_construct_ops(&self, only_roots: Option<&[u32]>, include_off: bool, include_group_faces: bool) -> (Vec<Op>, MovePlan) {
+        let net = &self.w.net;
+        if net.move_plan.is_empty() {
+            return (vec![], MovePlan::default());
+        }
+        let applying = net.move_plan.subset(net, only_roots, include_off);
+        if applying.is_empty() {
+            return (vec![], net.move_plan.clone());
+        }
+        let roots: Vec<u32> = applying.groups(net).into_iter().map(|g| g.root).collect();
+        let remaining = net.move_plan.without_roots(net, &roots);
+        let mut ops = net.move_plan_ops(&applying, false);
+        if include_group_faces {
+            let mut touched: Vec<u32> = Vec::new();
+            for &n in applying.nodes.keys().chain(applying.anchors.keys()) {
+                if net.station_built(n) {
+                    touched.push(n);
+                }
+            }
+            for &e in applying.edges.keys() {
+                for m in net.stops_cut_on(e) {
+                    if net.station_built(m) {
+                        touched.push(m);
+                    }
+                }
+            }
+            for n in self.stop_nodes(&touched) {
+                if !net.station_built(n) {
+                    continue;
+                }
+                let mut updated = false;
+                for op in &mut ops {
+                    if let Op::Station { node, data: Some(sd) } = op {
+                        if *node == n {
+                            for p in sd.at.all_mut() {
+                                let PlatformAt::On { face, .. } = p;
+                                *face = face_planned(*face);
+                            }
+                            updated = true;
+                            break;
+                        }
+                    }
+                }
+                if !updated {
+                    if let Some(mut sd) = net.station_data(n) {
+                        let has_plan = sd.at.all().any(|p| matches!(p, PlatformAt::On { face, .. } if face_plan(*face) != 0));
+                        if has_plan {
+                            for p in sd.at.all_mut() {
+                                let PlatformAt::On { face, .. } = p;
+                                *face = face_planned(*face);
+                            }
+                            ops.push(Op::Station { node: n, data: Some(sd) });
+                        }
+                    }
+                }
+            }
+        }
+        ops.push(Op::MovePlan(remaining.clone()));
+        (ops, remaining)
+    }
+}
+
+#[wasm_bindgen]
+impl TrackApi {
+    /// Whether any built track or station has a pending geometry move (`MovePlan`).
+    pub fn has_move_plan(&self) -> bool {
+        !self.w.net.move_plan.is_empty()
+    }
+
+    /// Discard all pending geometry moves (`MovePlan`). Undoable. Returns 0 if cleared, 1 if empty.
+    pub fn discard_move_plan(&mut self) -> u32 {
+        if self.w.net.move_plan.is_empty() {
+            return 1;
+        }
+        self.run(Op::MovePlan(MovePlan::default()))
+    }
+
+    /// Discard one connected move group by its `root` id. Undoable. Returns 0 if removed, 1 if not found.
+    pub fn discard_move_group(&mut self, root: u32) -> u32 {
+        let next = self.w.net.move_plan.without_group(&self.w.net, root);
+        if next == self.w.net.move_plan {
+            return 1;
+        }
+        self.run(Op::MovePlan(next))
+    }
+
+    /// Switch one connected move group off or on (excluded from Construct all and quotes when off).
+    /// Undoable. Returns 0 if changed, 1 if not found or already in that state.
+    pub fn set_move_plan_off(&mut self, root: u32, off: bool) -> u32 {
+        let exists = self.w.net.move_plan.groups(&self.w.net).iter().any(|g| g.root == root);
+        if !exists {
+            return 1;
+        }
+        let mut next = self.w.net.move_plan.clone();
+        let changed = if off { next.off.insert(root) } else { next.off.remove(&root) };
+        if !changed {
+            return 1;
+        }
+        self.run(Op::MovePlan(next))
+    }
+
+    /// Construct one connected move group by its `root` id (even if switched off), together with
+    /// any held platform-face changes (`face_plan`) on built stations touched by the group.
+    pub fn construct_move_group(&mut self, root: u32) -> u32 {
+        let (ops, _) = self.move_plan_construct_ops(Some(&[root]), true, true);
+        if ops.is_empty() {
+            return self.refuse(Issue::NothingToConstruct);
+        }
+        self.commit(Op::Batch(ops), EditMode::charged())
+    }
+
+    /// Construct cost (US$M) of all active (non-`off`) pending move groups (excluding held
+    /// `face_plan` spreads, which `blueprint_cost_items` already prices separately).
+    pub fn move_plan_cost(&mut self) -> f64 {
+        let (ops, _) = self.move_plan_construct_ops(None, false, false);
+        if ops.is_empty() {
+            return 0.0;
+        }
+        self.w.trial(Op::Batch(ops)).map_or(0.0, |r| r.charge)
+    }
+
+    /// Construct cost (US$M) of a single pending move group `root`, matching `construct_move_group`.
+    pub fn move_plan_group_cost(&mut self, root: u32) -> f64 {
+        let (ops, _) = self.move_plan_construct_ops(Some(&[root]), true, true);
+        if ops.is_empty() {
+            return 0.0;
+        }
+        self.w.trial(Op::Batch(ops)).map_or(0.0, |r| r.charge)
+    }
+
+    /// Summary of every pending move group for the Build tab Cost breakdown:
+    /// `[group_count, then per group: root, off (1/0), cost US$M, node_count, edge_count, anchor_count,
+    /// ...node_ids, ...edge_ids, ...anchor_ids]`.
+    pub fn move_plan_groups(&mut self) -> Vec<f64> {
+        let groups = self.w.net.move_plan.groups(&self.w.net);
+        if groups.is_empty() {
+            return vec![];
+        }
+        let mut out = vec![groups.len() as f64];
+        for g in groups {
+            let (ops, _) = self.move_plan_construct_ops(Some(&[g.root]), true, false);
+            let cost = if ops.is_empty() { 0.0 } else { self.w.trial(Op::Batch(ops)).map_or(0.0, |r| r.charge) };
+            out.extend([
+                g.root as f64,
+                g.off as u8 as f64,
+                cost,
+                g.nodes.len() as f64,
+                g.edges.len() as f64,
+                g.anchors.len() as f64,
+            ]);
+            out.extend(g.nodes.iter().map(|&n| n as f64));
+            out.extend(g.edges.iter().map(|&e| e as f64));
+            out.extend(g.anchors.iter().map(|&m| m as f64));
+        }
+        out
+    }
+
+    /// Planned geometry overlay for map rendering (M2):
+    /// Empty when `MovePlan` is empty. Otherwise:
+    /// `[group_count, edge_count, node_count, anchor_count,
+    ///   per planned edge: id, group_root, off (1/0), tracks, kind, sample_count, ...samples (x, y, z),
+    ///   per planned node: id, group_root, off (1/0), x, y, level, heading, platform_len, slot_offs_count, ...slot_offs,
+    ///   per planned anchor: id, group_root, off (1/0), piece, mid, x, y, level, heading, platform_len, slot_offs_count,
+    ///     ...slot_offs, way_len, ...its platform way (`platform_way`'s layout),
+    ///   rails_len, ...the rails (`rail_polylines`' layout) of every planned piece and every piece pushed by a station the
+    ///     plan touches (`planned_spreads`)]`,
+    /// all as the plan lays them, its stations' spreads included.
+    pub fn move_plan_rows(&mut self) -> Vec<f64> {
+        let groups = self.w.net.move_plan.groups(&self.w.net);
+        if groups.is_empty() {
+            return vec![];
+        }
+        let mut edge_group: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
+        let mut node_group: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
+        let mut anchor_group: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
+        for g in &groups {
+            for &e in &g.edges {
+                edge_group.insert(e, (g.root, g.off));
+            }
+            for &n in &g.nodes {
+                node_group.insert(n, (g.root, g.off));
+            }
+            for &m in &g.anchors {
+                anchor_group.insert(m, (g.root, g.off));
+            }
+        }
+        // Include anchors standing on planned edges (e.g. shifted rigidly with both ends).
+        for (&e, &(root, off)) in &edge_group {
+            for m in self.w.net.stops_cut_on(e) {
+                anchor_group.entry(m).or_insert((root, off));
+            }
+        }
+
+        self.try_with_planned_view(true, |this| {
+            let (ops, mut drawn) = planned_spreads(&this.w.net, edge_group.keys().copied(), anchor_group.keys().chain(node_group.keys()).copied());
+            drawn.extend(edge_group.keys().copied());
+            // (the plan's spreads stored for these rows alone, so every reader of `spread_all` sees them; nothing between
+            // here and the unsketch can return, so the live spreads always come back)
+            let inv = if ops.is_empty() { None } else { this.w.sketch(Op::Batch(ops), false).ok() };
+            let rows = |net: &Network| -> Vec<f64> {
+                let mut out = vec![groups.len() as f64, 0.0, 0.0, 0.0];
+                let (mut n_edges, mut n_nodes, mut n_anchors) = (0usize, 0usize, 0usize);
+                for (&e, &(root, off)) in &edge_group {
+                    if !net.edge_ok(e) {
+                        continue;
+                    }
+                    n_edges += 1;
+                    let ei = e as usize;
+                    let mut pts = vec![];
+                    render_samples(net.edge_pieces(e), net.edge_vert(e), &mut pts);
+                    out.extend([
+                        e as f64,
+                        root as f64,
+                        off as u8 as f64,
+                        net.edge_tracks[ei] as f64,
+                        net.edge_kind[ei] as u8 as f64,
+                        (pts.len() / 3) as f64,
+                    ]);
+                    out.extend(pts);
+                }
+                for (&n, &(root, off)) in &node_group {
+                    if !net.node_ok(n) {
+                        continue;
+                    }
+                    n_nodes += 1;
+                    let ni = n as usize;
+                    let offs = net.station_slot_offs(n);
+                    out.extend([
+                        n as f64,
+                        root as f64,
+                        off as u8 as f64,
+                        net.node_x[ni],
+                        net.node_y[ni],
+                        net.node_level[ni].levels(),
+                        net.node_heading[ni],
+                        net.platform_len(n) as f64,
+                        offs.len() as f64,
+                    ]);
+                    out.extend(offs);
+                }
+                for (&m, &(root, off)) in &anchor_group {
+                    if !net.node_ok(m) {
+                        continue;
+                    }
+                    let Some((piece, mid)) = net.anchor_of(m) else { continue };
+                    n_anchors += 1;
+                    let mi = m as usize;
+                    let (x, y, heading) = if net.edge_ok(piece) {
+                        geom::pos_at(net.edge_pieces(piece), mid.clamp(0.0, net.edge_len[piece as usize]))
+                    } else {
+                        (net.node_x[mi], net.node_y[mi], net.node_heading[mi])
+                    };
+                    let offs = net.station_slot_offs(m);
+                    out.extend([
+                        m as f64,
+                        root as f64,
+                        off as u8 as f64,
+                        piece as f64,
+                        mid,
+                        x,
+                        y,
+                        net.node_level[mi].levels(),
+                        heading,
+                        net.platform_len(m) as f64,
+                        offs.len() as f64,
+                    ]);
+                    out.extend(offs);
+                    let way = super::polylines::platform_way_in(net, piece, mid, net.platform_len(m), &net.anchor_keys(m, piece));
+                    out.push(way.len() as f64);
+                    out.extend(way);
+                }
+                let rails = super::polylines::rail_polylines_in(net, &drawn);
+                out.push(rails.len() as f64);
+                out.extend(rails);
+                out[1] = n_edges as f64;
+                out[2] = n_nodes as f64;
+                out[3] = n_anchors as f64;
+                out
+            };
+            let out = rows(&this.w.net);
+            if let Some(inv) = inv {
+                this.w.unsketch(inv);
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+    }
+
+}
+
+/// The `Op::Spread`s that store, on `net` as the plan lays it, the spreads Construct would store for the anchor stations
+/// a plan touches (`stations` it moves or anchors on its pieces, and those pushing one of its `pieces`); a cluster with
+/// no room keeps its stored spread, as Construct's lenient pass does. Also the pieces of those stations' pushes, stored
+/// and new, so a parting the plan takes away is drawn too.
+fn planned_spreads(net: &Network, pieces: impl Iterator<Item = u32>, stations: impl Iterator<Item = u32>) -> (Vec<Op>, Vec<u32>) {
+    let stored = net.spread_all();
+    let mut roots: BTreeSet<u32> = stations.collect();
+    for e in pieces {
+        roots.extend(stored.on(e).iter().map(|&i| stored.pushes[i].0));
+    }
+    let (mut done, mut ops, mut drawn) = (BTreeSet::new(), vec![], vec![]);
+    for n in roots.into_iter().map(|n| net.spread_node(n)) {
+        if done.contains(&n) || !net.node_ok(n) || net.anchor_of(n).is_none() {
+            continue;
+        }
+        done.insert(n);
+        if !net.station_faced(n) {
+            drawn.extend(net.stored_spread(n).iter().map(|p| p.piece));
+            if !net.stored_spread(n).is_empty() {
+                ops.push(Op::Spread { node: n, pushes: vec![] });
+            }
+            continue;
+        }
+        let (cluster, res, _) = net.compute_station_spread_full(n, false);
+        done.extend(cluster.iter().copied());
+        if let Ok(pushes) = res {
+            drawn.extend(pushes.iter().chain(cluster.iter().flat_map(|&m| net.stored_spread(m))).map(|p| p.piece));
+            ops.extend(crate::track::world::cluster_spread_ops(net, n, &cluster, pushes));
+        }
+    }
+    (ops, drawn)
+}

@@ -6,7 +6,7 @@
 
 import { Fragment } from "preact";
 import { HelpTopicButton } from "../HelpPanel";
-import { capitalise, count, distance, distUnit, exact, speed } from "../../game/format";
+import { capitalise, count, distance, distUnit, exact, roughDistance, speed } from "../../game/format";
 import { modeColours } from "../../game/palette";
 import { PERIODS } from "../../game/periods";
 import { transitParts, tripTransit } from "../../game/transitModes";
@@ -20,7 +20,7 @@ import { shownPeriod } from "../../map/tripView";
 import { Actions, SegBar } from "../widgets";
 import { MarketTrip } from "./MarketTrip";
 import { legRows, PeriodRows, routeRow, StationLink } from "./RouteParts";
-import { equation, minFix1, minNum1, minRound, minText, modeName, noRoad, num1, pct1, pctShare, rideTip, roundTo, sumLine, termLabel, tripsAmount, tripWords, usd, type ModeId, type Term } from "./tripText";
+import { equation, minFix1, minNum1, minRound, minText, modeName, noRoad, num1, pct1, pctShare, rideTip, roundTo, sumLine, termLabel, tripsAmount, tripWords, usd, type ModeId, type Term } from "../../game/tripText";
 
 /** T-910: why the train is not offered. Too long a way to and from the trains says which end
  * holds it back: people drive to a station from home on trips of `rideMinKm` or more, and walk
@@ -102,9 +102,7 @@ const STANDS_FOR: Partial<Record<ModeId, "tripInspector.standsWalk" | "tripInspe
 /** The headline: the trips between the two places by mode as the view counts them (T-586), or,
  * when the view counts none, the representative trip's chances in the period shown. */
 function ModeBar({ t, mix, of }: { t: TripPeriod; mix: TripMix | null; of: string }) {
-  // T-2215: between two land parts no road joins, the counted walking and driving have no way (the
-  // far end's cells still split them as walk and drive, T-2256)
-  const m = mix ? { rail: mix.rail, walk: t.apart ? 0 : mix.walk, drive: t.apart ? 0 : mix.drive, none: t.apart ? mix.walk + mix.drive : 0 } : null;
+  const m = mix ? { rail: mix.rail, walk: mix.walk, drive: mix.drive, none: mix.none } : null;
   const n = m ? m.rail + m.walk + m.drive + m.none : 0;
   const model = n > 0 ? [m!.rail / n, m!.walk / n, m!.drive / n, m!.none / n] : [t.pTrain, t.pWalk, t.pDrive, t.pNone];
   // T-911: counted trips are whole people; the representative trip's chances stay as they are
@@ -433,15 +431,15 @@ export function TripInspector() {
   const carW = cityMinPerUsd(t);
   const pair = main ? t.pairs[main.pair] : null;  // T-586: the trips the view counts between the two places, and the trip the routes are read for
   const mix = v!.mix;
-  const n = mix ? mix.rail + mix.walk + mix.drive : 0;
+  const n = mix ? mix.rail + mix.walk + mix.drive + mix.none : 0;
   const day = shownDayPhrase.value;
   const period = PERIODS[q].name;
   const periodLow = lowerWord(period);
   const of = n >= 0.5 ? tr("tripInspector.ofTrips", { trips: trips(n, filter), day }) : n > 0 ? tr("tripInspector.ofTrips", { trips: tripWords(filter), day }) : tr("tripInspector.ofPeople", { period: periodLow });
   // T-911: the train riders the headline counts, in whole trips, for the route shares (none: the model's)
-  const riders = n > 0 ? wholePeople([mix!.rail, mix!.walk, mix!.drive], countedPeople(n))[0] || null : null;
+  const riders = n > 0 ? wholePeople([mix!.rail, mix!.walk, mix!.drive, mix!.none], countedPeople(n))[0] || null : null;
   const trainCounted = countsTrain(mix);
-  const countTip = n > 0 ? [tr("tripInspector.countTip", { amount: exact(n), trips: tripWords(filter), day }), ...(filter === "all" ? mix!.purposes.filter((p) => p.rail + p.walk + p.drive >= 0.5).map((p) => tr("tripText.labelValue", { label: purposeName(p.key), value: exact(p.rail + p.walk + p.drive) })) : [])].join("\n") : tr("tripInspector.straightLine", { distance: distance(t.distM) });
+  const countTip = n > 0 ? [tr("tripInspector.countTip", { amount: exact(n), trips: tripWords(filter), day }), ...(filter === "all" ? mix!.purposes.filter((p) => p.rail + p.walk + p.drive + p.none >= 0.5).map((p) => tr("tripText.labelValue", { label: purposeName(p.key), value: exact(p.rail + p.walk + p.drive + p.none) })) : [])].join("\n") : tr("tripInspector.straightLine", { distance: distance(t.distM) });
   const words = purposeWords(v!.purpose);
   const picked = tripPeriod.value !== null;
   const avg = (t.sampled ?? 0) > 1;
@@ -488,7 +486,7 @@ export function TripInspector() {
       <div class="h">{tr("tripText.byCar")}</div>
       {t.apart ? <p class="muted">{noRoad()}</p> : <ul class="rows">
         <li data-tip={tr("tripInspector.driveTip", { road: distance(1000 * t.driveRoadKm), line: distance(t.driveDistM), speed: speed(t.driveRoadKm / (Math.max(t.driveMin, 0.1) / 60)) }) + (avg ? `\n${avgTip}` : "")}>
-          <span class="grow">{tr("tripText.drive")}</span>
+          <span class="grow">{tr("tripText.driveRoad", { road: roughDistance(1000 * t.driveRoadKm) })}</span>
           <span class="val">{minText(t.driveMin)}</span>
         </li>
         <li data-tip={tr("tripInspector.parkingTip")}>
@@ -505,8 +503,8 @@ export function TripInspector() {
           { label: termLabel("drive"), real: num1(t.driveMin), weight: t.driveMin > 0 ? t.drivePerceived / t.driveMin : 1, perceived: t.drivePerceived },
           { label: termLabel("parking"), real: "", weight: 1, perceived: t.parkPerceived },
           ...(t.carOwnPerceived > 0 ? [{ label: termLabel("ownership"), real: usd(t.carOwnPerceived / carW), weight: carW, perceived: t.carOwnPerceived, usd: true }] : []),
-          // T-3624: a school trip weighs its car twice (sim everyday.rs SCHOOL_CAR_MUL); the rest of the road's cost is that
-          ...(v!.purpose === "school" && schoolExtra(t) > 0.05 ? [{ label: termLabel("driven by a parent"), real: "", weight: 1, perceived: schoolExtra(t) }] : []),
+          // T-3624: a school trip weighs its car twice (sim purpose.rs SCHOOL_ROW.car_mul); the rest of the road's cost is that
+          ...(v!.purpose === "school" && schoolExtra(t) > 0.05 ? [{ label: termLabel("driven by a parent"), real: "", weight: 1, perceived: schoolExtra(t) }] : []), // i18n-ignore: term id, worded by termLabel
         ], avg ? t.roadPerceived : undefined) + (avg ? `\n${avgTip}` : "")}>
           <span class="grow">{tr("tripText.effectiveTime")}</span>
           <span class="val">{minText(t.roadPerceived)}</span>

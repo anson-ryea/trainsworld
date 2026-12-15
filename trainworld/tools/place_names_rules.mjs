@@ -14,7 +14,7 @@ const HAN_COUNTRIES = new Set(["JP", "CN", "TW", "HK", "MO", "KR"]);
 
 /** Matches set by hand, where the rule picks a bigger unit of the same name over the city: Puebla's state (the city's
  * label is "Heroica Puebla de Zaragoza"), Puducherry's union territory, Siwan's district. */
-export const PINNED = { pue: "Q125293", pud: "Q639421", maj: "Q2234098" };
+export const PINNED = { pue: "Q125293", pud: "Q639421", maj: "Q2234098", xxx: "Q1363262" };
 
 /** Names set by hand where the metro's name is a region, not the city its centre lies in (the registry's "Osaka" is
  * Keihanshin, four prefectures, shown as Kansai; Hyogo's players read 大阪 as another prefecture). Wins over Wikidata. */
@@ -38,13 +38,15 @@ export const HAND_LABELS = {
 };
 
 const UA = "trainworld-l10n/1.0 (rail game city names; batch label fetch)";
+/** Wikidata cuts a query off at 60 s; a request silent for longer is hung (a --zones run sat 13 min with no output, 2026-11-18). */
+const TIMEOUT_MS = 120e3;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function get(url, init = {}) {
   for (let attempt = 0; ; attempt++) {
     let r, json;
-    try { // a dropped connection, or a query cut off by the endpoint's timeout (truncated JSON): ask again
-      r = await fetch(url, { ...init, headers: { "User-Agent": UA, ...(init.headers ?? {}) } });
+    try { // a dropped or silent connection (no answer in TIMEOUT_MS), or a query cut off by the endpoint's timeout (truncated JSON): ask again
+      r = await fetch(url, { ...init, headers: { "User-Agent": UA, ...(init.headers ?? {}) }, signal: AbortSignal.timeout(TIMEOUT_MS) });
       if (r.ok) json = JSON.parse(await r.text());
     } catch (e) {
       if (attempt >= 5) throw e;

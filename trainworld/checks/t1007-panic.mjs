@@ -2,7 +2,7 @@
 // is undone, an idle or read panic keeps the state, the fourth in a minute leaves the model down.
 //   BASE=http://localhost:6132/ node trainworld/checks/t1007-panic.mjs   (about 2 minutes)
 import { readFile } from 'node:fs/promises';
-import { launchChrome, importSave, demandFinal, REAL_SAVE } from './lib.mjs';
+import { GAME_NAVIGATION, launchChrome, importSave, demandFinal, REAL_SAVE } from './lib.mjs';
 const BASE = process.env.BASE ?? 'http://localhost:6132/';
 const { ctx, close } = await launchChrome({ prefix: 'tw-t1007-' });
 const page = await ctx.newPage();
@@ -19,13 +19,13 @@ const fp = () => page.evaluate(() => {
 const edit = (op) => page.evaluate((op) => window.tw.client.edit(op), op);
 const settle = (ms = 2500) => page.waitForTimeout(ms);
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
   await settle(1500);
   // ---- phase A: a new game, track placed by edits
   const route = (lng, lat, lng2, lat2) => page.evaluate(([a, b, c, d]) => {
     const p = window.tw.lngLatToPack(a, b), q = window.tw.lngLatToPack(c, d);
-    return window.tw.client.edit({ op: 'route', from: { kind: 'free', x: p.x, y: p.y, level: 0 }, to: { kind: 'free', x: q.x, y: q.y, level: 0 }, pis: [], single: false });
+    return window.tw.client.edit({ op: 'route', from: { kind: 'free', x: p.x, y: p.y, level: 0 }, to: { kind: 'free', x: q.x, y: q.y, level: 0 }, pis: [], tracks: 2 });
   }, [lng, lat, lng2, lat2]);
   const f0 = await fp();
   const a1 = await route(-74.30, 40.65, -74.24, 40.65);
@@ -47,7 +47,7 @@ try {
   check('A3 changed the state', f3 !== f1);
   const pv = await page.evaluate(() => new Promise((res) => {
     const p = window.tw.lngLatToPack(-74.40, 40.60), q = window.tw.lngLatToPack(-74.35, 40.60);
-    window.tw.client.preview({ from: { kind: 'free', x: p.x, y: p.y, level: 0 }, to: { kind: 'free', x: q.x, y: q.y, level: 0 }, pis: [], single: false }, (a) => res({ ok: a.ok, pts: a.pts.length, issues: a.issues }));
+    window.tw.client.preview({ from: { kind: 'free', x: p.x, y: p.y, level: 0 }, to: { kind: 'free', x: q.x, y: q.y, level: 0 }, pis: [], tracks: 2 }, (a) => res({ ok: a.ok, pts: a.pts.length, issues: a.issues }));
   }));
   check('A4 ghost preview works', pv.ok && pv.pts > 0, JSON.stringify(pv));
   // a panic with nothing in flight (the model's borrow held): the state stays
@@ -63,15 +63,28 @@ try {
   const q = await page.evaluate(() => window.tw.client.query({ what: 'lineMarks', line: 0 }).then((d) => d.length >= 0));
   check('A7 queries answer', q === true);
   // ---- the fourth panic in a minute leaves the model down, with a reload notice
-  await page.evaluate(() => window.tw.client.debugPanic('now'));
+  await page.evaluate(() => window.tw.client.debugPanic('read'));
   await settle();
   // T-4109: the stopped notice is a banner with Reload, not a toast, and an edit after it adds no toast
   const banner = await page.locator('.demand-stopped-note').allInnerTexts();
   check('B1 down notice', banner.length === 1 && /Reload the page/.test(banner[0]), JSON.stringify(banner));
   const a4 = await route(-74.0, 40.58, -73.95, 40.58);
   check('B2 edits are refused cleanly when down', !a4.ok && a4.issues.length === 0, JSON.stringify(a4));
+  const report = await page.evaluate(async () => {
+    const { stateReport } = await import('/src/game/diagnostics.ts');
+    const { clockSection, noteClockTrouble } = await import('/src/game/diagnosticsExport.ts');
+    for (let i = 0; i < 12; i++) {
+      await window.tw.client.query({ what: 'lineMarks', line: 0 });
+      noteClockTrouble('error', 'late error');
+    }
+    const { clock } = await clockSection({ dead: () => 'stopped', diagnosis: stateReport, save: async () => null });
+    return [clock.diagnosis, clock.troubles.at(-1)?.message];
+  });
+  check('B3 feedback and download keep the terminal read panic and repair limit', report.every(s =>
+    s?.includes('Rust panic in debugPanic, last edit route') && !s.includes('Rust panic in edit route') && s.includes('repairs attempted: 3') && s.includes('too many panics') &&
+    /\n\s+at /.test(s) && !s.includes('recursive use')), JSON.stringify(report));
   // ---- phase C: the real save, after a reload (own page state)
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
   await settle(1500);
   const bytes = await readFile(REAL_SAVE);

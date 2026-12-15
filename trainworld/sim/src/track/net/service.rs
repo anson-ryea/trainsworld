@@ -54,9 +54,8 @@ impl Network {
         moved
     }
     /// T-3542: the hours line `l` splits its day at: its own, else the game's (bus and ferry lines
-    /// too, T-3767); a quad twin its line's.
+    /// too, T-3767).
     pub fn hours(&self, l: usize) -> Cuts {
-        let l = match self.line_twin.get(l) { Some(super::twin::Twin::Of(p)) => *p as usize, _ => l };
         // a line's own hours go with its own periods (a line following the game's periods follows its hours)
         if self.line_rows.get(l).copied().unwrap_or(0) == 0 {
             return self.hours_default;
@@ -74,7 +73,7 @@ impl Network {
         };
         let moved: Vec<u32> = (0..self.line_count() as u32).filter(|&l| self.line_ok(l) && match line {
             None => true,
-            Some(id) => l == id || self.line_twin_of(l) == super::twin::Twin::Of(id),
+            Some(id) => l == id,
         }).collect();
         self.touch.schedules.extend(moved);
         Ok(old)
@@ -112,6 +111,9 @@ impl Network {
         fix(&mut self.line_phase_rest, &new, &gone, 0.0);
         fix(&mut self.line_split_rest, &new, &gone, 0.5);
         fix(&mut self.line_pace_rest, &new, &gone, 0.0);
+        fix(&mut self.line_offset, &new, &gone, None);
+        fix(&mut self.line_offset_rest, &new, &gone, None);
+        fix(&mut self.line_hold_rest, &new, &gone, 0.0);
         for kept in [&mut self.settle_kept, &mut self.settle_kept_rest] {
             kept.retain(|k| !gone.contains(&k.1));
             let add: Vec<_> = kept.iter().flat_map(|k| new.iter().filter(move |n| n.1 == k.1).map(move |n| (k.0, n.0, k.2, k.3, k.4))).collect();
@@ -119,9 +121,8 @@ impl Network {
         }
     }
     /// T-3542: the rows line `l` sets its trains in (3, 4 or 5): its own, else the game's
-    /// (`rows_default`), bus and ferry lines too (T-3767); a quad twin its line's.
+    /// (`rows_default`), bus and ferry lines too (T-3767).
     pub fn rows(&self, l: usize) -> usize {
-        let l = match self.line_twin.get(l) { Some(super::twin::Twin::Of(p)) => *p as usize, _ => l };
         (match self.line_rows.get(l).copied().unwrap_or(0) { 0 => self.rows_default, r => r } as usize).clamp(ROWS_MIN, ROWS_MAX)
     }
     /// The place (`params::places`) whose value line `l` runs in slot `s`; where its hours put more
@@ -177,10 +178,22 @@ impl Network {
     }
     /// T-3542: the most whole trains any of line `l`'s places runs in slot `s` (the fleet there).
     pub fn trains_most(&self, l: usize, s: usize) -> u32 {
-        match (self.mixed(l, s), self.trains_of(l)) {
-            (Some(w), Some(t)) => (0..5).filter(|&k| w[k] > 0.0).map(|k| t[k]).max().unwrap_or(0),
-            _ => self.trains_at(l, s),
+        self.trains_of(l).map_or(0, |t| self.most_at(l, s, t))
+    }
+
+    fn most_at(&self, l: usize, s: usize, t: [u32; 5]) -> u32 {
+        match self.mixed(l, s) {
+            Some(w) => (0..5).filter(|&k| w[k] > 0.0).map(|k| t[k]).max().unwrap_or(0),
+            None => t[self.place(l, s)],
         }
+    }
+
+    pub(crate) fn count_fleet(&self, l: usize, row: usize) -> Option<[u32; SLOTS]> {
+        if self.auto_of(l).is_some() || self.daily_of(l).is_some() {
+            return None;
+        }
+        let counts = if row == WEEKEND { self.weekend_places_by(l, |_, _| None) } else { self.trains_of(l) }?;
+        Some(std::array::from_fn(|s| self.most_at(l, s, counts)))
     }
     /// T-3542: what a settle keeps a line by in slot `s` (`settle_kept`): its trains there, or where
     /// its hours mix places a hash of their counts, so another count there is another state.
@@ -355,13 +368,89 @@ impl Network {
         }
     }
 
-    /// T-3521: whether any line's weekend setting is other than the weekdays' trains at 100%.
+    /// T-3521: whether any line's weekend setting is other than the weekdays' trains at 100%,
+    /// or any exact daily line has its own weekend departures (T-5116).
     pub fn any_weekend(&self) -> bool {
-        self.line_weekend.iter().any(|w| *w != Weekend::default())
+        self.line_weekend.iter().enumerate().any(|(l, w)| *w != Weekend::default() && self.daily_of(l).is_none())
+            || self.line_daily.iter().enumerate().any(|(l, d)| self.line_ok(l as u32) && d.as_ref().is_some_and(|x| x.has_weekend()))
     }
     /// T-1925: a line's departure phase per level, seconds (`line_phase`; 0 where none is set).
     pub fn line_phase_of(&self, l: u32) -> [f32; SLOTS] {
         self.line_phase.get(l as usize).copied().unwrap_or([0.0; SLOTS])
+    }
+    /// T-3742: the offset line `l`'s departures in slot `s` are held at (`line_offset`), None where the spacing places them.
+    pub fn offset_at(&self, l: u32, s: usize) -> Option<f32> {
+        let v = if self.placing_rest { &self.line_offset_rest } else { &self.line_offset };
+        v.get(l as usize).and_then(|o| o[s])
+    }
+    /// T-4550: line `l`'s moved trains as the player made them (`line_moves`; none for most).
+    pub fn stored_moves(&self, l: usize) -> super::super::moves::Moves {
+        self.line_moves.get(l).cloned().unwrap_or_default()
+    }
+    /// T-4550: put line `l`'s moved trains as the player made them (replacing them), sorted; what it put.
+    pub fn set_stored_moves(&mut self, l: usize, v: Vec<super::super::moves::Move>) -> super::super::moves::Moves {
+        if self.line_moves.len() <= l {
+            self.line_moves.resize(l + 1, Default::default());
+        }
+        self.line_moves[l] = super::super::moves::sorted(v);
+        self.line_moves[l].clone()
+    }
+    /// T-4550: whether line `l` has auto-space on (`line_autospace`).
+    pub fn autospace(&self, l: usize) -> bool {
+        self.line_autospace.get(l).copied().unwrap_or(false)
+    }
+    /// T-4558: turn line `l`'s auto-space on or off; what it was.
+    pub fn set_autospace(&mut self, l: usize, on: bool) -> bool {
+        if self.line_autospace.len() <= l {
+            self.line_autospace.resize(l + 1, false);
+        }
+        std::mem::replace(&mut self.line_autospace[l], on)
+    }
+    /// T-5116: line `l`'s exact daily schedule (`line_daily`), None when in period mode.
+    pub fn daily_of(&self, l: usize) -> Option<&std::rc::Rc<super::super::daily::DailySchedule>> {
+        self.line_daily.get(l).and_then(|d| d.as_ref())
+    }
+    /// T-5116: set line `l`'s exact daily schedule; returns the previous one.
+    pub fn set_daily(&mut self, l: usize, d: Option<std::rc::Rc<super::super::daily::DailySchedule>>) -> Option<std::rc::Rc<super::super::daily::DailySchedule>> {
+        if self.line_daily.len() <= l {
+            self.line_daily.resize(l + 1, None);
+        }
+        let prev = std::mem::replace(&mut self.line_daily[l], d);
+        if prev != self.line_daily[l] {
+            self.touch.schedules.push(l as u32);
+        }
+        prev
+    }
+    /// T-4510: `offset_at` for line `l`'s weekend departures (`line_offset_rest`).
+    pub fn offset_rest_at(&self, l: u32, s: usize) -> Option<f32> {
+        if self.placing_rest { return None }
+        self.line_offset_rest.get(l as usize).and_then(|o| o[s])
+    }
+    /// T-4510: whether any slot of line `l`'s weekends is held (`offset_rest_at`).
+    pub fn any_offset_rest(&self, l: u32) -> bool {
+        !self.placing_rest && self.line_offset_rest.get(l as usize).is_some_and(|o| o.iter().any(|x| x.is_some()))
+    }
+    /// T-4510: whether any line's weekends are held anywhere.
+    pub fn any_rest_holds(&self) -> bool {
+        !self.placing_rest && self.line_offset_rest.iter().any(|o| o.iter().any(|x| x.is_some()))
+    }
+    /// T-4510: line `l`'s departure phase on weekends as they run: where it has its own weekend (`runs_own_weekend`)
+    /// that phase, else the weekdays', and each slot held on weekends (`line_offset_rest`) at its held phase.
+    pub fn weekend_phase_of(&self, l: u32) -> [f32; SLOTS] {
+        let mut p = if self.runs_own_weekend(l as usize) { self.line_phase_rest_of(l) } else { self.line_phase_of(l) };
+        self.overlay_rest_holds(l, &mut p);
+        p
+    }
+    /// T-4510: the slots of `p` (a weekend phase of line `l`) that are held, put at their held phase.
+    pub fn overlay_rest_holds(&self, l: u32, p: &mut [f32; SLOTS]) {
+        if self.placing_rest { return }
+        if let (Some(o), Some(h)) = (self.line_offset_rest.get(l as usize), self.line_hold_rest.get(l as usize)) {
+            for s in 0..SLOTS { if o[s].is_some() { p[s] = h[s]; } }
+        }
+    }
+    /// T-3742: whether any slot of line `l` is held (`offset_at`).
+    pub fn any_offset(&self, l: u32) -> bool {
+        self.line_offset.get(l as usize).is_some_and(|o| o.iter().any(|x| x.is_some()))
     }
     /// T-2973: the headway a count line keeps to run in step at a merge per level (`line_pace`).
     pub fn line_pace_of(&self, l: u32) -> [f32; SLOTS] {

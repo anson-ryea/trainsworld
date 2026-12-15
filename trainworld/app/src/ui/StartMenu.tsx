@@ -10,14 +10,17 @@ import { HOME_CITY, isCity } from "../game/cities";
 import { choosing, diedSlot } from "../game/loading";
 import { display, dropMarket } from "../game/ui";
 import { FeedbackOpen } from "./FeedbackPanel";
-import { CoarseDemandCheck, IntercityCheck, MoreCoresCheck, UiScaleStepper } from "./SettingsTab";
-import { failLists, listSlots, newGameName, StorageReadError, type SaveSlot } from "../workers/saveFile";
+import { CoarseDemandCheck, CoresRow, IntercityCheck, UiScaleStepper } from "./SettingsTab";
+import { deleteClipsOf, failLists, listOtherDbCloudIds, listOtherDbSlots, listSlots, newGameName, readOtherDbSlot, slotName, StorageReadError, writeClonedSlot, type SaveSlot } from "../workers/saveFile";
+import type { AccountGame } from "../workers/cloud";
+import { BETA_BUILD, OTHER_SAVE_DB, otherChannelHref } from "../game/trackBuild";
+import { session } from "../game/account";
 import { backupChoice, CHOICE_PARAMS, exportSlot, fileChoice, type GameChoice } from "../workers/clockClient";
 import { groupHeads, groupVersions, type GameGroup, type Version } from "../workers/versions";
 import { saveRefusal } from "../game/memoryCheck";
 import { overBudget } from "../game/memoryEstimate";
 import { MemoryWarn } from "./MemoryWarn";
-import { blockKeysOutside } from "./keys";
+import { blockKeysOutside } from "../game/keys";
 import { NewGameSheet } from "./NewGame";
 import { newGameEnd, setStartAt } from "./locate";
 import { StartLogo } from "./StartLogo";
@@ -28,28 +31,26 @@ import { DeleteAsk, pickSaveFile, SlotFacts, SlotThumb, SlotTitle, useBackups, V
 import { Icon } from "./widgets";
 import { Changelog } from "./Changelog";
 import { CommunityButton } from "./Community";
-import { dismissUpdate, updateToShow } from "./updates";
-import { accountBackupFile, accountList, accountOnly, cardOf, damagedAccount, deleteOwed, deleteVersions, downloadAccountGame, downloadFailure, exportAccountGame, pinnedFile, settleOnStart, slotsChanged, stopStartSettle } from "../game/accountGames";
+import { checkBetaActive, dismissBetaBanner, dismissUpdate, updateToShow } from "./updates";
+import { accountBackupFile, accountList, accountOnly, accountOtherOnly, cardOf, damagedAccount, deleteOwed, deleteVersions, downloadAccountGame, downloadFailure, exportAccountGame, fetchAccountGame, pinnedFile, settleOnStart, slotsChanged, stopStartSettle } from "../game/accountGames";
 import { t } from "../i18n";
 import { takeOpenFailNotice } from "../game/openFailures";
-
-declare const __TW_VERSION__: string | undefined;
-/** The build's commit count (vite.config.ts), "dev" on a dev server. */
-const VERSION = typeof __TW_VERSION__ === "string" ? __TW_VERSION__ : "dev";
+import { VERSION } from "../game/buildInfo";
 
 /** The game the URL chooses, or null for the menu: `?new=1` a new game that owns no slot (T-320),
  * normal in New York unless `&mode=sandbox` or `&city=<zone id>` say otherwise (T-728), `&side=left|right` its
  * running side (T-3297);
- * `?synth=1`, `?demandTest=1`, `?paused=1` and `?continue=1` the game opened last; `?slot=<key>` and
+ * `?paused=1` and `?continue=1` the game opened last; `?slot=<key>` and
  * `?load=file|restore|new` the game the saves panel picked (T-1196); `?next=new` the menu, which starts the
- * saves panel's new game (T-3478). */
+ * saves panel's new game (T-3478). Each choice keeps the address it came from (T-6180: a Try again opens it again). */
 export function choiceFromUrl(): GameChoice | null {
+  const url = location.href;
   const q = new URLSearchParams(location.search);
   const on = (k: string) => q.get(k) === "1";
   if (on("new")) {
     const city = q.get("city");
     const side = q.get("side");
-    return { fresh: true, newGame: true, game: { mode: q.get("mode") === "sandbox" ? "sandbox" : "normal", start: isCity(city) ? city! : HOME_CITY, ...(side === "left" || side === "right" ? { rightHand: side === "right" } : {}) } };
+    return { url, fresh: true, newGame: true, game: { mode: q.get("mode") === "sandbox" ? "sandbox" : "normal", start: isCity(city) ? city! : HOME_CITY, ...(side === "left" || side === "right" ? { rightHand: side === "right" } : {}) } };
   }
   // T-1196: a page reloaded into the game picked in the saves panel; the switch leaves the address
   // bar, so a reload from there goes to the menu (or, `?paused=1`, the game opened last)
@@ -61,19 +62,22 @@ export function choiceFromUrl(): GameChoice | null {
     if (load) u.searchParams.delete("paused");
     history.replaceState(history.state, "", u.href);
   }
-  if (slot) return { slot };
+  if (slot) return { url, slot };
+  // T-6180: the pending's id; an address without one (written before ids) still opens a pending game, found missing
+  const pending = q.get("p") || "missing";
   if (load === "new") {
     const city = q.get("city");
-    return { pending: true, newGame: !on("real"), game: { mode: q.get("mode") === "sandbox" ? "sandbox" : "normal", ...(isCity(city) ? { start: city! } : {}) } };
+    return { url, pending, newGame: !on("real"), game: { mode: q.get("mode") === "sandbox" ? "sandbox" : "normal", ...(isCity(city) ? { start: city! } : {}) } };
   }
-  if (load) return { pending: true, ...(q.get("trips") === "off" ? { noTrips: true } : {}) };
+  // `?nodemand=1` (T-5478, checks only): the same light load as `?trips=off`, kept in the address across the load's reload
+  if (load) return { url, pending, ...(q.get("trips") === "off" || on("nodemand") ? { noTrips: true } : {}) };
   if (next === "new") {
     const city = q.get("city");
     const at = (q.get("at") ?? "").split(",").map(Number);
-    nextNew = { choice: { pending: true, newGame: !on("real"), game: { mode: q.get("mode") === "sandbox" ? "sandbox" : "normal", ...(isCity(city) ? { start: city! } : {}) } }, at: at.length === 3 && at.every(Number.isFinite) ? { center: [at[0], at[1]], zoom: at[2] } : null };
+    nextNew = { choice: { url, pending, newGame: !on("real"), game: { mode: q.get("mode") === "sandbox" ? "sandbox" : "normal", ...(isCity(city) ? { start: city! } : {}) } }, at: at.length === 3 && at.every(Number.isFinite) ? { center: [at[0], at[1]], zoom: at[2] } : null };
     return null;
   }
-  if (on("synth") || on("demandTest") || on("paused") || on("continue")) return {};
+  if (on("paused") || on("continue")) return { url };
   return null;
 }
 
@@ -112,21 +116,37 @@ function UpdateRow({ onChangelog }: { onChangelog: () => void }) {
   </div>;
 }
 
+/** T-5217: opt-in banner for the 0.5 beta on live 0.4, gated by beta/beta.json. */
+function BetaOptInRow() {
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    const ctl = new AbortController();
+    void checkBetaActive(ctl.signal).then((active) => { if (!ctl.signal.aborted && active) setShow(true); });
+    return () => ctl.abort();
+  }, []);
+  if (!show) return null;
+  const hide = () => { dismissBetaBanner(); setShow(false); };
+  return <div class="start-update start-beta-optin">
+    <span class="start-update-line">{t("beta.optInLine")}</span>
+    <a class="btn" href={otherChannelHref()}>{t("beta.optInButton")}</a>
+    <button class="btn icon mini" aria-label={t("startMenu.hideUpdate")} data-tip={t("startMenu.hideUpdate")} onClick={hide}><Icon.cross /></button>
+  </div>;
+}
+
 /** T-3630: the settings that matter before a game loads, in a small panel over the foot's gear. */
 function StartSettings() {
   return <div class="start-settings" role="group" aria-label={t("dock.settings")}>
     <div class="checks">
       <IntercityCheck />
       <CoarseDemandCheck />
-      <MoreCoresCheck />
     </div>
+    <CoresRow />
     <div class="slider start-scale"><span>{t("settingsTab.uiScale")}</span><UiScaleStepper /></div>
   </div>;
 }
 
 /** T-3630: the menu's foot, on the menu and the new game sheet alike: the build, About, Submit feedback (one click,
- * in words), the language and a gear for the settings that matter before a game loads. Under the update row, in
- * one column with it, so neither covers the other on a phone. */
+ * in words), the language and a gear for the settings that matter before a game loads. */
 function StartFoot({ update }: { update: ComponentChildren }) {
   const [open, setOpen] = useState(false);
   const foot = useRef<HTMLDivElement>(null);
@@ -148,11 +168,11 @@ function StartFoot({ update }: { update: ComponentChildren }) {
     return () => ro.disconnect();
   }, []);
   return <div class="start-bottom" ref={bottom}>
-    {update}
+    <div class="start-updates">{update}</div>
     <div class="start-foot" ref={foot}>
       {open && <StartSettings />}
       <div class="start-foot-line">
-        <span class="start-version">{t("startMenu.build", { version: VERSION })}</span>
+        <span class="start-version">{BETA_BUILD ? t("beta.version") : t("startMenu.build", { version: VERSION })}</span>
         <AboutLink class="start-link" />
         <FeedbackOpen class="start-link" />
         <LanguageSelect class="start-lang" />
@@ -163,6 +183,15 @@ function StartFoot({ update }: { update: ComponentChildren }) {
   </div>;
 }
 
+/** T-5215: discreet beta channel badge and link back to live 0.4. */
+function BetaBar() {
+  if (!BETA_BUILD) return null;
+  return <div class="beta-bar">
+    <span class="beta-badge" data-tip={t("beta.topTip")}>{t("beta.badge")}</span>
+    <a class="start-link beta-back" href={otherChannelHref()}>{t("beta.returnTo04")}</a>
+  </div>;
+}
+
 function Menu({ slots: first0, unread: unread0, pick: pickGame, settling }: { slots: SaveSlot[]; unread: boolean; pick: (c: GameChoice) => void; settling: Promise<void> }) {
   // T-3630: a game opened here has intercity trips as the foot's setting says; the warning's lite button unticks it
   const pick = (c: GameChoice, lite = false) => { if (lite) dropMarket(); pickGame(c); };
@@ -170,10 +199,11 @@ function Menu({ slots: first0, unread: unread0, pick: pickGame, settling }: { sl
   // T-2810: out in the menu's own element, away from the card's zoom
   const [changelog, setChangelog] = useState(false);
   // T-1612: Load from file is for someone who has played here: a saved game, or a game played before
-  // (the slot opened last is remembered even once its save is deleted)
-  const [returning] = useState(() => first0.length + accountOnly(first0).length > 0 || playedBefore() || unread0);
+  // (the slot opened last is remembered even once its save is deleted); T-5215: or saves from the other channel
+  const [hadAny] = useState(() => first0.length + accountOnly(first0).length > 0 || playedBefore() || unread0);
   // T-1441: a first visit, with no saved game to pick, opens on the new game sheet
-  const [sheet, setSheet] = useState(!returning);
+  const [sheet, setSheet] = useState(!hadAny);
+  const manualSheet = useRef(false);
   useEffect(() => { if (!sheet) first.current?.focus(); }, [sheet]);
   // T-988: the slots again once the account has settled them (downloads, deletions, forks)
   const [slots, setSlotsOnly] = useState(first0);
@@ -182,6 +212,28 @@ function Menu({ slots: first0, unread: unread0, pick: pickGame, settling }: { sl
   const setSlots = (s: SaveSlot[]) => { setSlotsOnly(s); setUnread(false); };
   const changed = slotsChanged.value;
   useEffect(() => { if (changed) void listSlots().then(setSlots, () => {}); }, [changed]);
+  // T-5215: load the other channel's slots after render so the menu never blocks on reading the other DB, and refresh on
+  // slotsChanged so sign-out-and-remove clears deleted cards immediately; in live, gate accountOnly on sync: ids first
+  const [otherSlots, setOtherSlots] = useState<SaveSlot[]>([]);
+  const [otherIds, setOtherIds] = useState<ReadonlySet<string> | null>(() => OTHER_SAVE_DB && !BETA_BUILD ? null : new Set());
+  useEffect(() => {
+    if (!OTHER_SAVE_DB) return;
+    let live = true;
+    if (!BETA_BUILD) {
+      void listOtherDbCloudIds(OTHER_SAVE_DB).then((ids) => {
+        if (!live) return;
+        setOtherIds(ids);
+        if ((accountOnly(slots, ids).length > 0 || accountOtherOnly([], ids).length > 0) && !manualSheet.current) setSheet(false);
+      }, () => { if (live) setOtherIds(new Set()); });
+    }
+    void listOtherDbSlots(OTHER_SAVE_DB, true).then((s) => {
+      if (!live) return;
+      setOtherSlots(s);
+      if (s.length > 0 && !manualSheet.current) setSheet(false);
+    }, () => {});
+    return () => { live = false; };
+  }, [changed]);
+  const returning = hadAny || otherSlots.length > 0 || accountOtherOnly(otherSlots, otherIds).length > 0 || (!BETA_BUILD && accountOnly(slots, otherIds).length > 0);
   // T-1197: a saved game too big for this device is refused with the reason
   // T-3773: or why the game the page went to did not open (it came back here)
   const [refused, setRefused] = useState<string | null>(takeOpenFailNotice);
@@ -193,6 +245,7 @@ function Menu({ slots: first0, unread: unread0, pick: pickGame, settling }: { sl
   // T-3940: the saved game whose load last died here asks before it opens, whatever its size
   const [died] = useState(diedSlot);
   const open = async (key: string) => {
+    if (cloningRef.current) return;
     await Promise.race([settling, new Promise((r) => setTimeout(r, SETTLE_WAIT_MS))]);
     // T-988: an account game is downloaded into a new slot first
     const g = key.startsWith("account:") ? accountList.peek()?.games.find((x) => "account:" + x.id === key) : null;
@@ -205,6 +258,49 @@ function Menu({ slots: first0, unread: unread0, pick: pickGame, settling }: { sl
     setRefused(why && !why.soft ? why.text : null);
     setWarned(why?.soft ? { text: why.text, go: (lite) => pick({ slot: key }, lite) } : null);
     if (!why) pick({ slot: key });
+  };
+  // T-5215: clone a save from the other channel's DB (or a 0.4 account game) on demand after checking memory
+  const [cloning, setCloning] = useState<string | null>(null);
+  const cloningRef = useRef<string | null>(null);
+  const cloneAfterCheck = async (cloneKey: string, name: string, stored: { bytes: Uint8Array; cities?: string[] } & import("../workers/saveFile").StoredSave) => {
+    const why = await saveRefusal({ bytes: stored.bytes, cities: stored.cities }, true);
+    const go = async (lite?: boolean) => {
+      if (cloningRef.current && cloningRef.current !== cloneKey) return;
+      const owned = !cloningRef.current;
+      if (owned) { cloningRef.current = cloneKey; setCloning(cloneKey); }
+      try {
+        const key = await writeClonedSlot(name, stored, session.peek()?.account.id);
+        pick({ slot: key }, lite);
+      } finally {
+        if (owned) { cloningRef.current = null; setCloning(null); }
+      }
+    };
+    setRefused(why && !why.soft ? why.text : null);
+    setWarned(why?.soft ? { text: why.text, go: (lite) => { void go(lite); } } : null);
+    if (!why) await go();
+  };
+  const openOther = async (sourceKey: string) => {
+    if (!OTHER_SAVE_DB || cloningRef.current) return;
+    cloningRef.current = sourceKey;
+    setCloning(sourceKey);
+    try {
+      await Promise.race([settling, new Promise((r) => setTimeout(r, SETTLE_WAIT_MS))]);
+      const stored = await readOtherDbSlot(OTHER_SAVE_DB, sourceKey);
+      if (!stored) { setRefused(t("savesPanel.readFailed")); return; }
+      await cloneAfterCheck(sourceKey, slotName(sourceKey, stored), stored);
+    } finally { cloningRef.current = null; setCloning(null); }
+  };
+  const openOtherAccount = async (g: AccountGame) => {
+    const cloneKey = "account:" + g.id;
+    if (cloningRef.current) return;
+    cloningRef.current = cloneKey;
+    setCloning(cloneKey);
+    try {
+      await Promise.race([settling, new Promise((r) => setTimeout(r, SETTLE_WAIT_MS))]);
+      const got = await fetchAccountGame(g);
+      if (!got) { setRefused(downloadFailure(g.id, t("startMenu.downloadFailed"))); return; }
+      await cloneAfterCheck(cloneKey, g.name, got.stored);
+    } finally { cloningRef.current = null; setCloning(null); }
   };
   // T-1612: the card whose delete is being asked about
   const [removing, setRemoving] = useState<string | null>(null);
@@ -227,7 +323,8 @@ function Menu({ slots: first0, unread: unread0, pick: pickGame, settling }: { sl
   const now = Date.now();
   // T-2037: one card per game, its version with the latest player change on top
   const backups = useBackups(slots.map((s) => s.key), slots.length);
-  const groups = groupVersions(slots, accountOnly(slots), backups, "", accountList.value?.games ?? [], damagedAccount.value);
+  const groups = groupVersions(slots, accountOnly(slots, otherIds), backups, "", accountList.value?.games ?? [], damagedAccount.value);
+  const otherAccount = accountOtherOnly(otherSlots, otherIds);
   const wait = () => Promise.race([settling, new Promise((r) => setTimeout(r, SETTLE_WAIT_MS))]);
   const chose = (c: GameChoice | string | { warn: string }) => { if (typeof c === "string") return c; if ("warn" in c) return c.warn; pick(c); return ""; };
   const actions = (g: GameGroup): VersionActions => ({
@@ -235,8 +332,8 @@ function Menu({ slots: first0, unread: unread0, pick: pickGame, settling }: { sl
       if (v.kind === "slot") { await open(v.slot.key); return ""; }
       if (v.kind === "account") { await open("account:" + v.game.id); return ""; }
       await wait();
-      if (v.kind === "backup") return chose(await backupChoice(v.backup.key, v.slot.key));
       const name = g.top.kind === "slot" ? g.top.slot.name : g.top.game.name;
+      if (v.kind === "backup") return chose(await backupChoice(v.backup.key, name, g.origin));
       if (v.kind === "pinned") {
         const pinned = await pinnedFile(v.game.id, name);
         return pinned ? chose(await fileChoice(pinned, { origin: g.origin, edit: v.game.pinned!.savedAt * 1000 })) : t("startMenu.backupDownloadFailed");
@@ -253,12 +350,14 @@ function Menu({ slots: first0, unread: unread0, pick: pickGame, settling }: { sl
     {LOGO && <StartLogo />}
     {/* T-2753, T-3630: the language is in the foot, the same place on the menu and the sheet */}
     {sheet ? <div class="start-box new-game-box">
+      <BetaBar />
       <div class="start-titlebar"><h1 id="start-title" class="big">{t("startMenu.newGame")}</h1><div class="start-top"><AccountButton kind="start" /></div></div>
       <NewGameSheet heading={false} onBack={() => setSheet(false)} onStart={(game) => pick({ newGame: true, newSlot: newGameName(slots, game), game })} />
     </div> : <div class="start-box">
+      <BetaBar />
       {!LOGO && <h1 id="start-title" class="big">{t("startMenu.welcome")}</h1>}
       <div class="save-files">
-        <button ref={first} class="btn start-new" onClick={() => setSheet(true)}>{t("startMenu.newGame")}</button>
+        <button ref={first} class="btn start-new" onClick={() => { manualSheet.current = true; setSheet(true); }}>{t("startMenu.newGame")}</button>
         {returning && <button class="btn start-file" onClick={load}>{t("startMenu.loadFile")}</button>}
         <div class="start-top"><AccountButton kind="start" /><CommunityButton start /></div>
       </div>
@@ -286,14 +385,46 @@ function Menu({ slots: first0, unread: unread0, pick: pickGame, settling }: { sl
               {memWarn?.key === s.key && <MemoryWarn stations={memWarn.stations} died={s.key === died} onGo={() => { setMemWarn(null); void open(s.key); }} onCancel={() => setMemWarn(null)} />}
               <VersionsLine group={g} now={now} act={actions(g)} />
               {removing === g.origin && <div class="callout bad">
-                <DeleteAsk group={g} yesLabel={t("startMenu.deleteSave")} keepLabel={t("startMenu.keepIt")} yesClass="start-delete-yes" onYes={() => void remove(groupHeads(g))} onKeep={() => setRemoving(null)} />
+                <DeleteAsk group={g} yesLabel={t("startMenu.deleteSave")} keepLabel={t("startMenu.keepIt")} yesClass="start-delete-yes" onYes={() => { void remove(groupHeads(g)).then(() => deleteClipsOf(g.origin)); }} onKeep={() => setRemoving(null)} />
               </div>}
             </li>;
           })}
         </ul>
       </>}
+      {(otherSlots.length > 0 || otherAccount.length > 0) && <>
+        <h2 class="start-head">{t(BETA_BUILD ? "beta.copyFrom04" : "beta.copyFromBeta")}</h2>
+        <ul class="start-saves start-other-saves">
+          {otherSlots.map((s) => {
+            const memKey = "other:" + s.key;
+            return <li key={memKey} data-other-slot={s.key}>
+              <div class="start-slot">
+                <button class="start-save" disabled={cloning !== null} data-tip={t(BETA_BUILD ? "beta.copyFrom04Tip" : "beta.copyFromBetaTip")}
+                  onClick={() => { if (overBudget(s.stations)) setMemWarn({ key: memKey, stations: s.stations ?? 0 }); else void openOther(s.key); }}>
+                  <SlotThumb slot={s} />
+                  <span class="save-info"><SlotTitle slot={s} /><SlotFacts slot={s} now={now} /></span>
+                </button>
+              </div>
+              {memWarn?.key === memKey && <MemoryWarn stations={memWarn.stations} died={false} onGo={() => { setMemWarn(null); void openOther(s.key); }} onCancel={() => setMemWarn(null)} />}
+            </li>;
+          })}
+          {otherAccount.map((g) => {
+            const s = cardOf(g), memKey = "other-acct:" + g.id;
+            return <li key={memKey} data-other-account={g.id}>
+              <div class="start-slot">
+                <button class="start-save" disabled={cloning !== null} data-tip={t(BETA_BUILD ? "beta.copyFrom04Tip" : "beta.copyFromBetaTip")}
+                  onClick={() => { if (overBudget(s.stations)) setMemWarn({ key: memKey, stations: s.stations ?? 0 }); else void openOtherAccount(g); }}>
+                  <SlotThumb slot={s} />
+                  <span class="save-info"><SlotTitle slot={s} /><SlotFacts slot={s} now={now} /></span>
+                </button>
+              </div>
+              {memWarn?.key === memKey && <MemoryWarn stations={memWarn.stations} died={false} onGo={() => { setMemWarn(null); void openOtherAccount(g); }} onCancel={() => setMemWarn(null)} />}
+            </li>;
+          })}
+        </ul>
+      </>}
     </div>}
-    <StartFoot update={!sheet && <UpdateRow onChangelog={() => setChangelog(true)} />} />
+    {/* T-6310: the update row on the new game sheet too, where a first visit lands (a beta player new to this browser) */}
+    <StartFoot update={<>{!sheet && <BetaOptInRow />}<UpdateRow onChangelog={() => setChangelog(true)} /></>} />
     <Changelog open={changelog} onClose={() => setChangelog(false)} />
   </div>;
 }

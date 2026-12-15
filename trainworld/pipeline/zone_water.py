@@ -29,20 +29,21 @@ import hashlib
 import math
 import multiprocessing as mp
 import os
-import pickle
 import shutil
 import tempfile
 import time
 from pathlib import Path
 
 import numpy as np
-import scipy
 import shapely
 from shapely import STRtree
 from shapely.geometry import LineString, Polygon, box
-from shapely.ops import unary_union
 
+import geom
+from geom import clip, overlay, unite
+import kept
 import osm_water
+import shared_lock
 
 REACH_M = 5000
 BAY_KM2 = 3000
@@ -98,8 +99,8 @@ def zone_polygon(rings):
     depth = [sum(1 for j in tree.query(rp, predicate="within") if j != i) for i, rp in enumerate(reps)]
     out = None
     for d in sorted(set(depth)):
-        level = unary_union([p for p, k in zip(polys, depth) if k == d])
-        out = level if out is None else (out.union(level) if d % 2 == 0 else out.difference(level))
+        level = unite([p for p, k in zip(polys, depth) if k == d])
+        out = level if out is None else (overlay(out, "union", level) if d % 2 == 0 else overlay(out, "difference", level))
     return out
 
 
@@ -132,6 +133,7 @@ def _setup(state):
     _G.update(state)
     _G["geom"] = {}
     _G["tiles"] = {}
+    _G["samples"] = {}
 
 
 def run_tasks(fn, tasks, jobs, state=None, chunk=1):
@@ -150,13 +152,6 @@ def run_tasks(fn, tasks, jobs, state=None, chunk=1):
         yield from ex.map(fn, tasks, chunksize=chunk)
 
 
-def code_version():
-    """What a cached result must have been made by: this file's text and the libraries' versions."""
-    h = hashlib.sha1(Path(__file__).read_bytes())
-    h.update(f"|{shapely.__version__}|{shapely.geos_version}|{np.__version__}|{scipy.__version__}".encode())
-    return h.hexdigest()[:12]
-
-
 def tile_version():
     """What a cached sea tile must have been made by: the code that cuts it and the libraries'."""
     import inspect
@@ -172,22 +167,6 @@ def zone_hash(z, rings, lat):
         h.update(np.asarray(r, dtype=np.int64).tobytes())
         h.update(b"|")
     return h.hexdigest()[:20]
-
-
-def dump(path, obj):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    with open(tmp, "wb") as f:
-        pickle.dump(obj, f, protocol=4)
-    os.replace(tmp, path)
-
-
-def undump(path):
-    try:
-        with open(path, "rb") as f:
-            return pickle.load(f)
-    except Exception:
-        return None
 
 
 # ------------------------------------------------------------------ sea tiles
@@ -219,14 +198,14 @@ def _tile_task(a):
         g = shapely.simplify(df.geometry.to_numpy(), SEA_TOL_M / 111000, preserve_topology=False)
         bad = ~shapely.is_valid(g)
         g[bad] = shapely.make_valid(g[bad])
-        g = only_polys(unary_union(shapely.clip_by_rect(g, x, y, x + 1, y + 1)))
+        g = only_polys(unite([clip(q, x, y, x + 1, y + 1) for q in g]))
         if not g.is_empty:
             g = only_polys(shapely.make_valid(shapely.transform(g, merc)))
             if not g.is_empty:
                 data = shapely.to_wkb(g)
     tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, p)
+    shared_lock.replace_atomic(tmp, p)
 
 
 def read_tiles(tiles, fgb, tdir, jobs):
@@ -313,12 +292,12 @@ def _window_task(xy):
     if not geoms:
         return {}
     stree = STRtree(geoms)
-    S = only_polys(unary_union([shapely.clip_by_rect(geoms[i], *b) for i in sorted(stree.query(ext_m))]))
+    S = only_polys(unite([clip(geoms[i], *b) for i in sorted(stree.query(ext_m))]))
     if S.is_empty:
         return {}
     here = [int(i) for i in _near(b)]
     zid, k = _G["zid"], _G["k"]
-    out = window(core, [zid[i] for i in here], {zid[i]: _geom(i) for i in here}, k, S, ext_m)
+    out = window(core, [zid[i] for i in here], {zid[i]: _geom(i) for i in here}, k, S, ext_m, _G["samples"])
     return {z: shapely.to_wkb(g) for z, g in out.items()}
 
 
@@ -329,20 +308,20 @@ def _finish_task(a):
     z, Lz = zid[i], _geom(i)
     kz = k[z]
     t = 300 * kz
-    w = [p for p in polys_of(unary_union([shapely.from_wkb(d) for d in pieces])) if p.distance(Lz) < 1.0 and p.area > (SAMPLE_M * kz) ** 2]
+    w = [p for p in polys_of(unite([shapely.from_wkb(d) for d in pieces])) if p.distance(Lz) < 1.0 and p.area > (SAMPLE_M * kz) ** 2]
     if not w:
         return None
-    w = unary_union(w)
-    grown = rings_of(only_polys(unary_union([Lz, w])))
+    w = unite(w)
+    grown = rings_of(only_polys(unite([Lz, w])))
     # into its own land by 2t but no nearer than t to another zone's, so that with the zone's own
     # boundary (within t of this outline) it leaves no gap at the coast
     band = w.buffer(2 * t, quad_segs=2)
     b = band.bounds
-    others = [shapely.clip_by_rect(_geom(int(j)), b[0] - t, b[1] - t, b[2] + t, b[3] + t) for j in _near(b) if int(j) != i]
-    band = band.intersection(Lz)
+    others = [clip(_geom(int(j)), b[0] - t, b[1] - t, b[2] + t, b[3] + t) for j in _near(b) if int(j) != i]
+    band = overlay(band, "intersection", Lz)
     if others:
-        band = band.difference(unary_union(others).buffer(t, quad_segs=2))
-    wf = only_polys(shapely.make_valid(unary_union([w, band]).simplify(t, preserve_topology=True)))
+        band = overlay(band, "difference", unite(others).buffer(t, quad_segs=2))
+    wf = only_polys(shapely.make_valid(unite([w, band]).simplify(t, preserve_topology=True)))
     return grown, rings_of(wf, holes=False)
 
 
@@ -363,15 +342,14 @@ def add_water(rings, lat_of, jobs=1, cache=None, prune=False):
 
 
 def _add_water(rings, lat_of, jobs, cache, prune, t0):
-    ver = code_version()
+    ver = kept.code_version(__file__, geom.__file__)
     fgb = osm_water.sea_fgb()
-    st = os.stat(fgb)
-    sea_fp = f"{st.st_size}-{st.st_mtime_ns}"
+    sea_fp = kept.file_stamp(fgb)
     tdir = cache / f"sea-{sea_fp}-{tile_version()}"
 
     # the zones' polygons, kept by the hash of their rings
     hz = {z: zone_hash(z, rs, lat_of[z]) for z, rs in rings.items()}
-    store = undump(cache / "zones.pkl") if (cache / "zones.pkl").exists() else None
+    store = kept.undump(cache / "zones.pkl")
     store = store["zones"] if store and store.get("ver") == ver else {}
     todo = [z for z in rings if hz[z] not in store]
     for z, res in zip(todo, run_tasks(_poly_task, [(z, rings[z]) for z in todo], jobs, chunk=4)):
@@ -417,7 +395,7 @@ def _add_water(rings, lat_of, jobs, cache, prune, t0):
     result = {}
     miss = []
     for w in windows:
-        r = undump(wdir / f"{wkey[w]}.pkl") if (wdir / f"{wkey[w]}.pkl").exists() else None
+        r = kept.undump(wdir / f"{wkey[w]}.pkl")
         if r is None:
             miss.append(w)
         else:
@@ -433,7 +411,7 @@ def _add_water(rings, lat_of, jobs, cache, prune, t0):
                    fgb, tdir, jobs)
         miss.sort(key=lambda w: (-wsize[w], w))  # the busiest windows first, so none is left for last
         for i, (w, r) in enumerate(zip(miss, run_tasks(_window_task, miss, jobs, state))):
-            dump(wdir / f"{wkey[w]}.pkl", r)
+            kept.dump(wdir / f"{wkey[w]}.pkl", r)
             result[w] = r
             if (i + 1) % 25 == 0:
                 log(f"  {i + 1} of {len(miss)} windows, {time.time() - t0:.0f} s")
@@ -459,7 +437,7 @@ def _add_water(rings, lat_of, jobs, cache, prune, t0):
         for i in np.nonzero(m)[0]:
             h.update(hz[zid[i]].encode())
         fkey[z] = h.hexdigest()[:24]
-    fin = undump(cache / "finals.pkl") if (cache / "finals.pkl").exists() else None
+    fin = kept.undump(cache / "finals.pkl")
     fin = fin["finals"] if fin and fin.get("ver") == ver else {}
     todo = [z for z in order if fkey[z] not in fin]
     for z, r in zip(todo, run_tasks(_finish_task, [(zi[z], pieces[z]) for z in todo], jobs, state, chunk=2)):
@@ -482,54 +460,55 @@ def _add_water(rings, lat_of, jobs, cache, prune, t0):
         store = {h: v for h, v in store.items() if h in keep}
         used_f = set(fkey.values())
         fin = {h: v for h, v in fin.items() if h in used_f}
-    dump(cache / "zones.pkl", {"ver": ver, "zones": store})
-    dump(cache / "finals.pkl", {"ver": ver, "finals": fin})
+    kept.dump(cache / "zones.pkl", {"ver": ver, "zones": store})
+    kept.dump(cache / "finals.pkl", {"ver": ver, "finals": fin})
     return grown, water
 
 
-def window(core, here, L, k, S, ext_m):
+def window(core, here, L, k, S, ext_m, samples=None):
     """{zone id: its sea inside the core box (lon/lat)}, worked out over the core and its margin; here:
-    the zones whose boxes meet the extent, L their polygons, S the sea over the extent."""
+    the zones whose boxes meet the extent, L their polygons, S the sea over the extent; samples: a dict the
+    caller keeps from window to window, holding each zone's boundary points (they depend on the zone alone)."""
     core_m = merc_box(*core)
-    Lw = {z: only_polys(shapely.clip_by_rect(L[z], *ext_m.bounds)) for z in here}
+    Lw = {z: only_polys(clip(L[z], *ext_m.bounds)) for z in here}
     Lw = {z: g for z, g in Lw.items() if not g.is_empty}
     coastal = [z for z in Lw if shapely.dwithin(Lw[z], S, GAP_M * k[z])]
     if not coastal:
         return {}
     reach = []
     for z in coastal:
-        land = Lw[z].difference(S)
+        land = overlay(Lw[z], "difference", S)
         land = land if not land.is_empty else Lw[z]
         # the reach's edge is round anyway: its land a little simplified first, for speed
         reach.append(land.simplify(100 * k[z], preserve_topology=False).buffer(REACH_M * k[z], quad_segs=4))
-    Rfull = unary_union(reach).intersection(ext_m)
-    Lnear = unary_union(list(Lw.values()))
-    Rw = Rfull.difference(Lnear)
+    Rfull = overlay(unite(reach), "intersection", ext_m)
+    Lnear = unite(list(Lw.values()))
+    Rw = overlay(Rfull, "difference", Lnear)
     kk = float(np.mean([k[z] for z in coastal]))
     gap = GAP_M * kk
 
     # land no zone holds within reach, with its strips narrower than 2 * gap opened away
-    other = only_polys(Rw.difference(S))
-    other = only_polys(other.buffer(-gap, quad_segs=2).buffer(gap, quad_segs=2).intersection(Rw))
+    other = only_polys(overlay(Rw, "difference", S))
+    other = only_polys(overlay(other.buffer(-gap, quad_segs=2).buffer(gap, quad_segs=2), "intersection", Rw))
 
     # bays: sea the zones and their reach close in
-    holes = [Polygon(r) for p in polys_of(unary_union([Rfull, Lnear])) for r in p.interiors]
+    holes = [Polygon(r) for p in polys_of(unite([Rfull, Lnear])) for r in p.interiors]
     lat = float(unmerc(np.array(ext_m.centroid.coords))[0, 1])
     holes = [h for h in holes if h.area / scale(lat) ** 2 / 1e6 <= BAY_KM2]
     if holes and not other.is_empty:
         beside = other.buffer(1, quad_segs=1)
         shapely.prepare(beside)
-        holes = [h for h in holes if not beside.intersects(h.exterior) or h.exterior.intersection(beside).length <= 0.5 * h.exterior.length]
-    fills = polys_of(shapely.intersection(unary_union(holes), S)) if holes else []
+        holes = [h for h in holes if not beside.intersects(h.exterior) or overlay(h.exterior, "intersection", beside).length <= 0.5 * h.exterior.length]
+    fills = polys_of(overlay(unite(holes), "intersection", S)) if holes else []
 
     # the sea to share: within reach or in a bay, in no zone and not other land, in pieces that meet
     # the sea
-    C = unary_union([Rw.difference(other)] + fills)
+    C = unite([overlay(Rw, "difference", other)] + fills)
     shapely.prepare(S)
     cparts = [p for p in polys_of(C) if p.intersects(core_m) and S.intersects(p)]
     if not cparts:
         return {}
-    C = unary_union(cparts)
+    C = unite(cparts)
 
     # owners' points: zones' outlines and other land's edges, not on the window's edge; a point two
     # owners hold (a border between zones, on the same vertices) is left out
@@ -537,7 +516,11 @@ def window(core, here, L, k, S, ext_m):
     names = [""] + list(Lw)
     edge = ext_m.exterior
     for n, z in enumerate(Lw, 1):
-        xy = sample(L[z], SAMPLE_M * k[z])
+        xy = samples.get(z) if samples is not None else None
+        if xy is None:
+            xy = sample(L[z], SAMPLE_M * k[z])
+            if samples is not None:
+                samples[z] = xy
         if len(xy):
             pts.append(xy)
             own.append(np.full(len(xy), n))
@@ -546,8 +529,10 @@ def window(core, here, L, k, S, ext_m):
         pts.append(xy)
         own.append(np.zeros(len(xy), int))
     pts, own = np.concatenate(pts), np.concatenate(own)
-    inside = shapely.contains_xy(ext_m, pts[:, 0], pts[:, 1]) & ~shapely.dwithin(edge, shapely.points(pts), 10.0)
+    inside = shapely.contains_xy(ext_m, pts[:, 0], pts[:, 1])
     pts, own = pts[inside], own[inside]
+    far = ~shapely.dwithin(edge, shapely.points(pts), 10.0)  # T-1992: only the points inside
+    pts, own = pts[far], own[far]
     if not len(pts):
         return {}
     _, inv, count = np.unique(np.round(pts, 0), axis=0, return_inverse=True, return_counts=True)
@@ -563,7 +548,7 @@ def window(core, here, L, k, S, ext_m):
     for n, cell in cells.items():
         if not n:
             continue
-        g = only_polys(cell.intersection(C).intersection(core_m))
+        g = only_polys(overlay(overlay(cell, "intersection", C), "intersection", core_m))
         if not g.is_empty:
             out[names[n]] = g
     return out
@@ -585,28 +570,38 @@ def owner_cells(pts, own):
     vor = Voronoi(pts)
     far = float(np.hypot(*(hi - lo))) + 4 * pad
     centre = pts.mean(axis=0)
-    lines = [LineString(frame.exterior.coords)]
-    for (p, q), vs in zip(vor.ridge_points, vor.ridge_vertices):
-        if own[p] == own[q]:
-            continue
-        if vs[0] >= 0 and vs[1] >= 0:
-            lines.append(LineString([vor.vertices[vs[0]], vor.vertices[vs[1]]]))
-            continue
-        v = vor.vertices[vs[1] if vs[0] < 0 else vs[0]]
+    # T-1992: the ridges between two owners (nearly all of them join one owner's points) as arrays; the
+    # lines are built in ridge order from the same numbers, so the noded lines are the same
+    rp, rv = vor.ridge_points, np.asarray(vor.ridge_vertices)
+    cut = own[rp[:, 0]] != own[rp[:, 1]]
+    rp, rv = rp[cut], rv[cut]
+    seg = np.empty((len(rp), 2, 2))
+    fin = (rv[:, 0] >= 0) & (rv[:, 1] >= 0)
+    seg[fin, 0] = vor.vertices[rv[fin, 0]]
+    seg[fin, 1] = vor.vertices[rv[fin, 1]]
+    inf = ~fin
+    if inf.any():
+        p, q = rp[inf, 0], rp[inf, 1]
+        v = vor.vertices[np.where(rv[inf, 0] < 0, rv[inf, 1], rv[inf, 0])]
         t = pts[q] - pts[p]
-        t = t / np.hypot(*t)
-        n = np.array([-t[1], t[0]])
-        mid = (pts[p] + pts[q]) / 2
-        d = n * np.sign(np.dot(mid - centre, n) or 1.0)
-        lines.append(LineString([v, v + d * far]))
+        t = t / np.hypot(t[:, 0], t[:, 1])[:, None]
+        n = np.column_stack([-t[:, 1], t[:, 0]])
+        dot = ((pts[p] + pts[q]) / 2 - centre) * n
+        dot = dot[:, 0] + dot[:, 1]
+        d = n * np.where(dot == 0, 1.0, np.sign(dot))[:, None]
+        seg[inf, 0] = v
+        seg[inf, 1] = v + d * far
+    lines = [LineString(frame.exterior.coords)] + list(shapely.linestrings(seg))
     faces = shapely.get_parts(shapely.polygonize(shapely.get_parts(shapely.node(shapely.multilinestrings(lines)))))
-    faces = [f for f in faces if frame.contains(f.representative_point())]
-    _, nearest = cKDTree(pts).query(shapely.get_coordinates([f.representative_point() for f in faces]))
+    reps = shapely.point_on_surface(faces)
+    inside = shapely.contains(frame, reps)
+    faces = faces[inside]
+    _, nearest = cKDTree(pts).query(shapely.get_coordinates(reps[inside]))
     by = {}
     for f, i in zip(faces, nearest):
         by.setdefault(int(own[i]), []).append(f)
     # the faces tile the frame, so each owner's are joined as a coverage
-    return {o: shapely.coverage_union_all(fs) for o, fs in by.items()}
+    return {o: unite(fs, coverage=True) for o, fs in by.items()}
 
 
 def rings_of(g, holes=True):

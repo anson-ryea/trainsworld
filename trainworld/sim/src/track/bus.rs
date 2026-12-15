@@ -18,9 +18,9 @@ pub mod keep;
 pub mod lanes;
 
 use super::net::Network;
-use super::params::{BUSWAY_KMH, BUSWAY_STOP_EXTRA_S};
+use super::params::BUSWAY_STOP_EXTRA_S;
 use super::profile::{Phase, Profile};
-use super::streets::{brt_in_town, bus_kmh_at, bus_trunk_kmh, car_main_kmh, lane_kmh, BUS_LANE_KMH, BUS_STOP_S, CAR_END_M, CAR_LOCAL_M, CAR_OPEN_KMH, CAR_TOWN_KMH};
+use super::streets::{brt_in_town, bus_kmh_at, bus_trunk_kmh, busway_kmh, car_main_kmh, lane_kmh, BUS_LANE_KMH, BUS_STOP_S, CAR_END_M, CAR_LOCAL_M, CAR_OPEN_KMH, CAR_TOWN_KMH};
 
 /// Road metres of a route that share one speed (`Pace`).
 const PACE_STEP_M: f64 = 100.0;
@@ -34,6 +34,32 @@ pub const K_CORNER: u8 = 1;
 pub const K_ROAD: u8 = 2;
 /// The stretch up to this point is on a trunk road (T-2904). A save from before has none.
 pub const K_TRUNK: u8 = 4;
+/// Only stretches routed along a busway can require its construction. A nearby road never does.
+pub const K_BUSWAY: u8 = 8;
+
+pub fn route_busways(net: &Network, ways: &busway::Busways, pts: &[[f64; 2]], kinds: &[u8]) -> Vec<u32> {
+    let mut edges = Vec::new();
+    for (p, kind) in pts.windows(2).zip(kinds.iter().skip(1)) {
+        if kind & K_BUSWAY == 0 {
+            continue;
+        }
+        let (dx, dy) = (p[1][0] - p[0][0], p[1][1] - p[0][1]);
+        let n = (dx.hypot(dy) / net.k_at((p[0][1] + p[1][1]) * 0.5) / busway::SAMPLE_M).ceil() as usize;
+        for j in 0..n {
+            let t = (j as f64 + 0.5) / n as f64;
+            let (x, y) = (p[0][0] + t * dx, p[0][1] + t * dy);
+            if let Some(e) = ways.nearest(x, y, dx, dy, net.k_at(y)) {
+                if edges.last() != Some(&e) {
+                    edges.push(e);
+                }
+            }
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+}
+
 /// A train station this near the route (ground m) is a stop.
 pub const STATION_REACH_M: f64 = 200.0;
 /// Street stops along the road, m.
@@ -57,9 +83,43 @@ const SPACED_MAX_STOPS: f64 = 1000.0;
 /// The most stops a player may place on a line (T-2891): stop ids hold 1,024 a line.
 pub const HAND_MAX_STOPS: usize = 1000;
 /// No two stops placed by hand come closer than this along the road, m.
-const HAND_GAP_M: f64 = 50.0;
+pub const HAND_GAP_M: f64 = 50.0;
+/// Ground metres within which a street stop's stored boarding/disembarking restriction matches a plan stop (T-4333).
+pub const ONLY_MATCH_M: f64 = HAND_GAP_M * 0.5;
 /// A bus's length, m.
 pub const BUS_LEN_M: f64 = 12.0;
+
+/// T-5565: a bus line's bus size (Anita 12-06, notes/T-5565-design.md 4): same speed and stops, its own fleet, spares
+/// shared between bus lines. Demand tells a bus from a train by its riders (`demand::network::Network::bus_line`), so
+/// every size holds less than one tram section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BusSize {
+    #[default]
+    Standard,
+    /// 18 m, half a train car: 80 riders at the rated load, 120 at crush
+    Articulated,
+}
+
+impl BusSize {
+    pub const ALL: [BusSize; 2] = [BusSize::Standard, BusSize::Articulated];
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+    pub fn from_code(c: u64) -> Option<BusSize> {
+        BusSize::ALL.get(c as usize).copied()
+    }
+    /// Riders a bus takes at crush: 7/24 of a train car's, or half (the app's `BUSES`).
+    pub fn crush(self) -> f64 {
+        match self { BusSize::Standard => super::params::BUS_CRUSH, BusSize::Articulated => 0.5 * super::boarding::CRUSH_PER_CAR }
+    }
+    /// The fleet its buses come from (`wasm::FLEETS`): Standard's is the one older saves' buses are in.
+    pub fn fleet(self) -> usize {
+        match self { BusSize::Standard => 2, BusSize::Articulated => 7 }
+    }
+    pub fn len_m(self) -> f64 {
+        match self { BusSize::Standard => BUS_LEN_M, BusSize::Articulated => 18.0 }
+    }
+}
 /// The shortest route, ground m.
 pub const MIN_ROUTE_M: f64 = 100.0;
 /// The most points a route may have (a road-following route has many).
@@ -72,6 +132,38 @@ pub fn stop_id(line: u32, k: usize) -> u32 {
 }
 pub fn is_stop_id(id: u32) -> bool {
     id >= STOP_ID_BASE
+}
+
+/// T-4333: whether a stored street-stop point `pt` is within `ONLY_MATCH_M` ground metres of non-station `stop`.
+pub fn matches_street_stop(net: &Network, pt: [f64; 2], stop: &BusStop) -> bool {
+    if stop.station.is_some() {
+        return false;
+    }
+    let k = net.k_at(pt[1]);
+    crate::track::frame::wrap_dx(stop.x - pt[0]).hypot(stop.y - pt[1]) / k <= ONLY_MATCH_M
+}
+
+/// T-4333: match a bus line's station restrictions (`station_only`, by node id) and street-stop restrictions
+/// (`street_only`, by route point `[x, y]`) onto `plan`'s current stop ids, one `(stop_id, packed_kind)` per stop.
+/// Applies a street-stop mark to every matching street stop so circles and looping-back routes restrict all visits alike.
+pub fn resolve_only(net: &Network, plan: &Plan, station_only: &[(u32, u8)], street_only: &[([f64; 2], u8)]) -> Vec<(u32, u8)> {
+    let mut out: Vec<(u32, u8)> = Vec::with_capacity(station_only.len() + street_only.len());
+    for &(node, k) in station_only {
+        if crate::track::net::only_valid(k) && !is_stop_id(node) && plan.stops.iter().any(|s| s.station == Some(node)) && !out.iter().any(|x| x.0 == node) {
+            out.push((node, k));
+        }
+    }
+    for &(pt, k) in street_only {
+        if !crate::track::net::only_valid(k) {
+            continue;
+        }
+        for s in &plan.stops {
+            if matches_street_stop(net, pt, s) && !out.iter().any(|x| x.0 == s.id) {
+                out.push((s.id, k));
+            }
+        }
+    }
+    out
 }
 
 /// A bus line's route: plane points in the network's frame, each with its `K_*` bits (`kinds`, as
@@ -91,19 +183,28 @@ pub struct BusRoute {
     /// T-4069: the points of `hand` placed exactly where the player clicked (Ctrl+click): they never become a
     /// station's stop. Saved, in its own block.
     pub exact: Vec<[f64; 2]>,
+    /// T-4380: on a by-hand line the route's start is no stop (the player took it out); the line still runs from it and
+    /// its first stop is the first of `hand`. Saved, in its own block; never for a loop.
+    pub first_off: bool,
     /// T-3907: bus lanes along the whole route (BRT): its buses never run under `streets::lane_kmh(true)`, and
     /// the route costs `BRT_COST_PER_KM` more a road-km and its upkeep is `UPKEEP_BRT_KM` a road-km.
     pub brt: bool,
     /// T-3944: on a constructed route only, its BRT lanes are in the blueprint (`brt` stays false until
     /// Construct builds them): priced as blueprint (kind 16), drawn as blueprint, no speed or charge yet.
     pub brt_bp: bool,
+    /// T-4333: per-direction boarding-only / disembarking-only marks on non-station stops, keyed by the
+    /// stop's route point `[x, y]` so they survive stop-list shifts (station edits, BRT toggles, route redraws,
+    /// line copies). Station stops live in `LineData::only` by node id.
+    pub only: Vec<([f64; 2], u8)>,
+    /// T-5565: its buses' size. Saved, in its own block.
+    pub size: BusSize,
 }
 
 impl BusRoute {
     /// A route with `kinds` cut or padded (with plain corners) to its points.
     pub fn new(points: Vec<[f64; 2]>, mut kinds: Vec<u8>, built: bool) -> BusRoute {
         kinds.resize(points.len(), K_CORNER);
-        BusRoute { points, kinds, built, spacing: 0, hand: None, hand_kept: vec![], exact: vec![], brt: false, brt_bp: false }
+        BusRoute { points, kinds, built, spacing: 0, hand: None, hand_kept: vec![], exact: vec![], first_off: false, brt: false, brt_bp: false, only: vec![], size: BusSize::Standard }
     }
     /// T-3944: BRT asked for, built or in the blueprint: the lanes `Network::brt_order(false)` counts.
     pub fn brt_any(&self) -> bool {
@@ -115,7 +216,7 @@ impl BusRoute {
     }
     pub fn rule(&self) -> StopRule<'_> {
         match &self.hand {
-            Some(h) => StopRule::Hand(h, &self.exact),
+            Some(h) => StopRule::Hand(h, &self.exact, self.first_off),
             None if self.spacing > 0 => StopRule::Spaced(self.spacing),
             None => StopRule::Auto,
         }
@@ -129,8 +230,8 @@ pub enum StopRule<'a> {
     /// About this many metres apart (T-2885).
     Spaced(u32),
     /// At these points between the route's ends (T-2891); the second list is those of them kept off the
-    /// stations (T-4069).
-    Hand(&'a [[f64; 2]], &'a [[f64; 2]]),
+    /// stations (T-4069); the third: the route's start is no stop (T-4380).
+    Hand(&'a [[f64; 2]], &'a [[f64; 2]], bool),
 }
 
 /// `m` as a line's stop spacing: the least spacing, `SPACING_MIN_M`, is the automatic rule and stored
@@ -177,6 +278,8 @@ pub struct Plan {
     pub cum: Vec<f64>,
     /// The stations the route can stop at, in road order, a stop or not.
     pub reach: Vec<u32>,
+    /// T-4380: whether the route's start stop was actually dropped (open by-hand route with a placed stop).
+    pub first_off: bool,
 }
 
 /// A route's points with their ground and road metres from the start.
@@ -389,7 +492,7 @@ pub fn lines_touched(net: &Network, t: &super::net::Touch) -> Vec<u32> {
 }
 
 /// The stations within `STATION_REACH_M` of a route, as (road m along it, node, ground m off it), in
-/// road order; of two within `STATION_GAP_M` along the road, the one nearer the route. `built_only`:
+/// road order; of two train stations within `STATION_GAP_M` along the road, the one nearer the route. `built_only`:
 /// constructed stations only. `brt`: the line is on BRT; only such a line stops at a BRT station (T-3378).
 fn reach(net: &Network, poly: &Poly, built_only: bool, brt: bool) -> Vec<(f64, u32, f64)> {
     let bb = poly.bbox();
@@ -397,7 +500,7 @@ fn reach(net: &Network, poly: &Poly, built_only: bool, brt: bool) -> Vec<(f64, u
     let mut st: Vec<(f64, u32, f64)> = vec![];
     for n in 0..net.node_count() as u32 {
         let i = n as usize;
-        if !net.is_station(n) || (built_only && !net.node_built[i]) || (!brt && net.node_road[i].is_some()) {
+        if !net.is_station(n) || (built_only && !net.station_built(i as u32)) || (!brt && net.station_road(i as u32).is_some()) {
             continue;
         }
         let (x, y) = (net.node_x[i], net.node_y[i]);
@@ -413,13 +516,16 @@ fn reach(net: &Network, poly: &Poly, built_only: bool, brt: bool) -> Vec<(f64, u
     st.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut kept: Vec<(f64, u32, f64)> = vec![];
     for c in st {
-        match kept.last_mut() {
-            Some(k) if c.0 - k.0 < STATION_GAP_M => {
-                if c.2 < k.2 {
-                    *k = c;
-                }
+        let c_brt = net.is_brt_station(c.1);
+        // T-4382: a BRT station beside another station is its own stop; only train stations (and a station's own two passes) merge
+        let merges = |k: &(f64, u32, f64)| c.1 == k.1 || !(c_brt || net.is_brt_station(k.1));
+        if let Some(pos) = kept.iter().enumerate().rev().take_while(|(_, k)| c.0 - k.0 < STATION_GAP_M).find(|(_, k)| merges(k)).map(|(i, _)| i) {
+            if c.2 < kept[pos].2 {
+                kept.remove(pos);
+                kept.push(c);
             }
-            _ => kept.push(c),
+        } else {
+            kept.push(c);
         }
     }
     kept
@@ -535,7 +641,7 @@ fn spaced_stops(fixed: &[(f64, u8, Option<u32>)], sp: f64) -> Vec<(f64, u8, Opti
 /// The route's ends (`first`, `last`) and the stops at `points` between them (T-2891), in road order:
 /// a point within `STATION_REACH_M` along the road of a station the route reaches (`kept`) is that
 /// station's stop (unless `exact` has the point, T-4069), and a stop on top of an end or the stop before it is dropped.
-fn hand_stops(poly: &Poly, net: &Network, kept: &[(f64, u32, f64)], first: (f64, u8, Option<u32>), last: (f64, u8, Option<u32>), points: &[[f64; 2]], exact: &[[f64; 2]]) -> Vec<(f64, u8, Option<u32>)> {
+fn hand_stops(poly: &Poly, net: &Network, kept: &[(f64, u32, f64)], first: (f64, u8, Option<u32>), last: (f64, u8, Option<u32>), points: &[[f64; 2]], exact: &[[f64; 2]], first_off: bool) -> (Vec<(f64, u8, Option<u32>)>, bool) {
     // a point on the way out and back of a route that loops back is a stop on both passes (T-3109)
     let mut inner: Vec<(f64, u8, Option<u32>)> = points
         .iter()
@@ -549,16 +655,29 @@ fn hand_stops(poly: &Poly, net: &Network, kept: &[(f64, u32, f64)], first: (f64,
         })
         .collect();
     inner.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out = vec![first];
+    // T-4380: with `first_off` the start is no stop, so nothing keeps a point off it
+    let mut out = if first_off { vec![] } else { vec![first] };
     for c in inner {
-        let prev = out[out.len() - 1];
-        let same_station = c.2.is_some() && (c.2 == first.2 || c.2 == last.2 || c.2 == prev.2);
-        if !same_station && c.0 - prev.0 >= HAND_GAP_M && last.0 - c.0 >= HAND_GAP_M {
+        let prev = out.last().copied();
+        let same_station = c.2.is_some() && (c.2 == last.2 || (!first_off && c.2 == first.2) || prev.is_some_and(|p| c.2 == p.2));
+        // T-4382: two stations of their own are stops however close
+        let own = |o: &(f64, u8, Option<u32>)| c.2.is_some() && o.2.is_some() && c.2 != o.2;
+        if !same_station && prev.map_or(true, |p| c.0 - p.0 >= HAND_GAP_M || own(&p)) && (last.0 - c.0 >= HAND_GAP_M || own(&last)) {
             out.push(c);
         }
     }
+    // a line keeps two stops: with no stop placed the start stays one, whatever took the rest away (a redraw, Auto and back)
+    let dropped = first_off && !out.is_empty();
+    if out.is_empty() {
+        out.push(first);
+    }
     out.push(last);
-    out
+    (out, dropped)
+}
+
+/// T-4380: whether `r.first_off` still holds: an open by-hand route whose placed stops keep the start out.
+pub fn first_off_ok(net: &Network, l: u32, r: &BusRoute) -> bool {
+    r.first_off && r.hand.as_ref().is_some_and(|h| !h.is_empty()) && !is_closed(&r.points) && plan_route(net, l, r, r.built).first_off
 }
 
 /// Line `l`'s stops over route `pts`, placed by themselves. `built_only`: a constructed route stops
@@ -594,7 +713,7 @@ pub fn plan_by(net: &Network, l: u32, pts: &[[f64; 2]], kinds: &[u8], built_only
         // T-2899: a loop starts and ends at one stop at its closing point: the station within reach of
         // it (the nearest), else a plain stop
         let (x0, y0) = (pts[0][0], pts[0][1]);
-        let at_start = |n: u32| (net.node_x[n as usize] - x0).hypot(net.node_y[n as usize] - y0) / net.k_at(y0);
+        let at_start = |n: u32| crate::track::frame::wrap_dx(net.node_x[n as usize] - x0).hypot(net.node_y[n as usize] - y0) / net.k_at(y0);
         let anchor = kept.iter().map(|k| k.1).map(|n| (n, at_start(n))).filter(|c| c.1 <= STATION_REACH_M).min_by(|a, b| a.1.total_cmp(&b.1)).map(|c| c.0);
         kept.retain(|k| Some(k.1) != anchor);
         let kind = if anchor.is_some() { KIND_STATION } else { KIND_END };
@@ -688,10 +807,11 @@ pub fn plan_by(net: &Network, l: u32, pts: &[[f64; 2]], kinds: &[u8], built_only
     fixed.sort_by(|a, b| a.0.total_cmp(&b.0));
     // the middles, gap by gap
     let mut middles: Vec<f64> = vec![];
+    let mut start_off = false;
     let spaced = rule != StopRule::Auto;
     match rule {
         StopRule::Spaced(sp) => fixed = spaced_stops(&fixed, (sp as f64).max(len / SPACED_MAX_STOPS)),
-        StopRule::Hand(points, exact) => fixed = hand_stops(&poly, net, &kept, fixed[0], fixed[fixed.len() - 1], points, exact),
+        StopRule::Hand(points, exact, first_off) => (fixed, start_off) = hand_stops(&poly, net, &kept, fixed[0], fixed[fixed.len() - 1], points, exact, first_off && !closed),
         StopRule::Auto => {}
     }
     // T-3924: on Auto every stop of the street grid is one demand sees, as stops placed that far apart are; a long
@@ -750,7 +870,7 @@ pub fn plan_by(net: &Network, l: u32, pts: &[[f64; 2]], kinds: &[u8], built_only
         let b = if j + 1 == boundaries.len() { len } else { 0.5 * (g + stops[boundaries[j + 1]].s) };
         stops[k].cover = Some(if spaced { [a.max(g - SPACED_COVER_M), b.min(g + SPACED_COVER_M)] } else { [a, b] });
     }
-    Plan { stops, street: vec![], len, cum: poly.road.clone(), reach: kept.iter().map(|k| k.1).collect() }
+    Plan { stops, street: vec![], len, cum: poly.road.clone(), reach: kept.iter().map(|k| k.1).collect(), first_off: start_off }
 }
 
 /// T-3907: a route's road metres in town for BRT (`Pace::town_m`).
@@ -761,6 +881,17 @@ pub fn town_m(net: &Network, pts: &[[f64; 2]], kinds: &[u8]) -> f64 {
     let poly = Poly::new(net, pts, kinds);
     let len = poly.road_len();
     Pace::along(net, pts, &poly.road, kinds, len).town_m(len)
+}
+
+/// T-4585: the pace a route's service reads the streets through: its timing, `town_m` and the BRT lanes all sample the
+/// streets along its road metres this way, so the same pace with other street speeds installed gives the same service.
+pub fn route_pace(net: &Network, pts: &[[f64; 2]], kinds: &[u8]) -> Pace {
+    if pts.len() < 2 {
+        return Pace::default();
+    }
+    let poly = Poly::new(net, pts, kinds);
+    let len = poly.road_len();
+    Pace::along(net, pts, &poly.road, kinds, len)
 }
 
 /// What a route's road is like along it: per `step` road metres the car's local street speed there,
@@ -781,6 +912,10 @@ impl Pace {
     /// From the street grids, the constructed busways and the route's `kinds`, at the middle of each
     /// `PACE_STEP_M` of road. `cum`: the road metres at each of `pts`.
     pub fn along(net: &Network, pts: &[[f64; 2]], cum: &[f64], kinds: &[u8], len: f64) -> Pace {
+        Self::along_with(net, &net.busways(), pts, cum, kinds, len)
+    }
+
+    pub fn along_with(net: &Network, ways: &busway::Busways, pts: &[[f64; 2]], cum: &[f64], kinds: &[u8], len: f64) -> Pace {
         if len <= 0.0 || pts.len() < 2 {
             return Pace::default();
         }
@@ -788,9 +923,8 @@ impl Pace {
         let n = (len / PACE_STEP_M).ceil().max(1.0) as usize;
         let step = len / n as f64;
         let mid = |i: usize| (i as f64 + 0.5) * step;
-        let ways = net.busways();
         let mut busway: Vec<bool> = vec![];
-        if !ways.is_empty() {
+        if ways.has_built() {
             busway = (0..n)
                 .map(|i| {
                     let (x, y) = at_road(pts, cum, mid(i));
@@ -881,7 +1015,7 @@ impl Pace {
         for (i, &c) in self.car.iter().enumerate() {
             let on = self.on_busway(i);
             let trunk = !on && self.trunk.get(i).copied().unwrap_or(false);
-            let kmh = if on { BUSWAY_KMH } else { street_bus_kmh_at(c, trunk, self.floor()).round() };
+            let kmh = if on { busway_kmh(c).round() } else { street_bus_kmh_at(c, trunk, self.floor()).round() };
             let (a, b) = (i as f64 * self.step, (i + 1) as f64 * self.step);
             match out.last_mut() {
                 Some(l) if l.2 == kmh && l.3 == trunk => l.1 = b,
@@ -908,7 +1042,7 @@ impl Pace {
         }
         let last = self.car.len() - 1;
         // T-3378: any bus runs a constructed busway at its speed
-        let at = |i: usize| if self.on_busway(i) { 3.6 / BUSWAY_KMH } else { 3.6 / kmh(self.car[i], self.trunk.get(i).copied().unwrap_or(false)) };
+        let at = |i: usize| if self.on_busway(i) { 3.6 / busway_kmh(self.car[i]) } else { 3.6 / kmh(self.car[i], self.trunk.get(i).copied().unwrap_or(false)) };
         let (i0, i1) = (((a / self.step).floor().max(0.0) as usize).min(last), ((b / self.step).floor().max(0.0) as usize).min(last));
         if i0 == i1 {
             return d * at(i0);
@@ -936,18 +1070,14 @@ impl Pace {
     }
 }
 
-/// A plain bus's moving speed on local streets where the car's run at `car` (`street_bus_kmh_at` at the plain floor).
-#[cfg_attr(not(test), allow(dead_code))]
-fn street_bus_kmh(car: f64, trunk: bool) -> f64 {
-    street_bus_kmh_at(car, trunk, BUS_LANE_KMH)
-}
-
 /// T-4257: what the drawing tool weighs roads by before any street grid is known: a plain bus's moving speed, km/h,
 /// on local streets, on a trunk road or motorway, and on a constructed busway, where the car's local streets run at
 /// `CAR_TOWN_KMH` (what `Pace::speed_runs` takes with no grid). The same functions as `Pace`, so the tool's idea of a
-/// quick road is the sim's.
+/// quick road is the sim's, but as in town: T-5565's rise out of town (`streets::bus_open_road_kmh`) left out, since
+/// one weight serves every place and in town a motorway lifts a bus at most `BUS_TRUNK_MAX_X`.
 pub fn road_speeds() -> [f64; 3] {
-    [street_bus_kmh_at(CAR_TOWN_KMH, false, BUS_LANE_KMH), street_bus_kmh_at(CAR_TOWN_KMH, true, BUS_LANE_KMH), BUSWAY_KMH]
+    let street = bus_kmh_at(CAR_TOWN_KMH, BUS_LANE_KMH);
+    [street, super::streets::bus_fast_kmh(CAR_TOWN_KMH, CAR_TOWN_KMH, BUS_LANE_KMH, super::streets::BUS_TRUNK_MAX_X), super::params::BUSWAY_KMH]
 }
 
 /// A bus's moving speed on local streets where the car's run at `car`, on a line whose floor is `lane`.

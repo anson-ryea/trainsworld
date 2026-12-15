@@ -6,9 +6,13 @@
 //!
 //! The commutes are counted between zones (`kernel` step 1), whose centres are 2 km apart or more:
 //! each zone pair's trips are spread over the bins as the distances between points spread evenly
-//! over the two zones' squares (`LenKernel`), so the curve is smooth below 2 km, and the zone's own
-//! pair keeps the mean the kernel gives it (0.52 of its side). Everyday outings run between cells
-//! and take their own distance; their rail goes by its subzone pair's mean distance.
+//! over the two zones' squares (`LenKernel`), so the curve is smooth below 2 km. Everyday outings
+//! run between cells and take their own distance; their rail goes by its subzone pair's mean
+//! distance.
+//!
+//! T-5980: no trip under `MIN_TRIP_KM` is counted anywhere. An outing goes by its own distance; a
+//! zone pair's commutes lose the share of that even spread under it (`LenKernel::kept`, cut once
+//! at open by `Gravity::drop_short`), so the graph's bins under it are empty.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,6 +26,9 @@ pub const LEN_EDGES_KM: [f32; N_LEN - 1] = [
     60.0, 70.0, 80.0, 90.0, 100.0, 125.0, 150.0, 200.0, 300.0,
 ];
 pub const N_LEN: usize = 58;
+/// Trips shorter than this straight line are left out of demand (her 12-09: it drops the adjacent
+/// bubbles' trips); an edge of `LEN_EDGES_KM`, so the bins below it are empty exactly.
+pub const MIN_TRIP_KM: f32 = 0.5;
 
 /// The bin of a straight-line distance in km.
 #[inline]
@@ -84,13 +91,16 @@ const SPREAD_HALF: i32 = 24;
 /// Points per axis of the difference of two even spreads, for the spread's table.
 const SPREAD_N: usize = 32;
 
-/// Per zone offset and pair of sides (one or two squares, T-852), the share of a pair's trips in
-/// each bin and their mean km there (`spread`). Worked out once per side length on a thread.
+/// Per zone offset and pair of sides (one or two squares, T-852), the share of a pair's kept trips
+/// (`MIN_TRIP_KM` or more) in each bin and their mean km there, and the share kept. Worked out
+/// once per side length on a thread.
 pub struct LenKernel {
     zone_km: f32,
     /// CSR over (sides, |dx|, |dy|) in half squares, `|dx|` >= `|dy|`: bin, share, share x km.
     off: Vec<u32>,
     ent: Vec<(u16, f32, f32)>,
+    /// By the same index: the share of the pair's point pairs at `MIN_TRIP_KM` or more.
+    keep: Vec<f32>,
 }
 
 thread_local! {
@@ -122,6 +132,8 @@ impl LenKernel {
         let n = (SPREAD_HALF + 1) as usize;
         let mut off = vec![0u32; 3 * n * n + 1];
         let mut ent = vec![];
+        let mut keep = vec![1f32; 3 * n * n];
+        let cut = len_bin(MIN_TRIP_KM);
         let mut acc = vec![(0f64, 0f64); N_LEN];
         // the difference of two even spreads over sides a and b is a trapezoid: its points and weights
         let diff = |a: f32, b: f32| -> Vec<(f32, f32)> {
@@ -154,9 +166,14 @@ impl LenKernel {
                                 e.1 += w * km as f64;
                             }
                         }
-                        for (bn, &(w, wk)) in acc.iter().enumerate() {
-                            if w > 0.0 {
-                                ent.push((bn as u16, w as f32, wk as f32));
+                        // summed alike, so a pair with nothing under the cut keeps exactly 1
+                        let (all, kept) = acc.iter().enumerate().fold((0f64, 0f64), |(a, k), (bn, e)| (a + e.0, if bn >= cut { k + e.0 } else { k }));
+                        keep[i] = (kept / all) as f32;
+                        if kept > 0.0 {
+                            for (bn, &(w, wk)) in acc.iter().enumerate().skip(cut) {
+                                if w > 0.0 {
+                                    ent.push((bn as u16, (w / kept) as f32, (wk / kept) as f32));
+                                }
                             }
                         }
                     }
@@ -164,25 +181,35 @@ impl LenKernel {
                 }
             }
         }
-        LenKernel { zone_km, off, ent }
+        LenKernel { zone_km, off, ent, keep }
     }
 
-    /// Add `x` trips between zones whose centres are (`hdx`, `hdy`) half squares apart, of sides
-    /// `si` and `sj` squares, into `out` (`LenSums`).
+    /// The table index of zones whose centres are (`hdx`, `hdy`) half squares apart, of sides `si`
+    /// and `sj` squares; None past the spread.
     #[inline]
-    pub fn add(&self, hdx: i32, hdy: i32, si: i32, sj: i32, x: f64, out: &mut [f64]) {
+    fn at(hdx: i32, hdy: i32, si: i32, sj: i32) -> Option<usize> {
         let (ax, ay) = (hdx.abs(), hdy.abs());
         let (ax, ay) = if ax >= ay { (ax, ay) } else { (ay, ax) };
-        if ax <= SPREAD_HALF {
-            let sides = (si + sj - 2) as usize;
-            let i = Self::idx(sides, ax, ay);
+        (ax <= SPREAD_HALF).then(|| Self::idx((si + sj - 2) as usize, ax, ay))
+    }
+
+    /// The share of such a pair's trips at `MIN_TRIP_KM` or more (1 past the spread).
+    #[inline]
+    pub fn kept(&self, hdx: i32, hdy: i32, si: i32, sj: i32) -> f32 {
+        Self::at(hdx, hdy, si, sj).map_or(1.0, |i| self.keep[i])
+    }
+
+    /// Add `x` kept trips between such zones into `out` (`LenSums`).
+    #[inline]
+    pub fn add(&self, hdx: i32, hdy: i32, si: i32, sj: i32, x: f64, out: &mut [f64]) {
+        if let Some(i) = Self::at(hdx, hdy, si, sj) {
             for &(b, w, wk) in &self.ent[self.off[i] as usize..self.off[i + 1] as usize] {
                 out[b as usize] += x * w as f64;
                 out[N_LEN + b as usize] += x * wk as f64;
             }
             return;
         }
-        let km = 0.5 * self.zone_km * ((ax * ax + ay * ay) as f32).sqrt();
+        let km = 0.5 * self.zone_km * ((hdx * hdx + hdy * hdy) as f32).sqrt();
         add_at(km, x, out);
     }
 }
@@ -226,6 +253,44 @@ pub fn trip_length_edges() -> Vec<f32> {
     LEN_EDGES_KM.to_vec()
 }
 
+/// T-5849: straight-line distance bands for comparing against national travel surveys
+/// (`0-2, 2-5, 5-10, 10-20, 20-50, 50-100, 100-300, 300+` km). Every edge is an exact edge of
+/// `LEN_EDGES_KM`.
+pub const SURVEY_BAND_EDGES_KM: [f32; N_SURVEY_BANDS - 1] = [2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 300.0];
+pub const N_SURVEY_BANDS: usize = 8;
+pub const SURVEY_BAND_NAMES: [&str; N_SURVEY_BANDS] = ["0-2", "2-5", "5-10", "10-20", "20-50", "50-100", "100-300", "300+"];
+
+/// The survey distance band of a straight-line distance in km (`[lo, hi)`).
+#[inline]
+pub fn survey_band(km: f32) -> usize {
+    SURVEY_BAND_EDGES_KM.partition_point(|&e| e <= km)
+}
+
+/// Fold `N_LEN` bins (`LEN_EDGES_KM`) into the `N_SURVEY_BANDS` survey bands, scaled by `factor`.
+pub fn fold_to_survey_bands(bins: &[f64], factor: f64, out: &mut [f64; N_SURVEY_BANDS]) {
+    debug_assert!(bins.len() >= N_LEN);
+    for (b, &v) in bins.iter().take(N_LEN).enumerate() {
+        let lo = if b == 0 { 0.0 } else { LEN_EDGES_KM[b - 1] };
+        out[survey_band(lo)] += factor * v;
+    }
+}
+
+impl super::everyday::EverydayApi {
+    /// T-5849: everyday outing legs a day kept in the pack per purpose (`purpose::KINDS` order),
+    /// folded into `SURVEY_BAND_EDGES_KM` (`2.0 * day_rate(day, everyday(k))` times `self.lens`).
+    /// Packs with fewer than `KIND_COUNT` purposes (e.g. no attractions in reach) leave absent kinds at 0.
+    pub fn outing_lengths(&self, day: usize) -> [[f64; N_SURVEY_BANDS]; super::everyday::KIND_COUNT] {
+        let mut out = [[0.0; N_SURVEY_BANDS]; super::everyday::KIND_COUNT];
+        for k in 0..self.totals.len().min(super::everyday::KIND_COUNT) {
+            let o = k * 6 * N_LEN;
+            if let Some(bins) = self.lens.get(o..o + N_LEN) {
+                fold_to_survey_bands(bins, 2.0 * super::days::day_rate(day, super::purpose::everyday(k)) as f64, &mut out[k]);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,19 +306,22 @@ mod tests {
     }
 
     #[test]
-    fn the_spread_keeps_every_trip_and_the_own_pairs_mean() {
+    fn the_spread_keeps_every_kept_trip_and_none_under_the_cut() {
+        assert!(LEN_EDGES_KM.contains(&MIN_TRIP_KM));
         let k = LenKernel::new(2.0);
         for (hdx, hdy, si, sj) in [(0, 0, 1, 1), (2, 0, 1, 1), (4, 2, 1, 1), (3, 1, 1, 2), (0, 0, 2, 2), (24, 24, 1, 1), (40, 6, 1, 1)] {
             let mut out = len_zero();
             k.add(hdx, hdy, si, sj, 10.0, &mut out);
             let t: f64 = out[..N_LEN].iter().sum();
             assert!((t - 10.0).abs() < 1e-4, "{hdx} {hdy}: {t}");
+            assert!(out[..len_bin(MIN_TRIP_KM)].iter().all(|&v| v == 0.0), "{hdx} {hdy}");
         }
-        // a square's own pair: 0.5214 of its side, as `Gravity::dist_km` has it
-        let mut out = len_zero();
-        k.add(0, 0, 1, 1, 1.0, &mut out);
-        let km: f64 = out[N_LEN..].iter().sum();
-        assert!((km - 0.5214 * 2.0).abs() < 0.01, "{km}");
+        // two even points in a 2 km square are 0.5 km apart or more 0.843 of the time
+        let own = k.kept(0, 0, 1, 1);
+        assert!((own - 0.843).abs() < 0.02, "{own}");
+        assert!(k.kept(2, 0, 1, 1) > 0.95 && k.kept(2, 0, 1, 1) < 1.0);
+        assert_eq!(k.kept(4, 0, 1, 1), 1.0);
+        assert_eq!(k.kept(60, 0, 1, 1), 1.0);
         // the next square's pair: about its centres' 2 km
         let mut out = len_zero();
         k.add(2, 0, 1, 1, 1.0, &mut out);
@@ -264,5 +332,26 @@ mod tests {
         k.add(60, 0, 1, 1, 1.0, &mut out);
         let km: f64 = out[N_LEN..].iter().sum();
         assert!((km - 60.0).abs() < 1e-3, "{km}");
+    }
+
+    #[test]
+    fn survey_bands_align_with_len_edges_and_conserve_sum() {
+        for &e in &SURVEY_BAND_EDGES_KM {
+            assert!(LEN_EDGES_KM.contains(&e), "survey band edge {e} not in LEN_EDGES_KM");
+        }
+        assert_eq!(survey_band(0.0), 0);
+        assert_eq!(survey_band(1.999), 0);
+        assert_eq!(survey_band(2.0), 1);
+        assert_eq!(survey_band(49.99), 4);
+        assert_eq!(survey_band(50.0), 5);
+        assert_eq!(survey_band(299.9), 6);
+        assert_eq!(survey_band(300.0), 7);
+        let bins: Vec<f64> = (0..N_LEN).map(|i| (i + 1) as f64).collect();
+        let mut out = [0.0; N_SURVEY_BANDS];
+        fold_to_survey_bands(&bins, 2.0, &mut out);
+        let want: f64 = 2.0 * bins.iter().sum::<f64>();
+        let got: f64 = out.iter().sum();
+        assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+        assert!(out.iter().all(|&v| v > 0.0));
     }
 }

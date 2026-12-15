@@ -18,7 +18,7 @@
 use serde_json::{json, Value};
 use trainworld_sim::demand::api::DemandApi;
 use trainworld_sim::demand::everyday::EverydayApi;
-use trainworld_sim::demand::network::{BUS_CARS, PERIODS};
+use trainworld_sim::demand::network::{BUS_SIZE_CARS, PERIODS};
 use trainworld_sim::track::params::{ECONOMY, PERIOD_HOURS};
 use trainworld_sim::track::wasm::TrackApi;
 
@@ -248,7 +248,7 @@ fn snapshot(a: &TrackApi, id: u32) -> Snap {
             k += 1 + 2 * n;
         }
     }
-    let stops_id = a.line_run_stops(id);
+    let stops_id = a.line_stops(id);
     let n = stops_id.len();
     let stops: Vec<u32> = stops_id.iter().map(|s| ids.iter().position(|i| i == s).expect("a stop that is no station") as u32).collect();
     let mut times = vec![0f32; 2 * PERIODS * n];
@@ -277,7 +277,7 @@ fn snapshot(a: &TrackApi, id: u32) -> Snap {
     let tram = !bus && a.line_tram(id);
     let fast = !bus && a.line_fast(id);
     let grade = stops.iter().map(|&s| (level[s as usize] == 0.0) as u8).collect();
-    let cars = if bus { BUS_CARS } else { row[21] as f32 };
+    let cars = if bus { BUS_SIZE_CARS[a.bus_size(id) as usize] } else { row[21] as f32 };
     if catch_n.len() != n && bus {
         panic!("bus catches: {} for {n} stops", catch_n.len());
     }
@@ -310,7 +310,7 @@ fn main() {
     for run in spec["runs"].as_array().unwrap() {
         let t1 = std::time::Instant::now();
         let name = format!("{} {} m {:?}", run["mode"], run["spacing_m"], run["headways"]);
-        let (a, id, spent) = match build(&city, run, line_km) {
+        let (mut a, id, spent) = match build(&city, run, line_km) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("{name}: {e}");

@@ -11,14 +11,13 @@ station buildings and T-2278's parking by income). The full rules are in demand.
 
 ## Who travels, and where to
 
-- **Commutes.** Homes to jobs, from each country's census where it has commuting flows (New York,
-  Tokyo, London...), or from a curve borrowed from the fitted cities where it has none (Lagos).
+- **Commutes.** Japan and 31 European countries use one distance curve per country as their
+  packs are rebuilt or solved together. Elsewhere the game can fit a curve to commuting flows
+  or borrow one from cities with good data (Lagos).
   Jobs come from official counts where they exist, otherwise from buildings, OSM places and
-  population. Outside the US a job in your own 2 km square counts the same as one in the next
-  square: those curves were fitted on whole boroughs and towns, and taken at face value they kept
-  two to three times too many people walking to work in their own square (London 18.5% walking
-  against the census's 9.4%). The US curve was fitted block by block and already gets that right.
-  Countries built before this take it at their next rebuild or join.
+  population. The US and countries with a national commute reach give nearby jobs their full
+  weight. Elsewhere a job in your own 2 km square counts the same as one in the next square.
+  Extending curves fitted to whole towns down to street level kept too many people walking to work.
   Every job is filled from homes nearby, but no place's jobs pull workers more than 20
   times harder than usual for its area: where the job estimate puts far more jobs in one desert
   town than people live near it, some stay empty rather than drawing people from hundreds of km
@@ -50,17 +49,21 @@ station buildings and T-2278's parking by income). The full rules are in demand.
   410,000, Tokyo 380,000. Small next to the city's
   trips, but long trips to single spots, so a station at the Met gets riders it would not have.
 - **Between cities.** A world market of longer trips by rail, car and air, plus commuters between
-  neighbouring cities. Where two cities meet, commuting across the line is damped to half (0.5;
-  the US keeps its own: none inside a state, 0.23 across one). Errands, visits, school and doctor's trips cross the line
+  neighbouring cities. In countries with a national commute reach, crossing a zone line
+  within the country no longer halves commuting. The US keeps its own rules for state lines.
+  Open European land borders use 0.07 for commutes and everyday trips, except Italy–Slovenia
+  which keeps the usual 0.05. Within a country, errands, visits, school and doctor's trips cross the line
   as if it were not there: a place right on the Guangzhou - Foshan line gets about a quarter of its
   visitors from the other side. Airport trips cross too: an airport in a county zone outside its
   city (Wuhan's, Istanbul's) takes its passengers from the city, up to the airport's published
   passengers and never more. These come with the next rebuild of the data, and so do a big
   airport's trips from cities in other zones up to 150 km away (Suzhou to Pudong).
+  An airport trip's far end is half residents and half visitors (business and hotel stays): the map
+  shows the visitors' end under Destinations, since they travel from the airport to their hotel.
   A longer trip goes to a place by its people and jobs; in Japan, about 80 resort towns (Hakone,
-  Atami, Kusatsu, Beppu and the like) also count 4 people for every visitor a day in their published
-  tourism figures, so Tokyo's day trips and weekends away go to Hakone and Izu (Hakone about 9,100 a
-  weekday each way, eight times before).
+  Atami, Kusatsu, Beppu and the like) also count 13 people for every visitor a day in their published
+  tourism figures (fitted to those figures, her 12-09), so Tokyo's day trips and weekends away go to
+  Hakone and Izu. A resort inside a merged town (Kinosaki in Toyooka) draws from its own spot.
   A longer trip into another country is damped too: to half inside the EU, Schengen and the UK
   (London - Paris about 30,000 a weekday), and much more elsewhere, the more so the poorer the
   traveller's country (0.26 for the richest).
@@ -73,7 +76,12 @@ station buildings and T-2278's parking by income). The full rules are in demand.
   decides which days those are (a line's country is its first stop's): Saturday and Sunday in most
   countries; in Saudi Arabia, Egypt and much of the Middle East Friday runs as the Sunday and
   Saturday as the Saturday (in Israel Friday the Saturday, Saturday the Sunday); in Hong Kong only
-  Sunday is a weekend day. A public holiday, with the substitute days its country gives, runs as a
+  Sunday is a weekend day. Longer trips (25 km and more) are up by about two thirds on a Saturday
+  and half on a Sunday, and more of them go to touristy places (many attraction visits for their
+  people: Kyoto, Nara, the zone round a theme park): a trip with one touristy end gets up to half
+  again, one with two up to twice, on Saturdays, Sundays, public holidays and a long holiday's days
+  away. The average day shows about a fifth of that. A city's day total keeps the plain weekend
+  rate, so it reads a few % under what its lines carry on a weekend. A public holiday, with the substitute days its country gives, runs as a
   Sunday, so Thanksgiving runs a New York line on Sunday demand and fares that day only; a few US
   holidays most people work through (Columbus Day, Veterans Day and the like) run as weekdays.
   Each line's high, medium and low trains run in their own hours every day; on weekends and public
@@ -137,9 +145,19 @@ only reach stations on it. The city panel counts these trips as "No route" until
   the local's share fades to nothing as it nears 40 minutes slower. Two lines every 10 minutes with the same ride but different stops or
   platforms mean waiting a third of 10 minutes, not a quarter, since their trains aren't spread out
   evenly.
-- Lines on the same track and the same stops (Anita, 2026-11-22, the 4 and 5 trains): the
-  timetable spaces them evenly, so for people disembarking at the same stop they are one line,
-  and two lines every 10 minutes mean waiting 2.5 minutes, people splitting by trains an hour. Where
+- Lines on the same track and the same stops (Anita, 2026-11-22, the 4 and 5 trains): for people
+  disembarking at the same stop they are one line, people splitting by trains an hour, and the wait
+  comes from the real gaps between their trains (Anita, 2026-11-27): the gaps squared and added up,
+  over twice the gaps added up. Two lines every 10 minutes evenly spaced mean waiting 2.5 minutes;
+  2 and 8 minutes apart, 3.4. Every 20 minutes with the second line 2 minutes behind the first, then
+  18 minutes to the next: 8.2 minutes, not 5. So evening out lines that share track wins riders: the
+  game keeps trains of different lines 90 seconds apart at shared stops, a line can space its trains
+  evenly with the others' (auto-space), and a train moved by hand changes the wait. Moving a row or a
+  train calculates trips when it changes such a wait by more than 5 seconds. A
+  line there that costs more, by a fare or a crowded train, loses its people a few at a time
+  (Anita, 2026-11-27): someone takes its train unless the other line's next one comes soon enough
+  to make up the difference, so of two lines every 10 minutes, one 5 minutes dearer keeps a quarter
+  of the people, 7.5 minutes dearer none. Where
   one line skips a stop (the 4 beside the 6), stops at its own platform, or is a bus, they stay
   separate as above. On a shared trunk that splits into branches, people going past the split
   wait for their own branch's train at their own station (Anita, 2026-11-23): nobody rides the
@@ -166,7 +184,7 @@ only reach stations on it. The city panel counts these trips as "No route" until
   walk at a bus stop or BRT station with no passage takes a minute more (T-4079). To calculate faster, a bus
   line's stops under 500 m apart that the same lines serve count as one stop for trips; every number shown is
   shared back out over the real stops by the people and jobs near each (T-4094, T-4158). Inside a station building the player drew,
-  the fixed 2 minutes count 1, and the wait counts as in a waiting room; the walk is as anywhere. Nobody changes onto a line going back the
+  the fixed 2 minutes count 1, and the wait counts as in a waiting room; the walk is as anywhere. Changing across an island platform adds no fixed minutes (both inside and outside a station building), though walking across or along the platform still counts (T-3978, T-5166). Nobody changes onto a line going back the
   way they came: on a full line people wait at their station. Where a line
   comes back through a station (a loop on a stalk), people may change there onto the same line
   heading somewhere else, like any change.
@@ -179,7 +197,7 @@ only reach stations on it. The city panel counts these trips as "No route" until
   up to an hour.
 - No more riders than the trains take: once the rest is worked out, everyone who would ride if
   the trains had room comes to the platform, and stays only if the trains due in the next 30
-  minutes have room for them (a train takes up to 150%, 240 a car; a bus 80, 150% of its 53; a boat 480); going along the
+  minutes have room for them (a train takes up to 150%, 240 a car; a Standard bus 70, 150% of its 47; a boat 480); going along the
   line, riders already aboard keep their places. The
   rest go by car or on foot instead, and pay no fare. A line short of trains so has full
   platforms and full trains all through the peak.
@@ -227,7 +245,8 @@ only reach stations on it. The city panel counts these trips as "No route" until
 ### By car
 
 - Road time from the distance and the place: fast highways in the middle, slow streets at the ends
-  where it's dense (3 km inside Manhattan about 12 minutes).
+  where it's dense (3 km inside Manhattan about 12 minutes). Commutes and everyday trips into a
+  neighbouring zone drive the same way.
 - Driving counts 1.33 a minute.
 - Parking: 7 minutes to park on every trip, plus a price where jobs are dense (none in suburbs, up
   to 50 perceived minutes in the densest centres), plus congestion charges (Manhattan, London).
@@ -245,8 +264,8 @@ only reach stations on it. The city panel counts these trips as "No route" until
   to $5.50, and a driver's day comes to about $14. The long trips between cities pay none.
 - Going to school, all of the above counts twice: pupils don't drive, a parent drives them and
   makes the trip too. So school trips walk and take the train more. University counts once.
-- Everyone can drive. "Walking" also stands for cycling and short bus trips (one reason its share
-  runs above the census's), and "car" for driving, taxis and longer bus trips. The trip explorer's
+- Everyone can drive. "Walking" also stands for cycling (one reason its share
+  runs above the census's), and "car" for driving and taxis. The trip explorer's
   Walk and Drive rows say so in their hovers.
 
 ### Between cities (the car and the plane against the train)
@@ -277,6 +296,12 @@ only reach stations on it. The city panel counts these trips as "No route" until
   shares are added up. Which trains they take is worked out once for all three, at 0.4 (their
   average), so a high-speed line wins a long trip when it saves more minutes than its extra fare
   costs at that rate; commutes between cities share that choice of trains.
+- Which way they go: by the same "how many times dearer" rule as local trips, only steeper, since
+  a long trip is planned and people look harder at the options. Each way (car, plane, train) counts
+  1 over its cost to the 8th power, and takes its count over all of them. Of two ways, one 1.1 times
+  as dear as the other gets 32% of the trips, 1.2 times 1 in 5, 1.5 times 1 in 27, twice as dear 1
+  in 257. It has no cut-off: a much slower train still keeps a few. The split between the car and
+  the plane for each pair of cities is worked out the same way.
 - Train: a trip between cities is planned, so its first train's wait is half the time between
   trains, but at most 5 minutes plus a sixth of it, and at most 30 minutes, and the "no train for
   hours" extra does not apply: 5 at a train every 10 minutes, 15 at an hourly train, 25 at one
@@ -320,8 +345,8 @@ times unless the player sets another Bus multiple (on a BRT line 1.0 times, the 
 (since T-3856; before, every bus boarding added 4 perceived minutes). Two things count against a bus (since T-4224):
 each minute aboard feels like 1.1, and the wait feels like at least 2 minutes, however often it comes. A home
 1.5 km from a station walks 29 perceived minutes to it, or about 18 by bus. Trips by bus alone count
-as rail. A bus is a third of a train car: riders mind its crowding from 45 aboard, it is at 100% with 53
-and takes 80 at the most (a train car: 112, 160 and 240).
+as rail. A Standard bus is 7/24 of a train car: riders mind its crowding from about 40 aboard, it is at 100% with 47
+and takes 70 at the most (a train car: 112, 160 and 240).
 
 A ferry line (since T-2195) is a line like any other: people walk to its ports as to stations, wait
 half its headway, ride at the boats' own speed, change to and from trains as anywhere, and pay the

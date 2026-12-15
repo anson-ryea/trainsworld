@@ -11,18 +11,20 @@
 // by seq, each given its borders and city names as outlines arrive.
 
 import type { DiagramGraph } from "../diagram/graph";
-import type { DiagramLayout } from "../diagram/layout";
+import { setSepSolver, type DiagramLayout, type SepSolverMaker } from "../diagram/layout";
+import { setLsqrSolver, type LsqrSolver } from "../diagram/lsqr";
 import { drawing, type Drawing } from "../diagram/draw";
 import { placeNames, type NamePlan } from "../diagram/names";
 import type { DiagramBorders, ZoneShape } from "../diagram/borders";
 import { placeCityNames, type CityNames, type ZoneLabel } from "../diagram/cityNames";
-import { groundSea, realWater, type GroundSea, type RealWater, type WaterMask } from "../diagram/waterReal";
+import { groundSea, realWater, setChamferSolver, type ChamferSolver, type GroundSea, type RealWater, type WaterMask } from "../diagram/waterReal";
 import type { DiagramWater } from "../diagram/water";
-import { rubberSheet, sheetWarp, type Sheet } from "../diagram/sheet";
-import { carryMap, riverCellM, setCarrySolver, SHEET_LINES, sheetLayout, sheetLines, sheetMap, type CarrySolverMaker, type SheetLines } from "../diagram/sheetLines";
-import { wasmCarrySolver } from "../diagram/carryWasm";
-import { thinLines, type ThinDrawn, type ThinIn } from "../diagram/thin";
-import { fetchRange } from "./rangeFetch";
+import { rubberSheet, setSheetWasm, sheetWarp, type Sheet, type SheetWasm } from "../diagram/sheet";
+import { riverCellM, setCarrySolver, setGridWasm, SHEET_LINES, sheetLayout, sheetLines, sheetMap, type CarrySolverMaker, type GridWasm, type SheetLines } from "../diagram/sheetLines";
+import { setThinWasm, type ThinWasm } from "../diagram/sheetThin";
+import { wasmCarrySolver, wasmChamferSolver, wasmGridWasm, wasmLsqrSolver, wasmSepSolver, wasmSheetWasm, wasmThinWasm } from "../diagram/carryWasm";
+import { railMap, thinLines, type ThinDrawn, type ThinIn } from "../diagram/thin";
+import { fetchRange, packHeader } from "./rangeFetch";
 
 /** per graph node: its name, and its width in CSS px on one line and on two (0 where not split) */
 export type DiagramNames = { text: string[]; width: Float32Array; width2: Float32Array; fontPx: number };
@@ -33,7 +35,18 @@ export type ZoneFrame = [number, number, number];
 /** a zone's cities and towns (villages where it has none) as mercator x, y (0 to 1), with their widths */
 export type ZoneTowns = { name: string; width: number; x: number; y: number; big: boolean }[];
 export type ToDiagram =
-  | { kind: "graph"; graph: DiagramGraph; names: DiagramNames; seq: number; zones?: ZoneOutlines; frame: ZoneFrame; water: boolean; sheet: { packs: string; zones: string[]; carryJs?: boolean }; keep?: number[]; lite?: boolean }
+  | {
+      kind: "graph";
+      graph: DiagramGraph;
+      names: DiagramNames;
+      seq: number;
+      zones?: ZoneOutlines;
+      frame: ZoneFrame;
+      water: boolean;
+      sheet: { packs: string; zones: string[]; carryJs?: boolean };
+      keep?: number[];
+      lite?: boolean;
+    }
   | { kind: "zones"; zones: ZoneOutlines }
   | { kind: "towns"; towns: { id: string; list: ZoneTowns }[] }
   /** T-3360: the bus and ferry lines for a layout still drawn, its graph's metres */
@@ -44,7 +57,13 @@ export type FromDiagram =
   | { kind: "water"; seq: number; water: DiagramWater }
   | { kind: "thin"; seq: number; thin: ThinDrawn[]; ask: number; ms: number }
   | { kind: "progress"; seq: number; share: number }
-  | { kind: "sheet"; seq: number; sheet: Sheet; ms: { masks: number; ground: number; sheet: number; lines: number; rivers: number; map: number }; lines: SheetLines["info"] & { map: Record<string, number> } };
+  | {
+      kind: "sheet";
+      seq: number;
+      sheet: Sheet;
+      ms: { masks: number; ground: number; sheet: number; lines: number; rivers: number; map: number };
+      lines: SheetLines["info"] & { map: Record<string, number> };
+    };
 
 const outlines = new Map<string, Float64Array[]>(), labels = new Map<string, ZoneLabel>();
 /** zones' place lists as the page sends them (T-2447), places in mercator */
@@ -95,10 +114,11 @@ const keep = (zones: ZoneOutlines) => {
 self.onmessage = async (e: MessageEvent<ToDiagram>) => {
   const m = e.data;
   if (m.kind === "thin") {
-    // fitted into the layout as drawn, from the map carried with its stations; nothing is laid out again
+    // fitted into the layout as drawn, from the map carried with its stations moved onto the rail drawing; nothing is
+    // laid out again
     const s = shown.get(m.seq);
     if (!s) return;
-    const t0 = performance.now(), thin = thinLines(m.lines, carryMap(s.sheet.lines.carry), s.sheet.lines.k, s.layout, s.d);
+    const t0 = performance.now(), thin = thinLines(m.lines, railMap(s.sheet.lines, s.sheet.real), s.sheet.lines.k, s.layout, s.d);
     (self as unknown as Worker).postMessage({ kind: "thin", seq: m.seq, thin, ask: m.ask, ms: performance.now() - t0 } satisfies FromDiagram);
     return;
   }
@@ -124,7 +144,14 @@ self.onmessage = async (e: MessageEvent<ToDiagram>) => {
  * far it has got posted for the loading bar, in shares of the time (the lines and the carry most of it) */
 async function onSheet(m: Extract<ToDiagram, { kind: "graph" }>, at: { packs: string; zones: string[]; carryJs?: boolean }, frame: ZoneFrame) {
   const t0 = performance.now();
-  setCarrySolver(at.carryJs ? null : await carryWasm());
+  const wasm = at.carryJs ? null : await diagramWasm();
+  setCarrySolver(wasm?.carry ?? null);
+  setLsqrSolver(wasm?.lsqr ?? null);
+  setSepSolver(wasm?.sep ?? null);
+  setChamferSolver(wasm?.chamfer ?? null);
+  setGridWasm(wasm?.grid ?? null);
+  setThinWasm(wasm?.thin ?? null);
+  setSheetWasm(wasm?.sheet ?? null);
   let sent = -1;
   const progress = (share: number) => {
     if (share - sent < 0.01) return;
@@ -177,17 +204,34 @@ function liteLayout(m: Extract<ToDiagram, { kind: "graph" }>, sheet: Sheet, prog
   (self as unknown as Worker).postMessage({ kind: "layout", seq: m.seq, graph: m.graph, layout, drawing: d, names, ms: { drawing: performance.now() - t0, names: 0, borders: 0, cities: 0 } } satisfies FromDiagram);
 }
 
-/** the carry's solver in WASM (T-2589), from the track module, loaded with the first sheet; null if it did not load (the
- * JavaScript one gives the same, slower) */
-let carryMaker: Promise<CarrySolverMaker | null> | null = null;
-const carryWasm = () =>
-  (carryMaker ??= import("../wasm/track/sim")
+/** the diagram's solvers in WASM (T-2589), from the track module, loaded with the first sheet; null if it did not load
+ * (the JavaScript ones give the same, slower) */
+type DiagramWasm = {
+  carry: CarrySolverMaker | null;
+  lsqr: LsqrSolver | null;
+  sep: SepSolverMaker | null;
+  chamfer: ChamferSolver | null;
+  grid: GridWasm | null;
+  thin: ThinWasm | null;
+  sheet: SheetWasm | null;
+};
+let wasmBundle: Promise<DiagramWasm | null> | null = null;
+const diagramWasm = () =>
+  (wasmBundle ??= import("../wasm/track/sim")
     .then(async (w) => {
       await w.default();
-      return w.CarrySolver ? wasmCarrySolver(w.CarrySolver) : null;
+      return {
+        carry: w.CarrySolver ? wasmCarrySolver(w.CarrySolver) : null,
+        lsqr: w.lsqr_solve ? wasmLsqrSolver(w.lsqr_solve) : null,
+        sep: w.SepSolver ? wasmSepSolver(w.SepSolver) : null,
+        chamfer: wasmChamferSolver(w),
+        grid: wasmGridWasm(w),
+        thin: wasmThinWasm(w),
+        sheet: wasmSheetWasm(w),
+      };
     })
     .catch((e) => {
-      console.warn("The diagram's carry solves in JavaScript: its WASM did not load", e);
+      console.warn("The diagram's solvers run in JavaScript: their WASM did not load", e);
       return null;
     }));
 
@@ -198,7 +242,8 @@ function maskOf(packs: string, id: string): Promise<WaterMask | null> {
   if (!p) {
     const url = new URL(id, packs).href;
     p = (async () => {
-      const head = await (await fetch(url + ".json")).json();
+      const head = await packHeader(url);
+      if (!head) return null;
       const row = head.arrays.find((a: { name: string }) => a.name === "water_row"), xs = head.arrays.find((a: { name: string }) => a.name === "water_x");
       if (!head.water || !row || !xs) return null;
       const start = row.offset, end = xs.offset + xs.count * 2;

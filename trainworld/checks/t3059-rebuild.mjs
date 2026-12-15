@@ -11,7 +11,7 @@
 // From the maps root, on a Vite of your own:
 //   node trainworld/checks/t3059-rebuild.mjs [dev url]
 // About two minutes.
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 import { join } from 'node:path';
 
 const BASE = process.argv.slice(2).find((a) => /^https?:/.test(a)) ?? 'http://localhost:6182/';
@@ -47,7 +47,7 @@ const quote = (edges, stations, level, kind) => page.evaluate(async ([edges, sta
 const rebuild = (op) => page.evaluate((op) => window.tw.client.edit({ op: 'rebuild', ...op }), op);
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
   const built = await page.evaluate(async (c) => {
     const tw = window.tw, cl = tw.client, o = tw.lngLatToPack(c[0], c[1]);
@@ -58,9 +58,9 @@ try {
     const at = (n) => ({ kind: 'node', node: n });
     const res = [];
     const A = P(-4000, 0), M = P(0, 0), B = P(4000, 0);
-    res.push(await cl.edit({ op: 'route', from: free(A), to: free(M), pis: [], single: false })); await pause(300);
+    res.push(await cl.edit({ op: 'route', from: free(A), to: free(M), pis: [], tracks: 2 })); await pause(300);
     const nA = near(A), nM = near(M);
-    res.push(await cl.edit({ op: 'route', from: at(nM), to: free(B), pis: [], single: false })); await pause(300);
+    res.push(await cl.edit({ op: 'route', from: at(nM), to: free(B), pis: [], tracks: 2 })); await pause(300);
     const nB = near(B);
     for (const n of [nA, nM, nB]) { res.push(await cl.edit({ op: 'addStation', at: at(n), platform: 160, name: '' })); await pause(200); }
     res.push(await cl.edit({ op: 'constructAll' })); await pause(500);
@@ -205,7 +205,7 @@ try {
     const res = [];
     let from = { kind: 'free', x: pts[0].x, y: pts[0].y, level: 0 };
     for (const p of pts.slice(1)) {
-      res.push(await cl.edit({ op: 'route', from, to: { kind: 'free', x: p.x, y: p.y, level: 0 }, pis: [], single: false })); await pause(300);
+      res.push(await cl.edit({ op: 'route', from, to: { kind: 'free', x: p.x, y: p.y, level: 0 }, pis: [], tracks: 2 })); await pause(300);
       from = { kind: 'node', node: near(p) };
     }
     const ends = [near(pts[0]), near(pts[3])];

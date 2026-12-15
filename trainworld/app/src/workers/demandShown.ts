@@ -7,6 +7,7 @@ import type { CityId } from "../game/cities";
 import { PERIODS } from "../game/periods";
 import type { Box, PopView } from "./demandClusters";
 import { sameView } from "./demandView";
+import { sameNumbers } from "../same";
 
 /** A snapshot is not sent past this (the design's first guess; Asia's was estimated at 60-90 MB) */
 export const SNAP_MAX_BYTES = 120 * 2 ** 20;
@@ -14,8 +15,8 @@ export const SNAP_MAX_BYTES = 120 * 2 ** 20;
 export const ASIDE_MAX_ZONES = 5;
 
 /** A network's fare settings the market prices by (`FareOf` in demand.worker.ts): the fares, each line's own multiples
- * and distance fare, each station's fare zone, by id */
-export interface SnapFares { fare: string; lines: Map<string, string>; stations: Map<string, number> }
+ * and distance fare, each station's fare zone and stop multiples, by id */
+export interface SnapFares { fare: string; lines: Map<string, string>; stations: Map<string, string> }
 
 /** A network's line and station ids and what its route nodes are (`NetIds` in demand.worker.ts): route nodes on it
  * are carried to another network's by line and station ids (`nodeMap`) */
@@ -72,8 +73,6 @@ export interface SnapPop {
   kind: "commute" | "everyday" | "market";
   /** a city population's zone, a market part's key */
   key: string;
-  /** a city population's fare multiples (`popScales`) */
-  scales?: { base: number; rate: number };
   /** an everyday layer's purposes (`purpose_count`) */
   purposes?: number;
   /** by period, those the worker holds */
@@ -143,29 +142,17 @@ export interface AsideAnswer {
 }
 
 const NO32 = new Float32Array(0), NO64 = new Float64Array(0);
-function sameArr(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
-  if (a.length !== b.length) return false;
-  for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) return false;
-  return true;
-}
-/** the same values to the bit, NaN where the other has NaN */
-function sameBits(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let k = 0; k < a.length; k++) if (a[k] !== b[k] && (a[k] === a[k] || b[k] === b[k])) return false;
-  return true;
-}
 /** T-4220 stage 8: two copies of one view, as two solving workers send theirs of the same solve */
 function sameViewBits(a: PopView, b: PopView): boolean {
   if (a === b) return true;
-  if (!sameBits(a.stLocal, b.stLocal) || !sameBits(a.nodeGlobal, b.nodeGlobal) || !sameBits(a.pads, b.pads)) return false;
+  if (!sameNumbers(a.stLocal, b.stLocal) || !sameNumbers(a.nodeGlobal, b.nodeGlobal) || !sameNumbers(a.pads, b.pads)) return false;
   const x = a.net as unknown as Record<string, unknown>, y = b.net as unknown as Record<string, unknown>, keys = Object.keys(x);
   return keys.length === Object.keys(y).length && keys.every((k) => {
     const u = x[k], v = y[k];
-    return ArrayBuffer.isView(u) && ArrayBuffer.isView(v) ? sameBits(u as unknown as ArrayLike<number>, v as unknown as ArrayLike<number>) : JSON.stringify(u) === JSON.stringify(v);
+    return ArrayBuffer.isView(u) && ArrayBuffer.isView(v) ? sameNumbers(u as unknown as ArrayLike<number>, v as unknown as ArrayLike<number>) : JSON.stringify(u) === JSON.stringify(v);
   });
 }
-const sameIdsBits = (a: SnapIds, b: SnapIds) => a === b || (sameBits(a.lineN, b.lineN) && sameBits(a.stops, b.stops) && sameBits(a.tph, b.tph) && sameBits(a.times, b.times) && a.lines.join("\n") === b.lines.join("\n") && a.stations.join("\n") === b.stations.join("\n"));
+const sameIdsBits = (a: SnapIds, b: SnapIds) => a === b || (sameNumbers(a.lineN, b.lineN) && sameNumbers(a.stops, b.stops) && sameNumbers(a.tph, b.tph) && sameNumbers(a.times, b.times) && a.lines.join("\n") === b.lines.join("\n") && a.stations.join("\n") === b.stations.join("\n"));
 /** Two periods' figures solved on the same route nodes: in one cluster, a city's on views of the same inputs (`sameView`), the
  * market's on the same nodes of one network */
 function sameOn(a: SnapOn, b: SnapOn): boolean {
@@ -174,7 +161,7 @@ function sameOn(a: SnapOn, b: SnapOn): boolean {
   if (a.view || b.view) return !!a.view && !!b.view && sameView(a.view, b.view);
   if (!a.nodes || !b.nodes || !a.ids || !b.ids) return false;
   const x = a.ids, y = b.ids;
-  return sameArr(a.nodes, b.nodes) && sameArr(x.lineN, y.lineN) && sameArr(x.stops, y.stops) && x.lines.join("\n") === y.lines.join("\n") && x.stations.join("\n") === y.stations.join("\n");
+  return sameNumbers(a.nodes, b.nodes) && sameNumbers(x.lineN, y.lineN) && sameNumbers(x.stops, y.stops) && x.lines.join("\n") === y.lines.join("\n") && x.stations.join("\n") === y.stations.join("\n");
 }
 
 /**
@@ -277,7 +264,8 @@ export class ShownStore {
     // (what is on screen is then not all known: a side job would stand on a hole)
     if (snap.over) return this.lose(version);
     if (this.lostFrom !== null && version >= this.lostFrom) return "ignored";
-    sent.shared = this.share(snap);
+    // (one worker solving every period has one view per population already: nothing to share)
+    sent.shared = snap.periods.length < PERIODS.length ? this.share(snap) : 0;
     let changed = false;
     for (const p of snap.pops) {
       const key = `${p.kind}:${p.key}`, had = this.pops.get(key);
@@ -293,7 +281,7 @@ export class ShownStore {
       const zones = snap.zones ?? [], mz = snap.marketZones ?? null, flags = snap.flags ?? this.flags;
       // (a solve started again after T-3925's cut sends the same zones and flags: no new generation, so the side pool's
       // copy stands and a side job planned on it goes on)
-      if (JSON.stringify(zones) !== JSON.stringify(this.zones) || !(mz === this.marketZones || (!!mz && !!this.marketZones && sameArr(mz, this.marketZones))) || JSON.stringify(flags) !== JSON.stringify(this.flags)) changed = true;
+      if (JSON.stringify(zones) !== JSON.stringify(this.zones) || !(mz === this.marketZones || (!!mz && !!this.marketZones && sameNumbers(mz, this.marketZones))) || JSON.stringify(flags) !== JSON.stringify(this.flags)) changed = true;
       this.zones = zones;
       this.marketZones = mz;
       this.flags = flags;
@@ -307,7 +295,7 @@ export class ShownStore {
    * T-4220 stage 8: each solving worker sends its own copy of a population's view and of the market's route nodes and
    * network ids, though it holds only its own periods. Where the store already holds the same to the bit for that
    * population, the snapshot's periods take the one held, so the page, and the side pool that gets a copy of the store,
-   * hold one per zone however many workers solved its periods ("Use more cores": up to 5). Returns the bytes not kept.
+   * hold one per zone however many workers solved its periods (up to 5, Settings' Cores). Returns the bytes not kept.
    */
   private share(snap: Snapshot): number {
     const canon = new Map<object, object>();
@@ -328,7 +316,7 @@ export class ShownStore {
         if (!at) continue;
         const on = at.on;
         if (on.view) on.view = one(on.view, had.map((h) => h.on.view), sameViewBits, viewBytes);
-        if (on.nodes) on.nodes = one(on.nodes, had.map((h) => h.on.nodes), sameBits, (n) => n.byteLength);
+        if (on.nodes) on.nodes = one(on.nodes, had.map((h) => h.on.nodes), sameNumbers, (n) => n.byteLength);
         if (on.ids) on.ids = one(on.ids, had.map((h) => h.on.ids), sameIdsBits, idsBytes);
         if (at.delta) at.delta.ids = one(at.delta.ids, had.map((h) => h.delta?.ids), sameIdsBits, idsBytes);
       }

@@ -1,38 +1,123 @@
-"""Task bookkeeping by command (T-3451 rec 3). Run from the maps root:
-  venv\Scripts\python.exe trainworld/tools/tasks.py start <ids...> --agent <name> [--model m] [--tree t] [--what "..."]
-  venv\Scripts\python.exe trainworld/tools/tasks.py done <id> --outcome "..." [--notes notes/T-x.md]
-  venv\Scripts\python.exe trainworld/tools/tasks.py close <id> --reason "..." [--notes notes/T-x.md]
+"""Task bookkeeping by command (T-3451 rec 3). Resolves the main tree's trainworld/ from anywhere (worktrees included):
+  venv\Scripts\python.exe trainworld/tools/tasks.py start <ids...> --agent <name> [--model m] [--tree t]
+  venv\Scripts\python.exe trainworld/tools/tasks.py done <id> --outcome "..." [--notes notes/T-x.md] [--rest T-y,T-z] [--tree <dir>] [--dry-run]
+       [--close-check "<sentence>"]
+  venv\Scripts\python.exe trainworld/tools/tasks.py close <id> --reason "..." [--notes notes/T-x.md] [--declined]
+  venv\Scripts\python.exe trainworld/tools/tasks.py left <id> --context "..." [--title "..."] [--goal "..."] [--dry-run]
+  venv\Scripts\python.exe trainworld/tools/tasks.py add <id> --line <slug> --title "..." --context "..." [--priority P3] [--goal "..."] [--need "..."] [--after "T-1 and T-2"] [--other "..."] [--section "..."] [--dry-run]
   venv\Scripts\python.exe trainworld/tools/tasks.py check
-upnext add <ids> [--at N] / remove <ids> / list: the board's "Up next" queue (board-live.json "upnext"); start, done and close drop
-their ids from it.
+add: files a new task with an id the brief gave you, from anywhere (an agent's tree too): written into the main tree's TASKS.md, beside the
+line's other open tasks (or under --section; Someday takes P4 only). Builds the head line and fields in the format CLAUDE.md gives and refuses,
+changing nothing, over the word limits, a title that breaks the rules, an id already open or archived, or a line not in LINES.md. --need adds
+{waits:Anita}. --after takes open task ids, open ask ids and future releases in one tag. Priority defaults to P3.
+A line marked done in LINES.md loses the mark.
+left: a landing left the task open. Rewrites the main tree's TASKS.md from anywhere (an agent's tree too): the Context, and the
+title and Goal when given, to what is left; priority, tags, taking mark and the other fields stay. Refuses over the word limits
+(title 10, Need 30, Context 60, Goal 30), a task not open or a repeated {after:} or one naming anything
+but tasks, asks or releases. agent-tree.mjs finish --left calls it.
+upnext add <ids> [--at N] [--trivial "<why>"] / remove <ids> / list: the board's "Up next" queue (board-live.json "upnext"); start, done
+and close drop their ids from it. Every reader orders it by chain_first: the task most open tasks wait on first, and --at places a
+task only among those with as many waiting. add refuses a task with {waits:Anita}, a pending wait or an unfinished rebuild job,
+and (T-5763) one with no plan: notes/T-<id>-plan.md, -check.md or -design* (a file or folder), or a "Plan: <path>" in its
+block. A plan never expires (her 12-08); add and launch print a caution over one older than PLAN_OLD_DAYS. --trivial "<why>"
+passes a simple task.
+upnext short "<reason>": when every other open task waits (an {after:...} tag or an agent), lets Up next hold under UPNEXT_MIN
+startable tasks; stored as board-live.json "upnext_short" with the ready tasks, and ends when a task not in Up next becomes startable
+(the Stop hook then speaks again). Refuses a reason under 5 characters, or when Up next already holds UPNEXT_MIN.
 set --orchestrator "<id> (<name>)" / --build 8800=<hash>: the board header (the takeover and snap8800.py call it).
-start: adds "(taking, <date>, agent <name>)" to each head line and the agent to notes/board-live.json.
-done / close: moves the task block to the top of ARCHIVE.md, sets the line's done: in LINES.md when it was the
+launch <name> [--task T-1,T-2 | --no-task "<why>"] [--tree t] [--files a,b#fn1#fn2] [--model m] [--trivial "<why>"] [--design | --review | --bench-only "<why>"] [--diagnosis "..."]: the orchestrator's one call when it
+starts an agent: puts it on the board and, with --task, marks those tasks as start does. Any {after:} must name tasks,
+asks or releases. A writing launch with --tree is refused when
+a task has no passing plan check (plan_problem, same rule as upnext add; --trivial "<why>" passes and is stored on the row) or its plan is not committed at HEAD (uncommitted_plan_error), or when
+checks/overlap.mjs finds its --files (stored on the board row; code files must be `path#fn1#fn2` / `#use` or `path#*` for a whole file, no folders, other files as paths) meet another open tree's changed or declared parts or the main tree's
+uncommitted files, or, with no --files, another owner holds a shared hotspot file (T-5761, T-6061, T-6086). A launch with no --task takes
+the open task whose number its name or tree carries, else goes ahead untasked with a warning (--no-task "<why>" is stored on the row). The agent runs start only for another task it picks up. Each launch is a row in
+notes/launches.jsonl; past RETRY_RUNS runs of a task or tree (tools/run_history.py) a launch is refused
+without --diagnosis "<the premise the failed runs assumed + the observation that tested it + what changed>", and with one prints RECONSIDER WORKFLOW + NOTIFY ANITA lines. At HARD_RETRY_RUNS runs even
+--diagnosis is refused unless --anita-ok "<her words>" is also given (hard ceiling, Anita 12-06). --design (a design round
+that builds nothing), --review and --bench-only "<why>" (benchmarks without edits, no file claims or overlap check)
+skip that gate, are never counted, and are stored as the row's and
+the board entry's "readonly". A finished run that changed no source file isn't counted either, flagged or not. Runs before a task's or tree's last landing (notes/landings.jsonl, written by
+agent-tree.mjs finish) don't count. A task's "Folds in" ids in TASKS.md count with it. --anita-ok is stored on the row. A task PIECES_WARN landings have left open gets a split-it warning; the launch goes ahead.
+A launch that would put more than MAX_AGENTS on the board is refused without --her-ok "<her words>".
+release <name or tree> ...: takes the agent off the board and clears its taking marks. agent-tree.mjs finish/remove and the
+reports hook call it when a tree is removed (after tasks are archived/left) or a treeless agent's report arrives.
+start: refuses a task whose title is over 10 words; else adds "(taking, <date>, agent <name>)" to each head line and the agent to notes/board-live.json.
+done / close: moves the task block to the top of ARCHIVE.md, drops the id from other open tasks' {after:...} tags (the tag
+goes when no item is left), sets the line's done: in LINES.md when it was the
 line's last open task, drops the agent from board-live.json when it has no other taken task, and marks the task's
-agent reports read (tools/reports.py).
-check: badly formed task lines, tags naming a line not in LINES.md, taking marks with no agent on the board, duplicate
-ids, board agents whose task is not marked, a long handoff.md, a DECISIONS.md entry over 50 words. Exit 1 when it finds
-anything.
+agent reports read (tools/reports.py). Both first refuse, changing nothing, while any unread report for the task has an
+unfiled Ask Anita line (reports.unfiled_refusal; runs before --dry-run too). done also refuses while the task's newest worker report says
+"Fate: left" (an older one without a Fate line: a line starting "Not done") or notes/T-<id>.md or --notes (also in --tree's
+trainworld/) has a heading saying "not done" (T-5839), unless --rest names open tasks holding the rest (the archive line
+gets "Rest: T-y."); --dry-run runs only those guards, without the lock. close --declined (closed on her no) also dismisses the player-request groups whose
+match is the task (board/requests.py dismiss), so a later report of the same ask joins that group instead of a new task.
+check: badly formed task lines, repeated or invalid {after:} tags, ended task, ask or release waits,
+tags naming a line not in LINES.md, taking marks with no agent on the board, duplicate
+ids, an open task a commit did a part of ("T-1 part ...", "T-1 stage 2 ...") over a day ago whose lines in TASKS.md have not changed since, board agents whose task is not marked, board agents with no tree edit and no log write for 45 minutes, a long handoff.md or handoff-world.md, a DECISIONS.md entry over 50 words, or a DECISIONS.md entry dated on or after DECISIONS_SOURCE_FROM whose parenthesis names no source (ask/ack id or her words). Exit 1 when it finds
+anything; older long DECISIONS.md entries are one uncounted line (DECISIONS_LEGACY_BEFORE), listed with check --all.
 --root <dir> runs on another copy of trainworld/ (for testing)."""
 import argparse
+import glob
+import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import date, datetime, timezone
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 from filelock import FileLock
+import asks  # noqa: E402
+import run_history  # noqa: E402
+import goals  # noqa: E402
+import twpaths  # noqa: E402
 
 HEAD = re.compile(r"^- (T-\d+) \[(P\d)\] (.*)$")
 TAKING = re.compile(r" \(taking, [^,)]*, agent ([^)]+)\)")
 LTAG = re.compile(r"\{L:([^}]*)\}")
+TAG_START = r"\{\s*(L|waits|after|goal)\s*:"
+TAG_RE = re.compile(TAG_START + r"\s*([^}]*)\}\s*")
 ARCHIVE_ANCHOR = "New entries go at the top, under this line."
 DECISION_WORDS = 50  # a DECISIONS.md entry, counted after its "- " (T-4120)
+# Long entries dated before this predate the check and stay as written (T-5500): `check` counts them on one line outside
+# its exit status, so a new long entry still fails it; `check --all` lists them. A date, not a count, so shortening an old
+# entry can't hide a new one.
+DECISIONS_LEGACY_BEFORE = "2026-12-05"
+# Entries dated on or after this must name their source (ask/ack id or her words) in the parenthesis after the date (T-6103).
+DECISIONS_SOURCE_FROM = "2026-12-11"
+DECISION_DATED = re.compile(r"^- (\d{4}-\d{2}-\d{2})\b(?:\s*\(([^)]*)\))?")
+DECISION_SOURCE = re.compile(r"\b(?:a-\d{4}-\d{2}-\d{2}-\d+|her|anita)\b", re.I)
+TITLE_WORDS = 10  # a task title, without its tags and taking mark; the board lays cards out for it
+STALE_MIN = 45  # a board agent whose tree files and run log both stay unchanged this many minutes is quiet (check, the board watch)
+PARTIAL_SUBJECT = re.compile(r"^(T-\d+) (?:parts?|stages?)\b", re.I)   # a commit that did part of a task (T-4666)
+PARTIAL_DAYS = 1  # check flags an open task whose partial landing is older than this and whose text was not edited since
+# The agent count (her 12-06, "1-7"): the board watch's idle line asks for another agent while fewer than TARGET_AGENTS
+# run. Up next keeps UPNEXT_MIN startable tasks. These are the only copy; docs/orchestrator.md "Current settings" names them.
+TARGET_AGENTS, MAX_AGENTS, UPNEXT_MIN = 5, 7, 3
+REASON_MIN_CHARS = 5
+# The retry circuit-breaker (T-5502, Anita 12-05): a launch for a task or tree that already had RETRY_RUNS runs needs
+# --diagnosis (the premise the failed runs assumed, the observation that tested it, what changed); it then tells the orchestrator to notify Anita, and is not held for her answer.
+RETRY_RUNS, DIAGNOSIS_MIN_CHARS = 2, 40
+# Hard ceiling (Anita 12-06): --diagnosis alone no longer opens the breaker at this point; her explicit words (--anita-ok) do.
+HARD_RETRY_RUNS = 6
+PIECES_WARN = 2   # launch warns once this many landings have left the task open
+PLAN_OLD_DAYS = 2   # upnext add and launch caution over a plan older than this
+HANDOFF_LINES = 80   # check flags a longer notes/handoff.md (Anita 12-10)
+HANDOFF_WORLD_LINES = 60   # check flags a longer notes/handoff-world.md (Anita 12-10)
 FIELD_WORDS = {"Need from Anita": 30, "Context": 60, "Goal": 30}   # CLAUDE.md Tasks rules
+# The lines whose tasks the world-data orchestrator owns (docs/orchestrator-world.md "What you own" names them)
+WORLD_LINES = ("world-tooling", "world-rebuild", "new-countries")
+
+
+def plain_title(rest):
+    """A head line's title: the text after the priority without its {tags} and taking mark."""
+    return TAG_RE.sub("", TAKING.sub("", rest)).strip()
 
 
 def read(path):
@@ -57,6 +142,18 @@ def write(path, text, eol):
             time.sleep(wait)
 
 
+def title_problem(plain):
+    """What is wrong with a task's plain title (no tags, no taking mark), or None."""
+    words = len(plain.split())
+    if words > TITLE_WORDS:
+        return f"title is {words} words (at most {TITLE_WORDS})"
+    if words < 2:
+        return "title under 2 words"
+    if plain.endswith((".", ":")) or ": " in plain:
+        return "title has a full stop or colon"
+    return None
+
+
 def block_end(lines, i):
     """Index after the head line at i and its indented field lines."""
     j = i + 1
@@ -78,6 +175,7 @@ class Root:
         self.lines = os.path.join(root, "LINES.md")
         self.live = os.path.join(root, "notes", "board-live.json")
         self.handoff = os.path.join(root, "notes", "handoff.md")
+        self.handoff_world = os.path.join(root, "notes", "handoff-world.md")
         self.decisions = os.path.join(root, "DECISIONS.md")
         self.lock = os.path.join(root, "notes", "tasks.lock")
 
@@ -116,16 +214,353 @@ def drop_upnext(b, ids):
     return gone
 
 
-def open_ids(r):
-    text, _ = read(r.tasks)
-    return {m.group(1) for m in (HEAD.match(l) for l in text.split("\n")) if m}
+def open_heads(r):
+    """Open task id -> the rest of its head line (priority first), in file order."""
+    return heads_of(read(r.tasks)[0])
+
+
+def heads_of(text):
+    return {m.group(1): f"{m.group(2)} {m.group(3)}" for m in (HEAD.match(l) for l in text.split("\n")) if m}
+
+
+AFTER_TAG = re.compile(r"\{\s*after\s*:([^}]*)\}\s*")
+AFTER_SEP = re.compile(r"\s*,\s*(?:and\s+)?|\s+and\s+")
+PURE_ID = re.compile(r"T-\d+$")
+WAIT_FORMS = "an open task (T-1), an open ask (a-2026-12-15-3) or a future release (v0.6)"
+
+
+def release_number(item):
+    if re.fullmatch(r"v\d+(?:\.\d+)+", item):
+        return tuple(map(int, item[1:].split(".")))
+
+
+def unfinished_jobs(queue_rows):
+    if queue_rows == []:
+        return {}
+    import rebuildq
+
+    jobs = {}
+    try:
+        if queue_rows is None:
+            rows, _ = rebuildq.snapshot()
+            queue_rows = (dict(job, status=status, why=why) for job, status, why in rows)
+        for job in queue_rows:
+            if job.get("task") and job["status"] not in rebuildq.FINISHED:
+                jobs.setdefault(job["task"], []).append(dict(kind="job", item=job["id"], pending=True, why=job["why"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"Cannot read rebuild queue, ignoring job waits: {exc}", file=sys.stderr)
+        return {}
+    return jobs
+
+
+def ends_of(r, queue_rows=None, *, heads=None, ask_rows=None):
+    """Use the board's rows when supplied. Tag validation passes [] because jobs never go in a tag."""
+    store = asks.Store(r.root)
+    if ask_rows is None:
+        ask_rows = store.asks()
+    titles = {a["id"]: a.get("title") or a["id"] for a in ask_rows}
+    versions = (release_number(p.stem) for p in Path(r.root, "changelog").glob("v*.json") if p.is_file())
+    return dict(heads=open_heads(r) if heads is None else heads, asks=titles, jobs=unfinished_jobs(queue_rows),
+                known_asks=set(titles) | {a.get("id") for a in store.logged()},
+                published=max(filter(None, versions), default=()))
+
+
+def wait_items(tid, rest, ends):
+    out = []
+    for body in AFTER_TAG.findall(rest):
+        for item in after_items(body) or [""]:
+            if PURE_ID.fullmatch(item):
+                kind, pending = "task", item in ends["heads"]
+            elif asks.ID.fullmatch(item) and item in ends["known_asks"]:
+                kind, pending = "ask", item in ends["asks"]
+            elif version := release_number(item):
+                kind, pending = "release", version > ends["published"]
+            else:
+                kind, pending = "phrase", True
+            out.append(dict(kind=kind, item=item, pending=pending))
+    return out + ends["jobs"].get(tid, [])
+
+
+def invalid_wait(item):
+    return f"{item!r} names no task, ask or release; rewrite the tag with {WAIT_FORMS}"
+
+
+def wait_problems(tid, rest, ends, *, ended=False, single=True):
+    tags = AFTER_TAG.findall(rest)
+    if single and len(tags) > 1:
+        yield f"second {{after:{tags[1]}}} tag; use one tag naming {WAIT_FORMS}"
+    for w in wait_items(tid, rest, ends):
+        if w["kind"] == "phrase":
+            yield invalid_wait(w["item"])
+        elif ended and not w["pending"]:
+            yield f"{{after:}} names {w['item']}, which is not open; take it out or use {WAIT_FORMS}"
+
+
+def blocker(tid, rest, ends):
+    if "{waits:" in rest:
+        return "waits for Anita"
+    for w in wait_items(tid, rest, ends):
+        if not w["pending"]:
+            continue
+        kind, item = w["kind"], w["item"]
+        if kind == "phrase":
+            return invalid_wait(item)
+        if kind == "job":
+            return f"its rebuild job {item} is in the queue: {w['why'] or 'pending'}"
+        if kind == "ask":
+            return f"waits for her answer to {item} ({ends['asks'][item]})"
+        return f"waits for {item}" + (", still open" if kind == "task" else "")
+
+
+def after_items(body):
+    """The items of an {after:...} tag: "T-1, T-2 and v0.6" -> ["T-1", "T-2", "v0.6"]."""
+    return [x.strip() for x in AFTER_SEP.split(body.strip()) if x.strip()]
+
+
+def join_items(items):
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1] if len(items) > 2 else " and ".join(items)
+
+
+def drop_after_ids(rest, gone):
+    """A head line's rest with the task ids in gone taken out of its {after:...}: the tag goes when nothing is left.
+    Only an item that is a bare task id counts. Ask ids and releases stay."""
+    m = AFTER_TAG.search(rest)
+    if not m:
+        return rest
+    items = after_items(m.group(1))
+    left = [x for x in items if not (PURE_ID.match(x) and x in gone)]
+    if len(left) == len(items):
+        return rest
+    return rest[:m.start()] + (f"{{after:{join_items(left)}}} " if left else "") + rest[m.end():]
+
+
+def waiting_counts(heads):
+    """Open task id -> how many open tasks wait on it through {after:} tags, directly or down a chain."""
+    named_by = {}
+    for t, rest in heads.items():
+        m = AFTER_TAG.search(rest)
+        for dep in re.findall(r"T-\d+", m.group(1)) if m else []:
+            named_by.setdefault(dep, []).append(t)
+    out = {}
+    for t in heads:
+        seen, todo = {t}, [t]
+        while todo:
+            new = set(named_by.get(todo.pop(), [])) - seen
+            seen |= new
+            todo += new
+        out[t] = len(seen) - 1
+    return out
+
+
+def chain_first(ids, heads):
+    """The one order of Up next and the watch's lists (her 12-08): the head of the longest chain, the task most open tasks
+    wait on, first; ties keep the order given."""
+    n = waiting_counts(heads)
+    return sorted(dict.fromkeys(ids), key=lambda t: -n.get(t, 0))
+
+
+def free_cores(maps_root):
+    """(cap, free) from cores.py list at the maps root, (None, None) when it can't be read."""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(maps_root, "cores.py"), "list"], cwd=maps_root,
+                           capture_output=True, text=True, timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        m = re.search(r"of cap (\d+).*?free (\d+)", p.stdout)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None, None
+
+
+def start_candidates(r, ends=None):
+    """(agents, upnext, others, titles) for the board watch, the one place that says what can be
+    started: agents are the board's (notes/board-live.json); upnext the ready tasks of the queue and others the rest of
+    the ready tasks, both in chain_first order (ties: queue order; priority then file order); titles id -> plain title. Ready: P1-P3, not
+    taken, no blocker, no agent already on it."""
+    try:
+        live = r.board()
+    except (OSError, ValueError):
+        live = {}
+    agents = live.get("agents") or []
+    onboard = {a.get("task") for a in agents}
+    if ends is None:
+        ends = ends_of(r)
+    heads = ends["heads"]
+    ranked = []
+    for tid, rest in heads.items():
+        pr, _, tail = rest.partition(" ")
+        if pr in ("P1", "P2", "P3") and "(taking" not in tail and tid not in onboard and not blocker(tid, tail, ends):
+            ranked.append((pr, len(ranked), tid))
+    ready = {t for _, _, t in ranked}
+    upnext = chain_first((t for t in live.get("upnext") or [] if t in ready), heads)
+    others = chain_first((t for _, _, t in sorted(ranked) if t not in upnext), heads)
+    titles = {t: plain_title(h.partition(" ")[2]) for t, h in heads.items()}
+    return agents, upnext, others, titles
+
+
+PLAN_NAMES = ("{}-plan.md", "{}-check.md", "{}-design*")
+PLAN_VERDICT = re.compile(r"\A(?!.*simpler\s+exists).*VERDICT:\s*simplest", re.S | re.I)
+PLAN_FIELD = re.compile(r"\bPlan: *(\S+?)[.,;)]*(?=\s|$)")
+
+
+def task_block(r, tid):
+    """The head line and fields of open task tid, or ""."""
+    lines = read(r.tasks)[0].split("\n")
+    hits = find_head(lines, tid)
+    return "\n".join(lines[hits[0]:block_end(lines, hits[0])]) if len(hits) == 1 else ""
+
+
+def plan_files(r, tid, block):
+    """The files of tid's plan: notes/T-<id>-plan.md, -check.md, -design* (a folder gives its files), and each "Plan: <path>"
+    in its block (from trainworld/, else the maps folder)."""
+    maps = os.path.dirname(os.path.abspath(r.root))
+    found = [p for pat in PLAN_NAMES for p in glob.glob(os.path.join(r.root, "notes", pat.format(tid)))]
+    for m in PLAN_FIELD.finditer(block):
+        found += [p for p in (os.path.join(r.root, m.group(1)), os.path.join(maps, m.group(1))) if os.path.exists(p)][:1]
+    out = []
+    for p in found:
+        out += [os.path.join(d, f) for d, _, fs in os.walk(p) for f in fs] if os.path.isdir(p) else [p]
+    return out
+
+
+def plan_problem(r, tid):
+    """Why tid has no checked plan, or None: a plan file, and VERDICT: simplest (without simpler exists) in one of them."""
+    if not plan_files(r, tid, task_block(r, tid)):
+        return f"no plan (notes/{tid}-plan.md, -check.md, -design*, or \"Plan: <path>\" in its block)"
+    if not any(PLAN_VERDICT.search(text) for text in plan_texts(r, tid)):
+        return f"plan not checked: no \"VERDICT: simplest\" (the plan check, --out notes/{tid}-check.md)"
+    return None
+
+
+def uncommitted_plan_error(root, paths):
+    """Error naming any existing file in paths that is untracked or differs from HEAD in root's git repo, or None.
+    Returns None when root is not inside a git repo (a --root test copy without git)."""
+    existing = [os.path.abspath(p) for p in paths if os.path.exists(p)]
+    if not existing:
+        return None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        top_r = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, encoding="utf-8", timeout=15, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if top_r.returncode != 0 or not top_r.stdout.strip():
+        return None
+    top = Path(top_r.stdout.strip()).resolve()
+    rels = []
+    for p in existing:
+        try:
+            rel = Path(p).resolve().relative_to(top).as_posix()
+        except ValueError:
+            continue
+        if rel not in rels:
+            rels.append(rel)
+    if not rels:
+        return None
+    try:
+        st = subprocess.run(["git", "-C", str(top), "status", "--porcelain", "-z", "--untracked-files=all", "--", *rels],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=flags)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"could not check git status of plan files: {e}"
+    if st.returncode != 0:
+        return f"could not check git status of plan files: {(st.stderr or st.stdout).strip()}"
+    dirty = []
+    parts = st.stdout.split("\0")
+    i = 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in ("R", "C"):   # -z appends the original path as a second NUL-terminated field
+            i += 1
+        path = entry[3:]
+        if path not in dirty:
+            dirty.append(path)
+    if not dirty:
+        return None
+    return f"plan is not committed at HEAD: commit {', '.join(dirty)} first"
+
+
+def warn_old_plan(r, ids):
+    """A caution, never a refusal (her 12-08): a plan whose newest file was last saved over PLAN_OLD_DAYS ago may
+    no longer fit the code."""
+    for tid in ids:
+        files = plan_files(r, tid, task_block(r, tid))
+        days = (time.time() - max(map(os.path.getmtime, files))) / 86400 if files else 0
+        if days > PLAN_OLD_DAYS:
+            print(f"caution: {tid}'s plan is {days:.0f} days old; re-check it against the current code before launch")
+
+
+def world_task(rest):
+    """Whether a head line's tasks belong to the world-data orchestrator: every {L:} tag names one of WORLD_LINES."""
+    tags = LTAG.findall(rest)
+    return bool(tags) and all(t.strip() in WORLD_LINES for t in tags)
+
+
+def plan_texts(r, tid):
+    """The text of each readable file of tid's plan."""
+    for p in plan_files(r, tid, task_block(r, tid)):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                yield f.read()
+        except OSError:
+            continue
+
+
+def active_upnext_short(r, ends=None):
+    """The standing reason Up next may hold under UPNEXT_MIN startable tasks, or None. It holds while every ready task
+    now was already ready when the reason was given; a task that became startable since ends it."""
+    try:
+        us = r.board().get("upnext_short")
+        _, upnext, others, _ = start_candidates(r, ends)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(us, dict) or not us.get("reason"):
+        return None
+    return us["reason"] if set(upnext + others) <= set(us.get("ready") or []) else None
+
+
+def option_reason(a, option, who):
+    raw = getattr(a, option, None)
+    if raw is None:
+        return ""
+    reason = " ".join(raw.split())
+    if not reason and option == "trivial":
+        return ""
+    if len(reason) < REASON_MIN_CHARS:
+        print(f"{who}: give --{option.replace('_', '-')} a real reason (at least {REASON_MIN_CHARS} characters)")
+        return None
+    return reason
 
 
 def cmd_upnext(r, a):
     b = r.board()
-    q = list(b.get("upnext") or [])
+    ends = ends_of(r)
+    have = ends["heads"]
+    q = chain_first(b.get("upnext") or [], have)   # --at counts places as listed
+    if a.action == "short":
+        reason = " ".join(" ".join(a.ids).split())
+        _, upnext, others, _ = start_candidates(r, ends)
+        if len(reason) < REASON_MIN_CHARS:
+            print(f"upnext short: give a real reason (at least {REASON_MIN_CHARS} characters)")
+            return 2
+        if len(upnext) >= UPNEXT_MIN:
+            print(f"upnext short: Up next holds {len(upnext)} startable tasks (keep {UPNEXT_MIN}); nothing to excuse")
+            return 1
+        b["upnext_short"] = {"reason": reason, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                             "ready": sorted(upnext + others)}
+        r.save_board(b)
+        print(f"upnext short ({len(upnext)}/{UPNEXT_MIN}): {reason} (clears when another task becomes startable)")
+        return 0
+    if b.get("upnext_short") and not active_upnext_short(r, ends):
+        del b["upnext_short"]
     if a.action == "list":
-        print("\n".join(f"{i}. {t}" for i, t in enumerate(q, 1)) or "queue is empty")
+        for i, t in enumerate(q, 1):
+            why = blocker(t, have[t], ends) if t in have else None
+            print(f"{i}. {t}" + (f"  (blocked: {why})" if why else ""))
+        if not q:
+            print("queue is empty")
         return 0
     ids = []
     for t in a.ids:
@@ -133,20 +568,28 @@ def cmd_upnext(r, a):
         if t and t not in ids:
             ids.append(t)
     if a.action == "add":
-        have = open_ids(r)
+        trivial = option_reason(a, "trivial", "upnext add")
+        if trivial is None:
+            return 2
         new = []
         for t in ids:
             if t not in have:
                 print(f"{t}: not an open task, skipped")
             elif t in q:
                 print(f"{t}: already queued, skipped")
+            elif why := blocker(t, have[t], ends):
+                print(f"{t}: {why}, so not queued (Up next holds tasks that can start)")
+            elif not trivial and (why := plan_problem(r, t)):
+                print(f"{t}: {why}, so not queued (Up next holds planned tasks; a simple one: --trivial \"<why>\")")
             else:
                 new.append(t)
         if not new:
             return 1
         at = len(q) if a.at is None else max(0, min(len(q), a.at - 1))
         q[at:at] = new
-        print(f"queued {', '.join(new)} at {at + 1}")
+        q = chain_first(q, have)
+        print(f"queued {', '.join(f'{t} at {q.index(t) + 1}' for t in new)}")
+        warn_old_plan(r, new)
     else:
         gone = [t for t in ids if t in q]
         for t in ids:
@@ -161,47 +604,270 @@ def cmd_upnext(r, a):
     return 0
 
 
-def cmd_start(r, a):
-    text, eol = read(r.tasks)
-    lines = text.split("\n")
+def mark_heads(lines, ids, agent):
+    """Add the taking mark for agent to each id's head line in lines (edited in place). Returns (held, changed): the ids
+    agent holds now (an id it already holds counts) and whether any line changed."""
     today = date.today().isoformat()
-    marked = []
-    for tid in a.ids:
+    held, changed = [], False
+    for tid in ids:
         hits = find_head(lines, tid)
         if len(hits) != 1:
             print(f"{tid}: {'not found' if not hits else 'several head lines'}, skipped")
             continue
         l = lines[hits[0]]
-        if TAKING.search(l):
-            print(f"{tid}: already marked taking, skipped")
+        hm = HEAD.match(l)
+        n_words = len(plain_title(hm.group(3)).split()) if hm else 0
+        if n_words > TITLE_WORDS:
+            print(f"{tid}: title is {n_words} words (at most {TITLE_WORDS}); shorten it first, skipped")
+            continue
+        mark = TAKING.search(l)
+        if mark:
+            if mark.group(1).strip() == agent:
+                held.append(tid)
+                print(f"{tid}: already marked for {agent}")
+            else:
+                print(f"{tid}: already marked taking by {mark.group(1).strip()}, skipped")
             continue
         if l.endswith(" Open."):
             l = l[: -len(" Open.")]
-        lines[hits[0]] = f"{l} (taking, {today}, agent {a.agent})"
-        marked.append(tid)
+        lines[hits[0]] = f"{l} (taking, {today}, agent {agent})"
+        held.append(tid)
+        changed = True
         print(f"{tid}: marked")
-    if not marked:
-        return 1
-    write(r.tasks, "\n".join(lines), eol)
-    b = r.board()
-    mine = next((x for x in b["agents"] if x["name"] == a.agent), None)
+    return held, changed
+
+
+def put_on_board(b, agent, held, model=None, tree=None, no_task=None):
+    """The board entry for agent, made if it is not there, with held added to its tasks."""
+    mine = next((x for x in b["agents"] if x["name"] == agent), None)
     if mine is None:
-        mine = {"name": a.agent, "task": "", "model": a.model or "", "what": a.what or "",
+        mine = {"name": agent, "task": "", "model": model or "",
                 "started": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}   # board.js shows it as "N min"
         b["agents"].append(mine)
     have = [t.strip() for t in mine["task"].split(",") if t.strip()]
-    mine["task"] = ", ".join(have + [t for t in marked if t not in have])
-    if a.model:
-        mine["model"] = a.model
-    if a.what:
-        mine["what"] = a.what
-    if a.tree:
-        mine["tree"] = a.tree
-    gone = drop_upnext(b, marked)
+    mine["task"] = ", ".join(have + [t for t in held if t not in have])
+    if model:
+        mine["model"] = model
+    if tree:
+        mine["tree"] = tree
+    mine.pop("what", None)
+    if mine["task"]:
+        mine.pop("no_task", None)
+    elif no_task:
+        mine["no_task"] = no_task
+    return mine
+
+
+def take(r, ids, agent, model=None, tree=None, launch=False, readonly=None, files=None, no_task=None):
+    """Mark ids for agent in TASKS.md and put agent on the board; the one path start and launch share. A start with
+    nothing marked changes nothing (exit 1); a launch still puts the agent on the board, and exits 1 when a task was refused."""
+    text, eol = read(r.tasks)
+    lines = text.split("\n")
+    held, changed = mark_heads(lines, ids, agent)
+    if changed:
+        write(r.tasks, "\n".join(lines), eol)
+    if not held and not launch:
+        return 1
+    b = r.board()
+    mine = put_on_board(b, agent, held, model=model, tree=tree, no_task=no_task)
+    if launch:
+        mine.pop("readonly", None)
+        if readonly:
+            mine["readonly"] = readonly
+        mine.pop("files", None)
+        if files:
+            mine["files"] = files
+    gone = drop_upnext(b, held)
     r.save_board(b)
     if gone:
         print(f"up next: dropped {', '.join(gone)}")
-    print(f"board: {a.agent} on {mine['task']}")
+    print(f"board: {agent} on {mine['task'] or 'no task'}")
+    return 0 if len(held) == len(ids) or (held and not launch) else 1
+
+
+def cmd_start(r, a):
+    return take(r, a.ids, a.agent, model=a.model, tree=a.tree)
+
+
+def retire_stale_on_tree(r, tree, exclude=None):
+    """Release prior board rows on tree whose runner state.json is non-'running' or whose PID is dead."""
+    b = r.board()
+    others = [x for x in (b.get("agents") or []) if (x.get("tree") or x.get("name")) == tree and x.get("name") != exclude]
+    stale = run_history.stale_runner_agents(r.root, others)
+    if not stale:
+        return []
+    gone = release(r, stale, match_tree=False)
+    if gone:
+        print(f"board: retired stale on tree {tree}: {', '.join(gone)}")
+    return gone
+
+
+def cmd_launch(r, a):
+    """The orchestrator's one call when it starts an agent: the board entry and, with --task, the taking marks."""
+    ids = [t.strip() for t in (a.task or "").split(",") if t.strip()]
+    if len(a.names) > 1 and (ids or a.tree):
+        print("--task and --tree go with one agent name")
+        return 2
+    bench_only = option_reason(a, "bench_only", "Not launched")
+    if bench_only is None:
+        return 2
+    readonly = "bench" if bench_only else next((k for k in ("design", "review") if getattr(a, k, False)), None)
+    no_task = (getattr(a, "no_task", None) or "").strip()
+    # a relaunch of an agent already on the board, or one replacing another on its tree, adds none
+    staying = {x["name"] for x in r.board()["agents"] if x["name"] in a.names or not (a.tree and x.get("tree") == a.tree)}
+    if set(a.names) - staying and len(staying | set(a.names)) > MAX_AGENTS and not (getattr(a, "her_ok", None) or "").strip():
+        print(f"Not launched: {len(staying)} agents are on the board and her max is {MAX_AGENTS}. Release a finished one, "
+              "or ask her and relaunch with --her-ok \"<her words>\".")
+        return 2
+    if readonly != "review" and not ids and not no_task:
+        ids = task_in_names(r, a.names + [a.tree or ""]) if len(a.names) == 1 else []
+        print(f"launch: --task {ids[0]}, from the name or tree" if ids else
+              "warning: a launch with no task: writing runs count by tree only (--task, or --no-task \"<why>\" to say why)")
+    if ids:
+        ends = ends_of(r, [])
+        for tid in ids:
+            if why := next(wait_problems(tid, ends["heads"].get(tid, ""), ends, single=False), None):
+                print(f"Not launched: {tid}: {why}")
+                return 2
+    trivial = option_reason(a, "trivial", "Not launched")
+    if trivial is None:
+        return 2
+    if ids and a.tree and not readonly and not trivial:
+        for t in ids:
+            if why := plan_problem(r, t):
+                print(f"Not launched: {t}: {why} (run the plan check first, or relaunch with --trivial \"<why>\" for a simple task)")
+                return 2
+            if why := uncommitted_plan_error(r.root, plan_files(r, t, task_block(r, t))):
+                print(f"Not launched: {t}: {why}")
+                return 2
+    if (ids or a.tree) and not readonly:
+        warn_landed_in_pieces(r, ids)
+        warn_old_plan(r, ids)
+        if not retry_gate(r, ids, a.tree or a.names[0], a.diagnosis, getattr(a, "anita_ok", None)):
+            return 2
+    files = [] if bench_only else [f.strip() for f in (getattr(a, "files", None) or "").split(",") if f.strip()]
+    if a.tree and not readonly:
+        why = overlap_refusal(r, a.tree, files)
+        if why:
+            print(why)
+            return 2
+    code = 0
+    for name in a.names:
+        if a.tree:
+            retire_stale_on_tree(r, a.tree, exclude=name)
+        if not ids and any(x["name"] == name for x in r.board()["agents"]):
+            print(f"board: {name} already there")
+            continue
+        code = take(r, ids, name, model=a.model, tree=a.tree, launch=True, readonly=readonly, files=files, no_task=no_task) or code
+        run_history.record_launch(r.root, name, ids, a.tree, a.diagnosis, readonly, getattr(a, "anita_ok", None),
+                                  no_task, trivial, bench_only=bench_only)
+    return code
+
+
+def overlap_refusal(r, tree, files):
+    """checks/overlap.mjs launch's lines when the new writing tree would meet another owner's files, else ""; a check that
+    can't run refuses too, so an overlap is never let through unchecked."""
+    cmd = ["node", os.path.join(HERE, "..", "checks", "overlap.mjs"), "launch", tree,
+           "--maps", os.path.dirname(os.path.abspath(r.root))] + (["--files", ",".join(files)] if files else [])
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"launch refused: the overlap check (checks/overlap.mjs) could not run: {e}"
+    if p.returncode == 0:
+        return ""
+    return (p.stdout + p.stderr).strip() or f"launch refused: the overlap check failed (exit {p.returncode})"
+
+
+def task_in_names(r, names):
+    """[the open task a name or tree carries the number of], or []."""
+    named = next((m.group(1) for n in names if (m := re.search(r"(?<![a-z0-9])t-?(\d{3,})", n.lower()))), None)
+    return [f"T-{named}"] if named and f"T-{named}" in open_heads(r) else []
+
+
+def warn_landed_in_pieces(r, ids):
+    for tid in ids:
+        n = run_history.partial_landing_count(r.root, tid)
+        if n >= PIECES_WARN:
+            print(f"warning: {tid} has landed in pieces {n} times; split the rest into their own tasks "
+                  "(docs/orchestrator/tasks.md Task-filing rules)")
+
+
+def retry_gate(r, ids, tree, diagnosis, anita_ok=None):
+    """False (launch refused) when this would be run RETRY_RUNS + 1 or later and no --diagnosis of DIAGNOSIS_MIN_CHARS or
+    more is given; with one, RECONSIDER WORKFLOW + NOTIFY ANITA lines and True.
+    At HARD_RETRY_RUNS runs, False even with a diagnosis unless anita_ok has her words."""
+    h = run_history.history(r.root, ids, tree)
+    if h["runs"] < RETRY_RUNS:
+        return True
+    what = f"{', '.join(ids) or 'no task'} / tree {tree}: {h['runs']} run(s) so far, {h['hours']:.1f} h of agent time"
+    if h["runs"] >= HARD_RETRY_RUNS and not (anita_ok or "").strip():
+        print(f"Not launched: {what}. A run past {HARD_RETRY_RUNS} needs Anita's go-ahead, and --diagnosis alone does not replace it.\n"
+              f"Ask her first, then relaunch with --anita-ok \"<her words>\" (plus --diagnosis), "
+              f"or split, re-scope or close the task.")
+        return False
+    if len((diagnosis or "").strip()) < DIAGNOSIS_MIN_CHARS:
+        print(f"Not launched: {what}. This task has had {RETRY_RUNS} runs already. A further run starts only with a short diagnosis "
+              f"of why the earlier ones did not finish (--diagnosis \"<the premise every failed run assumed, in one sentence, the observation that tested it, what this brief changes>\", "
+              f"{DIAGNOSIS_MIN_CHARS}+ characters), or split, re-scope or close the task.")
+        return False
+    print(f"RECONSIDER WORKFLOW + NOTIFY ANITA: relaunching past the retry limit, {what}. Diagnosis: {diagnosis.strip()}\n"
+          "RECONSIDER WORKFLOW + NOTIFY ANITA: reconsider whether a workflow/tooling change is needed, and report to Anita "
+          "what triggered it, what workflow change to consider, and what was changed (repeat until she answers); the launch goes ahead.")
+    return True
+
+
+def release_marks(text, names):
+    """TASKS text with the taking marks of these agents taken off."""
+    out = []
+    for l in text.split("\n"):
+        if HEAD.match(l):
+            l = TAKING.sub(lambda m: "" if m.group(1).strip() in names else m.group(0), l)
+        out.append(l)
+    return "\n".join(out)
+
+
+def release(r, keys, match_tree=True):
+    """Take agents off the board and clear their taking marks (keys: board names, plus trees when match_tree=True).
+    Call it inside the lock. Returns the names released."""
+    b = r.board()
+    names = {x["name"] for x in b["agents"] if x["name"] in keys or (match_tree and x.get("tree") in keys)}
+    names |= {k for k in keys if k in r.taken_by(read(r.tasks)[0])}
+    if not names:
+        return []
+    text, eol = read(r.tasks)
+    new = release_marks(text, names)
+    if new != text:
+        write(r.tasks, new, eol)
+    b["agents"] = [x for x in b["agents"] if x["name"] not in names]
+    r.save_board(b)
+    return sorted(names)
+
+
+def refresh_board(root):
+    """Fire-and-forget board/build.py refresh for the main tree; skips test roots."""
+    if not twpaths.is_main(root):
+        return False
+    script = os.path.join(os.path.abspath(root), "board", "build.py")
+    if not os.path.exists(script):
+        return False
+    try:
+        subprocess.Popen(
+            [sys.executable, script],
+            cwd=os.path.dirname(os.path.abspath(root)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return True
+    except OSError:
+        return False
+
+
+def cmd_release(r, a):
+    gone = release(r, set(a.keys))
+    print(f"released {', '.join(gone)}" if gone else f"nothing to release for {', '.join(a.keys)}")
     return 0
 
 
@@ -218,6 +884,255 @@ def cmd_set(r, a):
     return 0
 
 
+FIELD_RE = re.compile(r"^  - (Need from Anita|Context|Goal):(.*)$")
+TAG_RUN = re.compile(r"^(?:" + TAG_RE.pattern + ")+")
+
+
+def rewrite_open(lines, tid, title, context, goal):
+    """The block of open task tid with its title, Context and Goal replaced (None keeps one), or (None, message).
+    Priority, tags, taking mark, Need from Anita, Other and any other line stay as they are. Word limits as in check."""
+    hits = find_head(lines, tid)
+    if len(hits) != 1:
+        return None, f"{tid}: {'not open in TASKS.md (archived or never filed)' if not hits else 'several head lines'}"
+    i = hits[0]
+    j = block_end(lines, i)
+    pri, rest = HEAD.match(lines[i]).group(2), HEAD.match(lines[i]).group(3)
+    mark = TAKING.search(rest)
+    tags = TAG_RUN.match(TAKING.sub("", rest))
+    tagtext = tags.group(0).strip() + " " if tags else ""
+    old_title = plain_title(rest)
+    title = old_title if title is None else " ".join(title.split())
+    problems = [p for p in [title_problem(title)] if p]
+    kept, fields = [], {}
+    for l in lines[i + 1:j]:
+        m = FIELD_RE.match(l)
+        if m and m.group(1) in ("Context", "Goal"):
+            fields[m.group(1)] = m.group(2).strip()
+        else:
+            kept.append(l)
+    if context is not None:
+        fields["Context"] = " ".join(context.split())
+    if goal is not None:
+        fields["Goal"] = " ".join(goal.split())
+    if not fields.get("Context"):
+        problems.append("a Context is needed")
+    for k, v in fields.items():
+        if len(v.split()) > FIELD_WORDS[k]:
+            problems.append(f"{k} is {len(v.split())} words (at most {FIELD_WORDS[k]}); detail goes in notes/{tid}.md")
+    if problems:
+        return None, f"{tid}: " + "; ".join(problems)
+    need = [l for l in kept if l.startswith("  - Need from Anita:")]
+    other = [l for l in kept if l not in need]
+    block = [f"- {tid} [{pri}] {tagtext}{title}{mark.group(0) if mark else ''}"] + need + [f"  - Context: {fields['Context']}"]
+    if fields.get("Goal"):
+        block.append(f"  - Goal: {fields['Goal']}")
+    return (i, j, block + other), None
+
+
+def section_bounds(lines):
+    """(heading text, first line index, index after its last line) for every ## and ### heading, trailing blank lines left out."""
+    heads = [(i, len(m.group(1)), m.group(2).strip()) for i, l in enumerate(lines) if (m := re.match(r"^(##+) (.*)$", l))]
+    out = []
+    for n, (i, depth, name) in enumerate(heads):
+        end = heads[n + 1][0] if n + 1 < len(heads) else len(lines)
+        while end > i + 1 and not lines[end - 1].strip():
+            end -= 1
+        out.append((name, i, end, depth))
+    return out
+
+
+def top_section(bounds, i):
+    """Name of the ## section that line i falls under."""
+    return next((name for name, s, e, d in reversed(bounds) if d == 2 and s < i), None)
+
+
+def line_areas(ltext):
+    slugs = {}
+    area = None
+    for line in ltext.splitlines():
+        if line.startswith("## "):
+            match = re.search(r"\{area:([^}]+)\}", line)
+            area = match[1] if match else None
+        elif line.startswith("- ") and " | " in line:
+            slugs[line[2:].split(" |")[0].strip()] = area
+    return slugs
+
+
+def build_task(lines, bounds, ltext, atexts, a, tw=None):
+    """(insert index, block lines, notes) for a new task, or (None, None, message). Reads only."""
+    tid = a.id
+    if not re.fullmatch(r"T-\d+", tid):
+        return None, None, f"{tid}: an id looks like T-4880 (the one your brief gives you)"
+    if find_head(lines, tid) or any(re.search(rf"^- {tid} \[", t, re.M) for t in atexts):
+        return None, None, f"{tid}: already open in TASKS.md or archived in ARCHIVE.md; a new task needs an id nobody has used"
+    if a.line not in line_areas(ltext):
+        return None, None, f"{tid}: line '{a.line}' is not in LINES.md (a new task joins an existing line or adds one there first)"
+    title = " ".join(a.title.split())
+    fields = {"Need from Anita": a.need, "Context": a.context, "Goal": a.goal}
+    fields = {k: " ".join(v.split()) for k, v in fields.items() if v}
+    problems = [p for p in [title_problem(title)] if p]
+    if re.search(TAG_START, title):
+        problems.append("title carries a tag; give --line, --serves, --after and --need instead")
+    serves = []
+    if getattr(a, "serves", None) is not None:
+        serves = goals.split_ids(a.serves)
+        try:
+            goals.validate(goals.read_goals(tw or twpaths.main()), serves)
+        except ValueError as exc:
+            problems.append(str(exc))
+    for k, v in fields.items():
+        if len(v.split()) > FIELD_WORDS[k]:
+            problems.append(f"{k} is {len(v.split())} words (at most {FIELD_WORDS[k]}); detail goes in notes/{tid}.md")
+    if "Context" not in fields:
+        problems.append("a Context is needed")
+    after = " ".join(a.after.split()) if a.after is not None else None
+    if after is not None:
+        if "{" in after or "}" in after:
+            problems.append(invalid_wait(after))
+        else:
+            ends = ends_of(Root(tw or twpaths.main()), [], heads=heads_of("\n".join(lines)))
+            problems.extend(wait_problems(tid, f"{{after:{after}}}", ends, ended=True))
+    if problems:
+        return None, None, f"{tid}: " + "; ".join(problems)
+    tags = f"{{L:{a.line}}}" + (" {waits:Anita}" if "Need from Anita" in fields else "") + (f" {{after:{after}}}" if after else "")
+    if serves:
+        tags += f" {{goal:{','.join(serves)}}}"
+    block = [f"- {tid} [{a.priority}] {tags} {title}"]
+    for k in ("Need from Anita", "Context", "Goal"):
+        if k in fields:
+            block.append(f"  - {k}: {fields[k]}")
+    if a.other:
+        block.append(f"  - Other: {' '.join(a.other.split())}")
+    # where it goes: after the last open task of the same line that sits where this priority belongs (Someday is for P4 only)
+    if a.section:
+        want = a.section.strip().lower()
+        hit = [b for b in bounds if b[0].lower() == want] or [b for b in bounds if b[0].lower().startswith(want)]
+        if len(hit) != 1:
+            return None, None, f"{tid}: --section '{a.section}' matches {len(hit)} headings; headings: " + "; ".join(b[0] for b in bounds)
+        name, s, e, d = hit[0]
+        if top_section(bounds, s + (d == 2)) == "Someday" and a.priority != "P4":
+            return None, None, f"{tid}: Someday holds P4 tasks only"
+        return e, block, None
+    sib = [n for n, l in enumerate(lines) if (m := HEAD.match(l)) and (lm := LTAG.search(m.group(3))) and lm.group(1) == a.line
+           and (top_section(bounds, n) == "Someday") == (a.priority == "P4")]
+    if not sib:
+        return None, None, f"{tid}: no open {'P4' if a.priority == 'P4' else 'P1-P3'} task on line '{a.line}' to sit beside; give --section (one of: " + "; ".join(b[0] for b in bounds if b[3] == 2) + ")"
+    return block_end(lines, sib[-1]), block, None
+
+
+def cmd_add(r, a):
+    """File a new task in the main tree's TASKS.md under the format and word limits (CLAUDE.md Tasks)."""
+    text, eol = read(r.tasks)
+    lines = text.split("\n")
+    ltext, leol = read(r.lines)
+    atexts = [read(p)[0] for p in [r.archive] + sorted(glob.glob(os.path.join(r.root, "ARCHIVE-to-*.md")))]
+    at, block, err = build_task(lines, section_bounds(lines), ltext, atexts, a, r.root)
+    if err:
+        print(err)
+        return 1
+    if a.dry_run:
+        print(f"{a.id}: would be filed after line {at}:\n" + "\n".join(block))
+        return 0
+    lines[at:at] = block
+    write(r.tasks, "\n".join(lines), eol)
+    print(f"{a.id}: filed in {r.tasks}:\n" + "\n".join(block))
+    ll = ltext.split("\n")
+    for n, l in enumerate(ll):
+        if l.startswith(f"- {a.line} |") and "| done:" in l:
+            ll[n] = re.sub(r"\s*\| done:[^|]*", "", l)
+            write(r.lines, "\n".join(ll), leol)
+            print(f"line {a.line}: done mark taken off (it has an open task again)")
+    return 0
+
+
+def cmd_left(r, a):
+    """A landing left the task open: rewrite its title, Context and Goal to the part that is left (CLAUDE.md Tasks)."""
+    text, eol = read(r.tasks)
+    lines = text.split("\n")
+    res, err = rewrite_open(lines, a.id, a.title, a.context, a.goal)
+    if err:
+        print(err)
+        return 1
+    i, j, block = res
+    ends = ends_of(r, [], heads=heads_of(text))
+    for head in {lines[i], block[0]}:
+        if why := next(wait_problems(a.id, head, ends), None):
+            print(f"{a.id}: {why}")
+            return 1
+    if a.dry_run:
+        print(f"{a.id}: would become\n" + "\n".join(block))
+        return 0
+    lines[i:j] = block
+    write(r.tasks, "\n".join(lines), eol)
+    print(f"{a.id}: still open, now\n" + "\n".join(block))
+    return 0
+
+
+def bare(line):
+    """A report or notes line without its markdown (bold, code, heading, list marks), lower case."""
+    return re.sub(r"[*`]", "", line).lstrip("#->  \t").strip().lower()
+
+
+def newest_report(r, tid):
+    """(record, its path under r.root) of the newest worker report for task tid, or (None, None); a "Code written"
+    progress report doesn't count."""
+    sys.path.insert(0, HERE)
+    import reports
+    import run_history
+    box = reports.Box(r.root)
+    kinds = {k for k, _ in run_history.RUNNER_DIRS}
+    recs = [x for x in box.all() if x.get("task") == tid and x.get("kind") in kinds
+            and not str(x.get("text", "")).lstrip().startswith("Code written")]
+    if not recs:
+        return None, None
+    rec = recs[-1]
+    return rec, os.path.join("notes", "agent-reports", "" if os.path.exists(os.path.join(box.dir, rec["id"] + ".json")) else "read",
+                             rec["id"] + ".json")
+
+
+def open_work(r, tid, notes=None, tree=None):
+    """Why task tid is not done, one reason per finding with its file and line; [] when nothing says so. Reads the newest
+    worker report for the task (its Fate line; an older report without one: a line starting "Not done") and the headings
+    of notes/T-<id>.md and the --notes file (in the main tree, and in tree's trainworld/ when given)."""
+    rec, where = newest_report(r, tid)
+    out = []
+    if rec:
+        ls = [(n, bare(l)) for n, l in enumerate(str(rec.get("text", "")).split("\n"), 1)]
+        fates = [(n, l) for n, l in ls if l.startswith("fate:")]
+        if fates:
+            n, l = fates[-1]
+            if l[5:].strip().startswith("left"):
+                out.append(f"the newest report ({where}, report line {n}) says {l!r}")
+        else:
+            out += [f"the newest report ({where}, report line {n}) says {l[:80]!r}" for n, l in ls if l.startswith("not done")]
+    names = {os.path.join("notes", f"{tid}.md")} | ({os.path.normpath(notes)} if notes else set())
+    roots = [r.root] + ([os.path.join(tree, "trainworld")] if tree else [])
+    for p in sorted({os.path.normpath(os.path.join(root, nm)) for root in roots for nm in names}):
+        try:
+            text = read(p)[0]
+        except OSError:
+            continue
+        out += [f"{p}:{n} has the heading {l.strip()!r}" for n, l in enumerate(text.split("\n"), 1)
+                if l.startswith("##") and "not done" in l.lower()]
+    return out
+
+
+def done_refusal(r, a, lines):
+    """The message refusing tasks.py done, or '': a task is archived as done only when its report and notes don't say
+    part is left, unless --rest names the open tasks holding that part (T-5839)."""
+    rest = [t.strip() for t in (getattr(a, "rest", None) or "").split(",") if t.strip()]
+    bad = [t for t in rest if t == a.id or len(find_head(lines, t)) != 1]
+    if bad:
+        return f"{a.id}: --rest {', '.join(bad)}: not an open task in TASKS.md (the rest goes in another open task)"
+    if rest:
+        return ""
+    why = open_work(r, a.id, a.notes, getattr(a, "tree", None))
+    if not why:
+        return ""
+    return (f"{a.id} is not done: " + "; ".join(why) + f". Land with --left {a.id} \"<what is left>\" to keep it open, "
+            f"or file the rest and pass --rest T-y.")
+
+
 def finish(r, a, how):
     text, eol = read(r.tasks)
     lines = text.split("\n")
@@ -225,6 +1140,20 @@ def finish(r, a, how):
     if len(hits) != 1:
         print(f"{a.id}: {'not found in TASKS.md' if not hits else 'several head lines'}")
         return 1
+    import reports
+    unread = [rec for rec in reports.Box(r.root).unread() if rec.get("task") == a.id]
+    err = reports.unfiled_refusal(r.root, unread)
+    if err:
+        print(err)
+        return 1
+    if how == "done":
+        err = done_refusal(r, a, lines)
+        if err:
+            print(err)
+            return 1
+        if getattr(a, "dry_run", False):
+            print(f"{a.id}: may be archived as done")
+            return 0
     i = hits[0]
     j = block_end(lines, i)
     head = lines[i]
@@ -242,6 +1171,10 @@ def finish(r, a, how):
     entry = f"- {a.id} [{pri}] {rest.strip()} ({today}): {body}"
     if a.notes:
         entry += f" {a.notes}."
+    if getattr(a, "rest", None):
+        entry += f" Rest: {', '.join(t.strip() for t in a.rest.split(',') if t.strip())}."
+    if getattr(a, "close_check", None):
+        entry += " " + a.close_check.strip().rstrip(".") + "."
     # archive first: a failure between the two writes leaves the task in both files, never in neither
     atext, aeol = read(r.archive)
     k = atext.find(ARCHIVE_ANCHOR)
@@ -251,8 +1184,18 @@ def finish(r, a, how):
     k = atext.index("\n", k) + 1
     write(r.archive, atext[:k] + entry + "\n" + atext[k:], aeol)
     del lines[i:j]
+    freed = []
+    for n, l in enumerate(lines):
+        hm = HEAD.match(l)
+        if hm:
+            new = drop_after_ids(hm.group(3), {a.id})
+            if new != hm.group(3):
+                lines[n] = f"- {hm.group(1)} [{hm.group(2)}] {new}"
+                freed.append(hm.group(1))
     write(r.tasks, "\n".join(lines), eol)
     print(f"{a.id}: archived")
+    if freed:
+        print(f"{{after:{a.id}}} dropped from {', '.join(freed)}")
 
     if slug:
         still = [l for l in lines if HEAD.match(l) and LTAG.search(l) and LTAG.search(l).group(1) == slug]
@@ -296,9 +1239,172 @@ def finish(r, a, how):
     n = reports.Box(r.root).read_task(a.id, f"tasks.py {how}")
     if n:
         print(f"agent reports: {n} for {a.id} marked read")
+    if getattr(a, "declined", False):
+        spec = importlib.util.spec_from_file_location("tw_requests", os.path.join(os.path.dirname(HERE), "board", "requests.py"))
+        req = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(req)
+        hit = req.dismiss(os.path.join(r.root, "notes", "board-requests.json"), f"Anita declined {a.id}: {a.reason}", task=a.id)
+        print(f"player requests: {', '.join(hit)} dismissed" if hit else f"player requests: no group matched to {a.id}")
     print(f"Still to do by hand: grep TASKS.md for {a.id}; close a parent whose last stage this was; "
           "name other open tasks it also did; DECISIONS.md if a choice was made.")
     return 0
+
+
+def agent_keys(desc, prompt=""):
+    """Candidate board agent names/trees for a transcript from its .meta.json description and (optional) first prompt:
+      - description before ':' ("<name>: ..."), its first token ("<name> T-1 ..."), or after "in-flight:" / "T-1"
+      - prompt's --agent <name>, .tw-trees/<tree> (or .tw-trees\\<tree>), or 'You are [the] [Gemini] agent `<name>`'."""
+    keys = set()
+    s = (desc or "").strip()
+    if s:
+        if s.lower().startswith("in-flight:"):
+            s = s[len("in-flight:"):].strip()
+        if ":" in s:
+            head = s.split(":", 1)[0].strip()
+            if head:
+                keys.add(head)
+        parts = [p for p in re.split(r"[\s:()]+", s) if p]
+        if parts:
+            keys.add(parts[0])
+            if len(parts) > 1 and re.fullmatch(r"T-\d+", parts[0]):
+                keys.add(parts[1])
+    if prompt:
+        for rx in (r"--agent ([\w.-]+)", r"\.tw-trees[/\\]([\w.-]+)",
+                   r'You are (?:the )?(?:Gemini )?agent [`"]([\w.-]+)[`"]'):
+            m = re.search(rx, prompt[:6000])
+            if m:
+                keys.add(m.group(1).rstrip("."))
+    return keys
+
+
+# The run logs that show an agent at work: a Gemini or Codex run's, and a builder's guard.log (builder.py).
+RUN_LOGS = ((("gemini", "agents"), ("agy.log", "agy-cli.log", "runner.txt")),
+            (("codex", "agents"), ("codex.jsonl", "runner.txt")),
+            (("claude", "builders"), ("guard.log",)))
+
+
+def run_log_mtime(r, ag):
+    """Newest write time (epoch s) of a board agent's run logs (RUN_LOGS, under artifacts/trainworld/), or None."""
+    seen = [m for where, logs in RUN_LOGS for m in (_runs_mtime(r, ag, where, logs),) if m is not None]
+    return max(seen, default=None)
+
+
+def _runs_mtime(r, ag, where, logs):
+    name = ag.get("name") or ""
+    tree = ag.get("tree") or ""
+    if not name and not tree:
+        return None
+    runs_dir = os.path.join(os.path.dirname(r.root), "artifacts", "trainworld", *where)
+    if not os.path.isdir(runs_dir):
+        return None
+    prefixes = tuple(x + "-" for x in (name, tree) if x)
+    newest = None
+    try:
+        entries = os.listdir(runs_dir)
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.startswith(prefixes):
+            continue
+        run_dir = os.path.join(runs_dir, entry)
+        if not os.path.isdir(run_dir):
+            continue
+        matched = False
+        st_path = os.path.join(run_dir, "state.json")
+        if os.path.exists(st_path):
+            try:
+                with open(st_path, encoding="utf-8") as f:
+                    st = json.load(f)
+                matched = (bool(name) and st.get("name") == name) or (bool(tree) and st.get("tree") == tree)
+            except (OSError, ValueError):
+                pass
+        else:
+            matched = any(re.fullmatch(re.escape(x) + r"-\d{8}-\d{4,6}", entry) for x in (name, tree) if x)
+        if not matched:
+            continue
+        for fn in logs:
+            try:
+                m = os.path.getmtime(os.path.join(run_dir, fn))
+            except OSError:
+                continue
+            if newest is None or m > newest:
+                newest = m
+    return newest
+
+
+def tree_mtime(r, ag):
+    """Newest write time (epoch s) of the files the agent has changed or added in its worktree, or None (no worktree,
+    nothing changed yet). Asks git, since the tree links node_modules and data from the shared copy."""
+    tree = os.path.join(os.path.dirname(r.root), ".tw-trees", ag.get("tree") or ag["name"])
+    if not os.path.isdir(tree):
+        return None
+    try:
+        out = subprocess.run(["git", "-C", tree, "ls-files", "-m", "-o", "--exclude-standard"], capture_output=True,
+                             text=True, encoding="utf-8", timeout=60,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    newest = None
+    for rel in out.splitlines():
+        try:
+            m = os.path.getmtime(os.path.join(tree, rel))
+        except OSError:
+            continue   # a deleted file
+        if newest is None or m > newest:
+            newest = m
+    return newest
+
+
+def quiet_minutes(r, ag):
+    """Minutes since a board agent last showed life: its start, its run log (a Gemini run's, a builder's guard.log), or a
+    file changed in its tree. None when none of them can be read. The tree costs a git call (about 0.5 s), so it is asked
+    only when the start and log are already older than STALE_MIN; an agent that is not quiet gets their age, an upper
+    bound of the true one."""
+    try:
+        started = datetime.strptime(ag.get("started", ""), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        started = None
+    seen = [x for x in (started, run_log_mtime(r, ag)) if x is not None]
+    if not seen or (time.time() - max(seen)) / 60 > STALE_MIN:
+        seen += [x for x in (tree_mtime(r, ag),) if x is not None]
+    return (time.time() - max(seen)) / 60 if seen else None
+
+
+def git_out(cwd, *args):
+    """stdout of a git call in cwd, or "" when git or the repository is not there (a --root copy)."""
+    try:
+        return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, encoding="utf-8", timeout=60,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def partial_landings(r, lines, seen):
+    """Problems for open tasks a commit did a part of ("T-1 part ...", "T-1 stage 2 ...") more than PARTIAL_DAYS ago
+    while the task's lines in TASKS.md have not changed since: the landing left the task as it was. Two git calls:
+    one log, one blame of TASKS.md (its newest line time per task block; uncommitted lines count as now)."""
+    cwd = os.path.dirname(r.tasks)
+    newest = {}   # task id -> (commit time, subject) of its newest partial commit
+    for l in git_out(cwd, "log", "-i", "-E", "--grep", "^T-[0-9]+ (parts?|stages?)\\b", "-n", "400", "--format=%ct%x09%s").split("\n"):
+        ts, _, subject = l.partition("\t")
+        m = PARTIAL_SUBJECT.match(subject)
+        if m and ts.isdigit() and m.group(1) in seen and int(ts) > newest.get(m.group(1), (0,))[0]:
+            newest[m.group(1)] = (int(ts), subject)
+    if not newest:
+        return []
+    times = [int(l.split()[1]) for l in git_out(cwd, "blame", "--line-porcelain", "--", os.path.basename(r.tasks)).split("\n")
+             if l.startswith("committer-time ")]
+    if len(times) != len(lines) - (lines[-1] == ""):   # blame disagrees with the file read (edited in between, or no repository)
+        return []
+    now = time.time()
+    problems = []
+    for tid, (ts, subject) in newest.items():
+        i = seen[tid] - 1
+        edited = max(times[i:block_end(lines, i)])
+        if now - ts > PARTIAL_DAYS * 86400 and edited <= ts:
+            problems.append(f"TASKS.md:{seen[tid]} {tid}: landed '{subject[:60]}' {int((now - ts) // 86400)} day(s) ago and its text has not changed since; "
+                            f"tasks.py left {tid} --context \"...\" (or done)")
+    return problems
 
 
 def cmd_check(r, a):
@@ -306,17 +1412,20 @@ def cmd_check(r, a):
     text, _ = read(r.tasks)
     lines = text.split("\n")
     ltext, _ = read(r.lines)
-    slugs = {l[2:].split(" |")[0].strip() for l in ltext.split("\n") if l.startswith("- ") and " | " in l}
+    slugs = line_areas(ltext)
+    try:
+        catalog = goals.read_goals(r.root)
+        goals.list_goals(r.root, gaps_only=True, catalog=catalog)
+    except ValueError as exc:
+        catalog = None
+        problems.append(str(exc))
     try:
         agents = {x["name"]: x for x in r.board()["agents"]}
     except Exception as e:
         agents, _e = {}, problems.append(f"board-live.json: {e}")
     seen = {}
     taken = {}
-    section = ""
     for n, l in enumerate(lines, 1):
-        if l.startswith("#"):
-            section = l.strip("# ")
         m = HEAD.match(l)
         if not m:
             if l.startswith("- T-"):
@@ -339,18 +1448,17 @@ def cmd_check(r, a):
             problems.append(f"{where}: line '{lm.group(1)}' is not in LINES.md")
         elif not title.startswith(lm.group(0)):
             problems.append(f"{where}: {{L:}} tag is not right after the priority")
-        tags = re.findall(r"\{(?:L|waits|after):[^}]*\}", title)
-        plain = title
-        for tg in tags:
-            plain = plain.replace(tg, "")
-        plain = plain.strip()
-        words = len(plain.split())
-        if words > 14 or len(plain) > 110:
-            problems.append(f"{where}: old shape or long head line ({words} words); needs head plus Context field")
-        elif words < 2:
-            problems.append(f"{where}: title under 2 words")
-        elif plain.endswith((".", ":")) or ": " in plain:
-            problems.append(f"{where}: title has a full stop or colon")
+        ids = goals.goal_ids(title)
+        if catalog is not None:
+            try:
+                goals.validate(catalog, ids)
+            except ValueError as exc:
+                problems.append(f"{where}: {exc}")
+        if pri in goals.OPEN and lm and slugs.get(lm[1]) == "track" and not ids:
+            print(f"{where}: open track task without a goal tag")
+        plain = plain_title(rest)
+        if title_problem(plain):
+            problems.append(f"{where}: {title_problem(plain)}")
         j = block_end(lines, n - 1)
         fields = [re.match(r"^  - ([A-Za-z ]+):", x) for x in lines[n:j]]
         names = [f.group(1) for f in fields if f]
@@ -372,24 +1480,52 @@ def cmd_check(r, a):
                 problems.append(f"{where}: {{waits:Anita}} without a Need from Anita field")
             if "Need from Anita" in names and "{waits:Anita}" not in title:
                 problems.append(f"{where}: Need from Anita field without {{waits:Anita}}")
+    ends = ends_of(r, [], heads=seen)
+    for n, l in enumerate(lines, 1):
+        if hm := HEAD.match(l):
+            for why in wait_problems(hm[1], hm[3], ends, ended=True):
+                problems.append(f"TASKS.md:{n} {hm[1]}: {why}")
+    problems += partial_landings(r, lines, seen)
     atext, _ = read(r.archive)
     for tid in seen:
         if re.search(rf"^- {tid} \[", atext, re.M):
             problems.append(f"{tid}: open in TASKS.md and archived in ARCHIVE.md")
     for name, ag in agents.items():
-        if not taken.get(name):
+        if ag.get("task") and not taken.get(name):   # a launched agent may have no task
             problems.append(f"board-live.json: agent '{name}' ({ag.get('task')}) has no task marked taking")
-    if os.path.exists(r.handoff):
-        n = len(read(r.handoff)[0].split("\n"))
-        if n > 60:
-            problems.append(f"notes/handoff.md is {n} lines (keep it under 60)")
+    for name, ag in agents.items():
+        quiet = quiet_minutes(r, ag)
+        if quiet is not None and quiet > STALE_MIN:
+            problems.append(f"board-live.json: agent '{name}' changed no file in its tree and wrote no log for {int(quiet)} min; if it has finished, tasks.py release {name}")
+    for name, path, cap in (
+        ("notes/handoff.md", r.handoff, HANDOFF_LINES),
+        ("notes/handoff-world.md", r.handoff_world, HANDOFF_WORLD_LINES),
+    ):
+        if os.path.exists(path):
+            n = len(read(path)[0].split("\n"))
+            if n > cap:
+                problems.append(f"{name} is {n} lines (keep it to about 80-{cap})")
+    legacy = 0
     if os.path.exists(r.decisions):
         for n, l in enumerate(read(r.decisions)[0].split("\n"), 1):
             words = len(l[2:].split())
             if l.startswith("- ") and words > DECISION_WORDS:
-                problems.append(f"DECISIONS.md:{n}: {words} words (an entry is one or two sentences, at most {DECISION_WORDS})")
+                if l[2:12] < DECISIONS_LEGACY_BEFORE and not getattr(a, "all", False):
+                    legacy += 1
+                else:
+                    problems.append(f"DECISIONS.md:{n}: {words} words (an entry is one or two sentences, at most {DECISION_WORDS})")
+            dm = DECISION_DATED.match(l)
+            if dm and dm.group(1) >= DECISIONS_SOURCE_FROM and not DECISION_SOURCE.search(dm.group(2) or ""):
+                problems.append(
+                    f'DECISIONS.md:{n}: names no source; put the ask or ack id in the parenthesis after the date, '
+                    f'"(T-1, ack a-2026-12-11-3)" (file the ack first: asks.py add --title "ack: ..."), '
+                    f'or her words, "(her 12-11: "...")"'
+                )
     for p in problems:
         print(p)
+    if legacy:
+        print(f"{legacy} DECISIONS.md entries dated before {DECISIONS_LEGACY_BEFORE} are over {DECISION_WORDS} words "
+              "(not counted; check --all lists them)")
     print(f"{len(problems)} problem(s), {len(seen)} open tasks")
     return 1 if problems else 0
 
@@ -397,42 +1533,93 @@ def cmd_check(r, a):
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", default=os.path.dirname(HERE))
+    ap.add_argument("--root", help="another copy of trainworld/ (default: the main tree's)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
     s.add_argument("ids", nargs="+")
     s.add_argument("--agent", required=True)
     s.add_argument("--model")
     s.add_argument("--tree")
-    s.add_argument("--what")
     d = sub.add_parser("done")
     d.add_argument("id")
     d.add_argument("--outcome", required=True)
     d.add_argument("--notes")
+    d.add_argument("--rest", help="open task ids that hold what is left, comma-separated: passes the not-done guard")
+    d.add_argument("--tree", help="a worktree's folder whose trainworld/ notes the guard also reads (finish's check before landing)")
+    d.add_argument("--dry-run", action="store_true", help="run the not-done guard and the --rest check only; change nothing")
+    d.add_argument("--close-check", help="close_check.py's sentence, ending the archive line (agent-tree.mjs finish)")
     c = sub.add_parser("close")
     c.add_argument("id")
     c.add_argument("--reason", required=True)
     c.add_argument("--notes")
+    c.add_argument("--declined", action="store_true",
+                   help="closed on Anita's no: dismisses the player-request groups matched to the task")
     u = sub.add_parser("upnext")
-    u.add_argument("action", choices=["add", "remove", "list"])
+    u.add_argument("action", choices=["add", "remove", "list", "short"])
     u.add_argument("ids", nargs="*")
-    u.add_argument("--at", type=int, help="1-based place in the queue (default: the end)")
+    u.add_argument("--at", type=int, help="1-based place as listed (default: the end); a task more open tasks wait on still goes first")
+    u.add_argument("--trivial", help="add: why the task is simple enough to start without a plan")
+    l = sub.add_parser("launch")
+    l.add_argument("names", nargs="+")
+    l.add_argument("--task", help="task ids to mark for the agent, comma-separated")
+    l.add_argument("--tree", help="the agent's worktree folder name under .tw-trees")
+    l.add_argument("--model")
+    l.add_argument("--no-task", help="why a working launch has no --task (tooling, bookkeeping); stored on the launch row")
+    l.add_argument("--trivial", help="why a writing launch's task is simple enough to start without a checked plan; stored on the launch row")
+    l.add_argument("--files", help="the files the tree will change, comma-separated (code files as path#fn1#fn2 or path#* for a whole file; no folders), from trainworld/; "
+                                   "checked by checks/overlap.mjs and stored on the board row")
+    ro = l.add_mutually_exclusive_group()
+    ro.add_argument("--bench-only", metavar="WHY", help="run benchmarks without edits or file claims, never counted. Stores the reason on the launch row")
+    ro.add_argument("--review", action="store_true", help="a read-only review run: needs no --diagnosis and is never counted")
+    ro.add_argument("--design", action="store_true", help="a design round that builds nothing: needs no --diagnosis and is "
+                                                          "never counted; its build is a new launch")
+    l.add_argument("--diagnosis", help=f"required past {RETRY_RUNS} runs on the task or tree: "
+                                       "the premise the failed runs assumed, the observation that tested it, what changed")
+    l.add_argument("--her-ok", help=f"Anita's own words approving more than {MAX_AGENTS} agents at once")
+    l.add_argument("--anita-ok", help=f"Anita's own words approving a launch at {HARD_RETRY_RUNS} runs "
+                                      "on the task or tree (the hard ceiling); --diagnosis is still needed too")
+    x = sub.add_parser("release")
+    x.add_argument("keys", nargs="+", help="agent names or trees")
     t = sub.add_parser("set")
     t.add_argument("--orchestrator", help='"<session id short> (<name>)", shown on the board')
     t.add_argument("--build", help='"8800=<hash>" or "master=<hash>"')
-    sub.add_parser("check")
+    lf = sub.add_parser("left")
+    lf.add_argument("id")
+    lf.add_argument("--context", required=True, help="where things stand: what is done, what is left")
+    lf.add_argument("--title", help="new title for the part that is left (default: unchanged)")
+    lf.add_argument("--goal", help="new Goal (default: unchanged)")
+    lf.add_argument("--dry-run", action="store_true", help="check the words and print the result; change nothing")
+    ad = sub.add_parser("add")
+    ad.add_argument("id", help="the id your brief gives you, T-4880")
+    ad.add_argument("--line", required=True, help="slug from LINES.md")
+    ad.add_argument("--serves", help="goal ids from GOALS.md, e.g. T5,L2")
+    ad.add_argument("--title", required=True)
+    ad.add_argument("--context", required=True)
+    ad.add_argument("--priority", default="P3", choices=["P1", "P2", "P3", "P4"], help="default P3; Anita sets it on the board")
+    ad.add_argument("--goal")
+    ad.add_argument("--need", help="what Anita must answer (adds {waits:Anita})")
+    ad.add_argument("--after", help=f"wait for {WAIT_FORMS}, joining multiple items with 'and'")
+    ad.add_argument("--other", help="notes link last")
+    ad.add_argument("--section", help="heading in TASKS.md; default: beside the line's other open tasks")
+    ad.add_argument("--dry-run", action="store_true", help="check and print; change nothing")
+    sub.add_parser("check").add_argument("--all", action="store_true",
+                                         help=f"also list DECISIONS.md entries dated before {DECISIONS_LEGACY_BEFORE} over {DECISION_WORDS} words")
     a = ap.parse_args()
-    r = Root(a.root)
+    r = Root(a.root or str(twpaths.main()))
     cmds = {"start": lambda: cmd_start(r, a), "done": lambda: finish(r, a, "done"),
             "close": lambda: finish(r, a, "close"), "check": lambda: cmd_check(r, a), "upnext": lambda: cmd_upnext(r, a),
-            "set": lambda: cmd_set(r, a)}
-    writes = a.cmd in ("start", "done", "close", "set") or (a.cmd == "upnext" and a.action != "list")
+            "set": lambda: cmd_set(r, a), "launch": lambda: cmd_launch(r, a),
+            "release": lambda: cmd_release(r, a), "left": lambda: cmd_left(r, a), "add": lambda: cmd_add(r, a)}
+    writes = a.cmd in ("start", "close", "set", "launch", "release") or (a.cmd in ("done", "left", "add") and not a.dry_run) or (a.cmd == "upnext" and a.action != "list")
     if writes:
         with r.locked():
             code = cmds[a.cmd]()
+        if code == 0:
+            refresh_board(r.root)
     else:
         code = cmds[a.cmd]()
     sys.exit(code)
 
 
-main()
+if __name__ == "__main__":
+    main()

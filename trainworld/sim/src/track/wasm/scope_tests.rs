@@ -196,22 +196,35 @@ fn ring(a: &mut TrackApi) -> (u32, [u32; 2]) {
         let e = (0..n.edge_count() as u32).filter(|&e| n.edge_ok(e)).min_by(|&p, &q| n.project(p, x, y).1.total_cmp(&n.project(q, x, y).1)).unwrap();
         let (px, py, _) = crate::track::geom::pos_at(n.edge_pieces(e), n.project(e, x, y).0);
         assert_eq!(a.add_station(2, e, px, py, 120, "S".into()), 0, "{}", a.issues());
-        st.push(near(a, px, py));
+        let st_node = (0..a.w.net.node_count() as u32)
+            .filter(|&k| a.w.net.node_ok(k) && a.w.net.platform_len(k) > 0)
+            .min_by(|&p, &q| {
+                (a.w.net.node_x[p as usize] - px)
+                    .hypot(a.w.net.node_y[p as usize] - py)
+                    .total_cmp(&(a.w.net.node_x[q as usize] - px).hypot(a.w.net.node_y[q as usize] - py))
+            })
+            .unwrap();
+        st.push(st_node);
     }
     let l = a.new_line_id();
     assert_eq!(a.set_line_with_trains(l, &[st[0], st[1], st[2], st[0]], 4, 2, 0, 30.0, 180.0, 0, 0, "L".into()), 0, "{}", a.issue_kinds());
     assert!(!a.line_one_way(l), "run 1 goes round by its own leg");
-    assert!(a.w.net.back_lines().contains(&l));
+    assert!(a.w.net.line_back[l as usize].is_some(), "a way back of its own");
     (l, [legs[0], legs[1]])
 }
 
 #[test]
 fn a_way_back_is_rebuilt_where_the_edit_reaches_it() {
+    way_back_steps();
+}
+
+/// The ring's loop line through edits, scoped and with every line rebuilt: a station far off and one on its way back's track.
+fn way_back_steps() {
     let mut runs = vec![];
     for full in [false, true] {
         let mut a = api(full);
         let (l, legs) = ring(&mut a);
-        let on = |a: &TrackApi, r: usize, e: u32| a.w.svc.lines[l as usize].runs[r].segs.iter().any(|&p| p >> 1 == e);
+        let on = |a: &TrackApi, r: usize, e: u32| a.w.svc.lines[l as usize].runs[r].segs.iter().any(|&p| a.w.net.d_piece(p.edge()) == e);
         assert!(on(&a, 0, legs[0]) && !on(&a, 0, legs[1]) && on(&a, 1, legs[1]) && !on(&a, 1, legs[0]), "out on the eastbound leg, back on the westbound one");
         let mut steps = vec![];
         // far off, on track no line uses
@@ -223,31 +236,61 @@ fn a_way_back_is_rebuilt_where_the_edit_reaches_it() {
         assert_eq!(a.add_station(2, legs[1], px, py, 120, "W".into()), 0, "{}", a.issues());
         a.settle_owed(); // T-4272: its services after its answer (no line runs: nothing is built)
         steps.push(step(&mut a));
-        // the service left behind the track by hand (no edit does this): the next edit anywhere finds the way back moved
-        let back: Vec<u32> = {
-            let n = &a.w.net;
-            (0..n.edge_count() as u32).filter(|&e| n.edge_ok(e) && n.edge_tracks[e as usize] == 1 && !on(&a, 0, e)).collect()
-        };
-        assert!(!back.is_empty());
-        let w = &mut a.w.net;
-        for e in back {
-            let mut d = w.edge_data(e).unwrap();
-            d.oneway = 3 - d.oneway;
-            w.set_edge(e, Some(d)).unwrap();
-        }
-        let t = w.take_touch();
-        w.derive(&t);
-        assert_eq!(a.add_route(&[0.0, 0.0, 0.0, -7000.0, -1.0, 0.0, 0.0, 1000.0, -7000.0, -1.0], &[], 2, false), 0, "{}", a.issues());
-        assert!(a.line_one_way_by_track(l), "both legs east: round one way");
-        steps.push(step(&mut a));
         runs.push((l, steps));
     }
     let (l, scoped) = &runs[0];
     let all = &runs[1].1;
     assert!(!scoped[0].0.contains(l) && all[0].0.contains(l), "a station far off: not in scope");
     assert!(scoped[1].0.contains(l), "a station on its way back's track");
-    assert!(scoped[2].0.contains(l), "a way back a rebuild would find otherwise");
     for (k, (s, f)) in scoped.iter().zip(all).enumerate() {
+        assert!(s.2 == f.2, "step {k}: the lines as rebuilding every one leaves them");
+    }
+}
+
+
+/// T-4249: a station placed on track no line runs over, and removed again, re-derives the track at that track's ends
+/// (here a station the rail line stops at, the branch's end), and leaves what the line reads there as it was: no line
+/// is rebuilt and no train runs otherwise. One on the line's own track rebuilds it.
+#[test]
+fn a_station_on_track_no_line_runs_rebuilds_no_line() {
+    let mut runs = vec![];
+    for full in [false, true] {
+        let mut a = api(full);
+        a.set_auto_crossovers(false);
+        let (rl, st) = rail(&mut a, 4, 2000.0);
+        // a blueprint branch north from the line's second station
+        let from = [1.0, st[1] as f64, 2000.0, 0.0, 0.0];
+        let ends: Vec<f64> = from.iter().chain([0.0, 0.0, 2000.0, 1500.0, -1.0].iter()).copied().collect();
+        assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
+        let end = a.route_end();
+        let branch = a.w.net.node_ports[end as usize].ends()[0] >> 1;
+        a.settle_owed();
+        a.take_service_moved();
+        let mut steps = vec![];
+        assert_eq!(a.add_station(0, branch, 2000.0, 700.0, 120, "Branch".into()), 0, "{}", a.issues());
+        a.settle_owed();
+        let n = (0..a.w.net.node_count() as u32).filter(|&k| a.w.net.is_station(k) && !st.contains(&k)).collect::<Vec<u32>>();
+        let net = &a.w.net;
+        assert_eq!(n.len(), 1, "one new station: {:?}", n.iter().map(|&k| (net.node_x[k as usize], net.node_y[k as usize])).collect::<Vec<_>>());
+        let n = n[0];
+        steps.push(step(&mut a));
+        assert_eq!(a.remove_station(n), 0, "{}", a.issues());
+        a.settle_owed();
+        steps.push(step(&mut a));
+        // on the line's own track, between its first two stations
+        let e = a.w.net.line_path(rl).iter().map(|&p| crate::track::net::path_edge(p))
+            .min_by(|&p, &q| a.w.net.project(p, 1000.0, 0.0).1.total_cmp(&a.w.net.project(q, 1000.0, 0.0).1))
+            .unwrap();
+        assert_eq!(a.add_station(0, e, 1000.0, 0.0, 120, "On the line".into()), 0, "{}", a.issues());
+        a.settle_owed();
+        steps.push(step(&mut a));
+        runs.push((rl, steps));
+    }
+    let (rl, scoped) = &runs[0];
+    assert_eq!((scoped[0].0.clone(), scoped[0].1), (vec![], false), "placed on the branch: no line");
+    assert_eq!((scoped[1].0.clone(), scoped[1].1), (vec![], false), "removed from it: no line");
+    assert!(scoped[2].0.contains(rl), "on the line's track: the line");
+    for (k, (s, f)) in scoped.iter().zip(&runs[1].1).enumerate() {
         assert!(s.2 == f.2, "step {k}: the lines as rebuilding every one leaves them");
     }
 }

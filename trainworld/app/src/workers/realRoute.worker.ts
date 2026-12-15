@@ -10,7 +10,7 @@
 // the other families than the first click's nearest track's (rail, metro, and the rest by track type,
 // game/realFollow.ts) at three times their length, kinds the track type does not follow left out (T-3069),
 // high-speed chains at HSR of theirs (T-838), and every chain within the snap radius of each click
-// a candidate, its distance from the click counted twice. It gives up after 2 s or 3 million states.
+// a candidate, its distance from the click counted twice. It gives up after 2 s of its own work (not the time spent fetching a neighbour's graph) or 3 million states.
 //
 // Only regions listed in the graphs' `index.json` are loaded, and their outlines go to the page,
 // which snaps only inside them (T-913).
@@ -23,6 +23,7 @@ import { NEW_GAME_FRAME } from "../game/cities";
 import { EARTH_R, frameKindNumber, type FrameSpec } from "../game/frame";
 import { inRing, ringBox } from "../game/rings";
 import { realGraph, type RealGraph } from "../game/realGraph";
+import { keepUnlessRejected, patientFetch } from "./patientFetch";
 import { followFor, isTramFollow, type SnapMode } from "../game/realFollow";
 
 export type ToRouter =
@@ -35,11 +36,11 @@ export type ToRouter =
   | { kind: "view"; w: number; s: number; e: number; n: number }
   /** `ra`, `rb`: the snap radius at each click, ground m; `design` the target max speed, km/h (T-1290);
    * `mode` the track type's kinds (T-3069: tram track is fitted as tram track, in the game's `frame`) */
-  | { kind: "route"; seq: number; a: [number, number]; b: [number, number]; ra: number; rb: number; tracks: number; level: number; tol: number; design: number; mode: SnapMode; frame: FrameSpec }
+  | { kind: "route"; seq: number; a: [number, number]; b: [number, number]; ra: number; rb: number; tracks: number; level: number; tol: number; design: number; spacing?: number; mode: SnapMode; frame: FrameSpec }
   /** T-2927: a street's line (lon, lat pairs) fitted as track of kind `track` (2, street tram) at `tol`
    * ground m; answered with a "fit". T-3129: with `rail`, a road's line fitted as rail track for that
    * target speed (km/h), curves as wide as the road allows (`TrackApi::trace_road`) */
-  | { kind: "trace"; seq: number; line: Float64Array; tol: number; track: number; level: number; frame: FrameSpec; rail?: { design: number; hsr: boolean; quad: boolean } }
+  | { kind: "trace"; seq: number; line: Float64Array; tol: number; track: number; level: number; frame: FrameSpec; rail?: { design: number; hsr: boolean; tracks: number; spacing?: number } }
   /** the route asked as `seq` is no longer wanted (the pointer left real track, the run ended): a
    * search or fit still running for it stops at its next look (T-1039) */
   | { kind: "drop"; seq: number }
@@ -49,8 +50,9 @@ export type ToRouter =
 
 export type FromRouter =
   /** the real line, lon, lat pairs; `why` when there is none: "off" no real track within reach of
-   * a click (or no graph there), "none" nothing joins them */
-  | { kind: "line"; seq: number; line: Float64Array | null; lengthM: number; why?: "off" | "none"; ms: number; states: number }
+   * a click (or no graph there), "none" nothing joins them, "limit" the search ran out of its budget first;
+   * `waitMs` of `ms` was spent waiting for a neighbour's graph */
+  | { kind: "line"; seq: number; line: Float64Array | null; lengthM: number; why?: "off" | "none" | "limit"; ms: number; states: number; waitMs: number }
   /** the fitted corners in `add_route`'s `pis` layout (x, y, radius, level each), null if the fit failed */
   | { kind: "fit"; seq: number; pis: Float64Array | null; worst: number; ms: number }
   /** the reachable chains in view: chain i's lon, lat pairs are `xy[off[i] * 2]` up to
@@ -61,11 +63,14 @@ export type FromRouter =
    * `all` when the graphs' index is missing, so every region is tried */
   | { kind: "cover"; rings: Float64Array[]; all: boolean };
 
-const M_PER_DEG = EARTH_R * Math.PI / 180;
+const M_PER_DEG_SPHERE = EARTH_R * Math.PI / 180;
 const TURN_MAX = 60 * Math.PI / 180;
 const OTHER_FAMILY = 3;
+/** The search's own work, ms: the time spent fetching a neighbour's graph and yielding is not counted (T-4015). */
 const SEARCH_MS = 2000;
 const SEARCH_STATES = 3e6;
+/** Wall time at which a search gives up whatever it is waiting for, ms */
+const SEARCH_WALL_MS = 30000;
 /** the headings at a chain's ends are taken this far into it, m */
 const HEADING_M = 30;
 /** T-3069: the same for tram track: a junction curve of 12-15 m radius that runs on into the cross street
@@ -92,26 +97,35 @@ const post = (m: FromRouter, t: Transferable[] = []) => (self as unknown as Work
 interface Outline { cc: string; rings: Float64Array[]; boxes: [number, number, number, number][] }
 let outlines: Promise<Outline[]> | null = null;
 let graphBase = "";
+let regionsResolved = false;
 let gotRegions!: (r: Record<string, { parts: [number, number][][] }> | null) => void;
 const regionsIn = new Promise<Record<string, { parts: [number, number][][] }> | null>((res) => { gotRegions = res; });
 
+function parseOutlines(regions: Record<string, { parts: [number, number][][] }> | null): Outline[] {
+  return Object.entries(regions ?? {}).map(([cc, r]) => {
+    const rings = r.parts.map((ring) => Float64Array.from(ring.flat()));
+    const boxes = rings.map(ringBox);
+    return { cc, rings, boxes };
+  });
+}
+
 function regionOutlines(): Promise<Outline[]> {
-  return (outlines ??= regionsIn.then((regions) =>
-    Object.entries(regions ?? {}).map(([cc, r]) => {
-      const rings = r.parts.map((ring) => Float64Array.from(ring.flat()));
-      const boxes = rings.map(ringBox);
-      return { cc, rings, boxes };
-    })));
+  return (outlines ??= regionsIn.then(parseOutlines));
 }
 
 /** The regions whose outline holds the point, else those whose box comes within `pad` degrees. */
 async function regionsAt(lon: number, lat: number, pad: number): Promise<string[]> {
   const all = await regionOutlines();
-  const inside = all.filter((o) => o.rings.some((r, i) => { const b = o.boxes[i]; return lon >= b[0] && lon <= b[2] && lat >= b[1] && lat <= b[3] && inRing(r, lon, lat); }));
-  if (inside.length && pad === 0) return inside.map((o) => o.cc);
-  const p = Math.max(pad, 0.02);
-  return all.filter((o) => o.boxes.some((b) => lon >= b[0] - p && lon <= b[2] + p && lat >= b[1] - p && lat <= b[3] + p)).map((o) => o.cc);
+  if (pad === 0) {
+    const inside = all.filter((o) => o.rings.some((r, i) => { const b = o.boxes[i]; return lon >= b[0] && lon <= b[2] && lat >= b[1] && lat <= b[3] && inRing(r, lon, lat); }));
+    if (inside.length) return inside.map((o) => o.cc);
+  }
+  return boxesNear(all, lon, lat, Math.max(pad, 0.02)).map((o) => o.cc);
 }
+
+/** The outlines whose box comes within `p` degrees of the point: no ring test, so it is cheap enough to ask at every border junction a search reaches. */
+const boxesNear = (all: Outline[], lon: number, lat: number, p: number) =>
+  all.filter((o) => o.boxes.some((b) => lon >= b[0] - p && lon <= b[2] + p && lat >= b[1] - p && lat <= b[3] + p));
 
 // ---------------------------------------------------------------- the joined graph
 
@@ -162,23 +176,27 @@ function grow<T extends Float64Array | Float32Array | Int32Array | Uint32Array |
 const cellKey = (lon: number, lat: number) => (Math.floor(lon / CELL) + 36000) * 40000 + Math.floor(lat / CELL) + 20000;
 
 /** Ground metres east and north from (lon0, lat0), flat over the short distances it is used for. */
-const metres = (lon: number, lat: number, lon0: number, lat0: number): [number, number] => [(lon - lon0) * M_PER_DEG * Math.cos(lat0 * Math.PI / 180), (lat - lat0) * M_PER_DEG];
+const metres = (lon: number, lat: number, lon0: number, lat0: number): [number, number] => [(lon - lon0) * M_PER_DEG_SPHERE * Math.cos(lat0 * Math.PI / 180), (lat - lat0) * M_PER_DEG_SPHERE];
 
 function ground(lon1: number, lat1: number, lon2: number, lat2: number) {
   const [x, y] = metres(lon2, lat2, lon1, lat1);
   return Math.hypot(x, y);
 }
 
-/** The regions with a graph (`index.json`, written by realgraph.py); null if the index is missing. */
-let built: Promise<Set<string> | null> | null = null;
-function builtRegions() {
-  return (built ??= fetch(graphBase + "index.json")
-    .then((r) => (r.ok ? r.json() : null))
-    .then((j) => {
-      extraRegions = new Set<string>(Array.isArray(j?.extra) ? j.extra : []);
-      return Array.isArray(j?.regions) ? new Set<string>(j.regions) : null;
-    })
-    .catch(() => null));
+/** The regions with a graph (`index.json`, written by realgraph.py); null if the index is missing (404). */
+const builtCache = new Map<number, Promise<Set<string> | null>>();
+let coverFallback = false;
+function builtRegions(): Promise<Set<string> | null> {
+  return keepUnlessRejected(builtCache, 0, async () => {
+    const r = await patientFetch(graphBase + "index.json");
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(`index.json: ${r.status}`);
+    const j = await r.json();
+    extraRegions = new Set<string>(Array.isArray(j?.extra) ? j.extra : []);
+    const set = Array.isArray(j?.regions) ? new Set<string>(j.regions) : null;
+    if (set && coverFallback) void sendCover();
+    return set;
+  }).catch(() => null);
 }
 /** the regions that have an extra file (`<cc>.x.rgr`), known once the index is read */
 let extraRegions = new Set<string>();
@@ -187,32 +205,31 @@ const extraTried = new Map<string, Promise<void>>();
 
 /** Join a region's extra graph (freight and abandoned track); its junctions meet the region's graph by OSM node id. */
 function loadExtra(cc: string): Promise<void> {
-  let p = extraTried.get(cc);
-  if (!p) {
-    p = realGraph(`${cc}.x`, graphBase).then((g) => { if (g) join(g); }, () => undefined);
-    extraTried.set(cc, p);
-  }
-  return p;
+  return keepUnlessRejected(extraTried, cc, async () => {
+    const g = await realGraph(`${cc}.x`, graphBase);
+    if (g) join(g);
+  }).catch(() => undefined);
 }
 
 /** Tell the page where graphs exist, so it snaps only there. */
 async function sendCover() {
+  coverFallback = false;
   const [all, have] = await Promise.all([regionOutlines(), builtRegions()]);
+  if (!have) coverFallback = true;
   const rings = have ? all.filter((o) => have.has(o.cc)).flatMap((o) => o.rings.map((r) => r.slice())) : [];
   post({ kind: "cover", rings, all: !have }, rings.map((r) => r.buffer));
 }
 
 /** Load a region's graph and join it in; false if it has none. */
 function loadRegion(cc: string): Promise<boolean> {
-  let p = tried.get(cc);
-  if (!p) {
-    p = builtRegions().then((have) => (have && !have.has(cc) ? false : realGraph(cc, graphBase).then((g) => {
-      if (!g) return false;
-      join(g);
-      return true;
-    }, () => false)));
-    tried.set(cc, p);
-  }
+  const p = keepUnlessRejected(tried, cc, async () => {
+    const have = await builtRegions();
+    if (have && !have.has(cc)) return false;
+    const g = await realGraph(cc, graphBase);
+    if (!g) return false;
+    join(g);
+    return true;
+  }).catch(() => false);
   return extraOn ? p.then(async (ok) => {
     if (ok && extraRegions.has(cc)) await loadExtra(cc);
     return ok;
@@ -317,7 +334,7 @@ interface Cand { c: number; /** m along the chain from its a end */ along: numbe
 
 /** Every chain of a kind followed (its `fam` 0 or more) within `r` ground m of the point, at its nearest point. */
 function candidates(lon: number, lat: number, r: number, fam: readonly number[]): Cand[] {
-  const dLat = r / M_PER_DEG, dLon = dLat / Math.cos(lat * Math.PI / 180);
+  const dLat = r / M_PER_DEG_SPHERE, dLon = dLat / Math.cos(lat * Math.PI / 180);
   const seen = new Set<number>();
   for (let x = Math.floor((lon - dLon) / CELL) - 1; x <= Math.floor((lon + dLon) / CELL) + 1; x++)
     for (let y = Math.floor((lat - dLat) / CELL) - 1; y <= Math.floor((lat + dLat) / CELL) + 1; y++)
@@ -358,8 +375,10 @@ const turn = (a: number, b: number) => {
 
 let latest = 0;
 
-async function search(seq: number, a: [number, number], b: [number, number], ra: number, rb: number, follow: readonly number[]): Promise<{ legs: Leg[] | null; why?: "off" | "none"; states: number; start?: Cand; end?: Cand }> {
-  await Promise.all([...(await regionsAt(a[0], a[1], 0)), ...(await regionsAt(b[0], b[1], 0))].map(loadRegion));
+async function search(seq: number, a: [number, number], b: [number, number], ra: number, rb: number, follow: readonly number[]): Promise<{ legs: Leg[] | null; why?: "off" | "none" | "limit"; states: number; waitMs?: number; start?: Cand; end?: Cand }> {
+  const startRegions = [...(await regionsAt(a[0], a[1], 0)), ...(await regionsAt(b[0], b[1], 0))];
+  await Promise.all(startRegions.map(loadRegion));
+  const outlinesNow = await regionOutlines();
   const fam = (c: number) => follow[net.kind[c]];
   const [ha, hb] = isTramFollow(follow) ? [net.ta, net.tb] : [net.ha, net.hb];
   const starts = candidates(a[0], a[1], ra, follow), ends = candidates(b[0], b[1], rb, follow);
@@ -403,7 +422,9 @@ async function search(seq: number, a: [number, number], b: [number, number], ra:
     hf[i] = lf, hs[i] = ls;
     return [f, s] as const;
   };
-  const h = (j: number) => HSR * Math.max(0, ground(net.jLon[j], net.jLat[j], b[0], b[1]) - rb);
+  // a junction's heuristic is asked on every push and pop that reaches it; -1 is not worked out yet
+  let hc = new Float64Array(net.J).fill(-1);
+  const h = (j: number) => hc[j] >= 0 ? hc[j] : (hc[j] = HSR * Math.max(0, ground(net.jLon[j], net.jLat[j], b[0], b[1]) - rb));
   const arrive = (s: number) => (s & 1 ? net.ca[s >> 1] : net.cb[s >> 1]);
   starts.forEach((st, i) => {
     const c = st.c, f = fac(c), L = net.len[c];
@@ -422,23 +443,36 @@ async function search(seq: number, a: [number, number], b: [number, number], ra:
     }
   });
   const t0 = performance.now();
-  let states = 0;
+  let states = 0, waited = 0, limit = false;
+  /** the time spent waiting on something else (a fetch, a yield) is not the search's work */
+  const idle = async <T>(p: Promise<T>) => {
+    const w = performance.now();
+    try { return await p; } finally { waited += performance.now() - w; }
+  };
   const checked = new Set<number>();
+  const asked = new Set<string>(startRegions);
   while (hn) {
     const [f, s] = pop();
     if (f >= best.total) break;
     const J = arrive(s);
     if (f > g[s] + h(J) + 1e-6) continue;
     if (++states % 20000 === 0) {
-      if (performance.now() - t0 > SEARCH_MS || states > SEARCH_STATES) break;
-      await new Promise((r) => setTimeout(r));
+      const spent = performance.now() - t0;
+      if (spent - waited > SEARCH_MS || spent > SEARCH_WALL_MS || states > SEARCH_STATES) {
+        limit = true;
+        break;
+      }
+      await idle(new Promise((r) => setTimeout(r)));
       if (seq !== latest) return { legs: null, states };
     }
     if (net.border[J] && !checked.has(J)) {
       // the search reached another region's file: join it before going on
       checked.add(J);
+      // only a region not fetched yet (nor already asked in this search) needs the wait; most border junctions have none near
+      const fresh = boxesNear(outlinesNow, net.jLon[J], net.jLat[J], BORDER_DEG).filter((o) => !tried.has(o.cc) && !asked.has(o.cc));
+      for (const o of fresh) asked.add(o.cc);
       const C0 = net.C;
-      await Promise.all((await regionsAt(net.jLon[J], net.jLat[J], BORDER_DEG)).map(loadRegion));
+      if (fresh.length) await idle(Promise.all(fresh.map((o) => loadRegion(o.cc))));
       if (seq !== latest) return { legs: null, states };
       if (net.C !== C0) {
         n2 = net.C * 2;
@@ -446,6 +480,9 @@ async function search(seq: number, a: [number, number], b: [number, number], ra:
         g2.set(g);
         g = g2;
         prev = grow(prev, n2);
+        const hc2 = new Float64Array(net.J).fill(-1);
+        hc2.set(hc);
+        hc = hc2;
       }
     }
     const c = s >> 1, back = s & 1;
@@ -467,7 +504,7 @@ async function search(seq: number, a: [number, number], b: [number, number], ra:
       }
     }
   }
-  if (!best.last) return { legs: null, why: "none", states };
+  if (!best.last) return { legs: null, why: limit ? "limit" : "none", states, waitMs: waited };
   const legs: Leg[] = [best.last];
   let start = best.start;
   for (let s = best.s; s >= 0; ) {
@@ -481,7 +518,7 @@ async function search(seq: number, a: [number, number], b: [number, number], ra:
     s = p;
   }
   legs.reverse();
-  return { legs, states, start: start!, end: best.end! };
+  return { legs, states, waitMs: waited, start: start!, end: best.end! };
 }
 
 // ---------------------------------------------------------------- the reach
@@ -596,13 +633,20 @@ function apiIn(f: FrameSpec): TrackApi {
   return a;
 }
 
-async function traceLatest(seq: number, line: Float64Array, tol: number, tracks: number, level: number, kind = -1, frame: FrameSpec | null = null, rail: { design: number; hsr: boolean; quad: boolean } | null = null): Promise<Float64Array | null> {
+async function traceLatest(seq: number, line: Float64Array, tol: number, tracks: number, level: number, kind = -1, frame: FrameSpec | null = null, rail: { design: number; hsr: boolean; tracks: number; spacing?: number } | null = null, spacing = 4): Promise<Float64Array | null> {
   let t;
   if (rail) {
     const a = apiIn(frame ?? NEW_GAME_FRAME);
     a.set_design_speed(rail.design);
-    t = a.trace_road(line, tol, rail.hsr, rail.quad, level);
-  } else t = kind >= 0 ? apiIn(frame ?? NEW_GAME_FRAME).trace_kind(line, tol, kind, level) : api!.trace_start(line, tol, tracks, level);
+    a.set_track_spacing(rail.spacing ?? 4);
+    t = a.trace_road(line, tol, rail.hsr, rail.tracks, level);
+  } else if (kind >= 0) {
+    const a = apiIn(frame ?? NEW_GAME_FRAME);
+    a.set_track_spacing(spacing);
+    t = a.trace_kind(line, tol, kind, tracks, level);
+  } else {
+    t = api!.trace_start(line, tol, tracks, level);
+  }
   try {
     let slice = performance.now();
     while (!t.step()) {
@@ -626,13 +670,22 @@ self.onmessage = (ev: MessageEvent<ToRouter>) => {
     if (latest === m.seq) latest = -1;
     return;
   }
-  if (m.kind === "regions") return gotRegions(m.regions);
+  if (m.kind === "regions") {
+    const retry = regionsResolved;
+    regionsResolved = true;
+    gotRegions(m.regions);
+    if (m.regions && retry) {
+      outlines = Promise.resolve(parseOutlines(m.regions));
+      if (graphBase) void sendCover();
+    }
+    return;
+  }
   if (m.kind === "route" || m.kind === "trace") latest = m.seq;
   if (m.kind === "reach") latestReach = m.seq;
   queue = queue.then(() => handle(m)).catch((err) => {
     console.error("real route", err);
     // T-1001: a route that failed is an ordinary segment, not a click waiting for ever
-    if (m.kind === "route" && m.seq === latest) post({ kind: "line", seq: m.seq, line: null, lengthM: 0, why: "off", ms: 0, states: 0 });
+    if (m.kind === "route" && m.seq === latest) post({ kind: "line", seq: m.seq, line: null, lengthM: 0, why: "off", ms: 0, states: 0, waitMs: 0 });
     if (m.kind === "trace" && m.seq === latest) post({ kind: "fit", seq: m.seq, pis: null, worst: 0, ms: 0 });
   });
 };
@@ -644,7 +697,7 @@ async function handle(m: ToRouter) {
   } else if (m.kind === "extra") {
     extraOn = m.on;
     // regions already loaded get their extra file; it stays joined if the setting goes back, ignored by the follow tables
-    if (extraOn) await builtRegions(), await Promise.all([...tried].map(([cc, p]) => p.then((ok) => ok && extraRegions.has(cc) ? loadExtra(cc) : undefined)));
+    if (extraOn) await builtRegions(), await Promise.all([...tried].map(([cc, p]) => p.then((ok) => ok && extraRegions.has(cc) ? loadExtra(cc) : undefined, () => undefined)));
   } else if (m.kind === "view") {
     const all = await regionOutlines();
     const cx = (m.w + m.e) / 2, cy = (m.s + m.n) / 2;
@@ -674,9 +727,9 @@ async function handle(m: ToRouter) {
     const t0 = performance.now();
     const r = await search(m.seq, m.a, m.b, m.ra, m.rb, followFor(m.mode, extraOn));
     if (m.seq !== latest) return;
-    if (!r.legs) return post({ kind: "line", seq: m.seq, line: null, lengthM: 0, why: r.why ?? "none", ms: performance.now() - t0, states: r.states });
+    if (!r.legs) return post({ kind: "line", seq: m.seq, line: null, lengthM: 0, why: r.why ?? "none", ms: performance.now() - t0, states: r.states, waitMs: r.waitMs ?? 0 });
     const { line, lengthM } = lineOf(r.legs, r.start!, r.end!);
-    post({ kind: "line", seq: m.seq, line: line.slice(), lengthM, ms: performance.now() - t0, states: r.states });
+    post({ kind: "line", seq: m.seq, line: line.slice(), lengthM, ms: performance.now() - t0, states: r.states, waitMs: r.waitMs ?? 0 });
     await apiReady;
     if (m.seq !== latest) return;
     const t1 = performance.now();
@@ -684,11 +737,12 @@ async function handle(m: ToRouter) {
     if (m.mode === "tram") {
       // T-3069: tram track's own curves (`trace_kind`, down to its 18 m), close to the rail first
       for (const tol of TRAM_TOLS) {
-        out = await traceLatest(m.seq, line, tol, 2, m.level, TRAM_KIND, m.frame);
+        out = await traceLatest(m.seq, line, tol, m.tracks, m.level, TRAM_KIND, m.frame, null, m.spacing ?? 4);
         if (!out || out.length >= 3) break;
       }
     } else {
       api!.set_design_speed(m.design);
+      api!.set_track_spacing(m.spacing ?? 4);
       out = await traceLatest(m.seq, line, m.tol, m.tracks, m.level);
     }
     if (!out) return;

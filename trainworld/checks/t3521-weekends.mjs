@@ -13,7 +13,7 @@
 import { existsSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ARTIFACTS, MAPS, REAL_SAVE, GL, launchChrome, collectErrors, importSave, acrossLine } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, MAPS, REAL_SAVE, GL, launchChrome, collectErrors, importSave, acrossLine } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6168/';
 const OUT = process.argv[3] ?? ARTIFACTS;
@@ -28,7 +28,7 @@ try {
   const page = await chrome.ctx.newPage();
   await page.addInitScript(() => { try { if (!sessionStorage.getItem('t3521')) { sessionStorage.setItem('t3521', '1'); localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', v: 15 })); } } catch {} });
   collectErrors(page, errors);
-  await page.goto(`${BASE}?debug=1&new=1&opened=all&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&opened=all&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
 
   // a fresh game: a line built in Manhattan, its panel's icon opens the schedule panel (no `?timetables`)
@@ -62,7 +62,7 @@ try {
   // a running count line with trains at every level, no twin
   const pick = await S(({ tw }) => {
     const w = tw.world.value;
-    const ok = (l) => { const st = w.lineStats[l.id]; return st && !st.bus && !st.twin && !l.twinOf && !st.autoS && st.status === 'running' && l.stops.length >= 4 && st.trainsNeeded.every((n) => n >= 3); };
+    const ok = (l) => { const st = w.lineStats[l.id]; return st && !st.bus && !st.autoS && st.status === 'running' && l.stops.length >= 4 && st.trainsNeeded.every((n) => n >= 3); };
     const l = w.save.lines.filter(ok).sort((a, b) => b.trainsNeeded?.[0] - a.trainsNeeded?.[0])[0];
     return l ? { id: l.id, num: l.num, name: l.name, trains: w.lineStats[l.id].trainsNeeded } : null;
   });
@@ -95,7 +95,7 @@ try {
   await panel?.screenshot({ path: join(OUT, 't3521_panel_percent.png') });
 
   // a weekday change moves the weekends
-  await S(({ w }, p) => w.setTrainCount(p.id, 'high', p.trains[0] + 4), { id: pick.id, trains: at70.trains });
+  await S(({ w }, p) => w.setRowCount(p.id, 0, p.trains[0] + 4), { id: pick.id, trains: at70.trains });
   await settle((a) => window.tw.world.value.lineStats[a.id]?.trainsNeeded[0] === a.n, { id: pick.id, n: at70.trains[0] + 4 }).catch(() => {});
   await settle((a) => window.tw.world.value.lineStats[a.id]?.weekend?.[2] === Math.ceil(a.n * 0.7 - 1e-9), { id: pick.id, n: at70.trains[0] + 4 }).catch(() => {});
   const moved = await S(({ tw }, id) => tw.world.value.lineStats[id].weekend, pick.id);
@@ -116,7 +116,7 @@ try {
   const grey = await page.$eval('dialog.sched-panel .sched-day-row .stepper .muted', (e) => getComputedStyle(e).color).catch(() => null);
   check(!!grey, `the percent greys (${grey})`);
   await (await page.$('dialog.sched-panel .sp-left'))?.screenshot({ path: join(OUT, 't3521_custom.png') });
-  await S(({ w }, p) => w.setTrainCount(p.id, 'high', p.n), { id: pick.id, n: at70.trains[0] + 6 });
+  await S(({ w }, p) => w.setRowCount(p.id, 0, p.n), { id: pick.id, n: at70.trains[0] + 6 });
   await settle((a) => window.tw.world.value.lineStats[a.id]?.trainsNeeded[0] === a.n, { id: pick.id, n: at70.trains[0] + 6 }).catch(() => {});
   await page.waitForTimeout(1500);
   const kept = await S(({ tw }, id) => tw.world.value.lineStats[id].weekend, pick.id);
@@ -129,8 +129,8 @@ try {
   check(/70%/.test(ask), `the question: ${ask}`);
   await page.screenshot({ path: join(OUT, 't3521_ask.png') });
   await page.click('dialog.confirmation .btn.danger');
-  await settle(() => { const w = window.tw.world.value; return w.save.lines.filter((l) => !l.twinOf && w.lineStats[l.id]?.status === 'running').every((l) => w.lineStats[l.id].weekend?.[0] === 70 && w.lineStats[l.id].weekend[1] === 0); }, null, 120000).catch(() => {});
-  const all = await S(({ tw }) => { const w = tw.world.value; const ls = w.save.lines.filter((l) => !l.twinOf && w.lineStats[l.id]?.status === 'running'); return { n: ls.length, at70: ls.filter((l) => w.lineStats[l.id].weekend?.[0] === 70 && w.lineStats[l.id].weekend[1] === 0).length }; });
+  await settle(() => { const w = window.tw.world.value; return w.save.lines.filter((l) => w.lineStats[l.id]?.status === 'running').every((l) => w.lineStats[l.id].weekend?.[0] === 70 && w.lineStats[l.id].weekend[1] === 0); }, null, 120000).catch(() => {});
+  const all = await S(({ tw }) => { const w = tw.world.value; const ls = w.save.lines.filter((l) => w.lineStats[l.id]?.status === 'running'); return { n: ls.length, at70: ls.filter((l) => w.lineStats[l.id].weekend?.[0] === 70 && w.lineStats[l.id].weekend[1] === 0).length }; });
   check(all.n > 0 && all.at70 === all.n, `every running line at 70%: ${all.at70}/${all.n}`);
   await page.waitForTimeout(800);
   await (await page.$('dialog.sched-panel .sp-left'))?.screenshot({ path: join(OUT, 't3521_after_all.png') });
@@ -156,7 +156,7 @@ try {
   });
   const solves0 = await page.evaluate(() => window.twDemand.log.length);
   await S(({ w }) => w.setWeekendShareAll(50));
-  await settle(() => { const w = window.tw.world.value; return w.save.lines.filter((l) => !l.twinOf && w.lineStats[l.id]?.status === 'running').every((l) => w.lineStats[l.id].weekend?.[0] === 50 && w.lineStats[l.id].weekend[1] === 0); }, null, 120000).catch(() => {});
+  await settle(() => { const w = window.tw.world.value; return w.save.lines.filter((l) => w.lineStats[l.id]?.status === 'running').every((l) => w.lineStats[l.id].weekend?.[0] === 50 && w.lineStats[l.id].weekend[1] === 0); }, null, 120000).catch(() => {});
   await page.waitForTimeout(5000);
   const solves1 = await page.evaluate(() => window.twDemand.log.length);
   check(solves1 === solves0, `weekend edits start no demand solve (${solves0} solves before, ${solves1} after)`);
@@ -172,7 +172,7 @@ try {
   }, pick.id);
   console.log('days', JSON.stringify(days));
   const at = (d, h) => d * 86400 + h * 3600 - days.shift;
-  const trips = (t0) => S(async ({ cc }, a) => (await cc.queryClock({ what: 'lineTrips', line: a.num, t0: a.t0, t1: a.t0 + 3600 }))?.length / 4, { num: days.num, t0 });
+  const trips = (t0) => S(async ({ cc }, a) => (await cc.queryClock({ what: 'lineTrips', line: a.num, t0: a.t0, t1: a.t0 + 3600 }))?.length / 9, { num: days.num, t0 });
   const goTo = async (t) => { await page.evaluate((t) => window.tw.clock.set(t), t); await page.waitForTimeout(2500); };
   // an hour's running cost (game hour `t`'s): the clock moved past it, which settles the hours on the
   // way (a headless page's clock does not run)
@@ -189,7 +189,7 @@ try {
     await goTo(at(days.sat, 15) + 600);
     const [before, on] = [await trips(at(days.sat - 1, 13)), await trips(at(days.sat, 13))];
     check(on < before * 0.75 && on > 0, `Saturday (day ${days.sat}): ${on} trips leave 13:00-14:00, ${before} on the Friday`);
-    const now = await S(({ lr, tw }, id) => ({ n: lr.trainsNowAt(id, 0), wk: tw.world.value.lineStats[id].weekend }), pick.id);
+    const now = await S(({ lr, tw }, id) => ({ n: lr.trainsNowAt(id), wk: tw.world.value.lineStats[id].weekend }), pick.id);
     check(now.n === now.wk?.[2], `Saturday: the Lines tab counts ${now.n} trains now, the weekend's ${now.wk?.[2]}`);
     // the panel: the bold row is in the Weekends section
     await S(({ tw }, id) => { tw.selection.value = { kind: 'line', line: id }; }, pick.id);
@@ -208,7 +208,7 @@ try {
     const [before, on] = [await trips(at(days.hol - 7, 13)), await trips(at(days.hol, 13))];
     check(on < before * 0.75 && on > 0, `public holiday (day ${days.hol}): ${on} trips leave 13:00-14:00, ${before} a week before`);
     await goTo(at(days.hol, 13));
-    const now = await S(({ lr, tw }, id) => ({ n: lr.trainsNowAt(id, 0), wk: tw.world.value.lineStats[id].weekend }), pick.id);
+    const now = await S(({ lr, tw }, id) => ({ n: lr.trainsNowAt(id), wk: tw.world.value.lineStats[id].weekend }), pick.id);
     check(now.n === now.wk?.[2], `public holiday: the Lines tab counts ${now.n} trains now, the weekend's ${now.wk?.[2]}`);
   }
 
@@ -217,7 +217,7 @@ try {
   // 10/13/20); the panel's Weekends rows show it
   const hl = await S(({ tw }) => {
     const w = tw.world.value;
-    const ok = (l) => { const st = w.lineStats[l.id]; return st && !st.bus && !st.twin && !l.twinOf && st.status === 'running' && st.trainsNeeded.every((n) => n >= 4); };
+    const ok = (l) => { const st = w.lineStats[l.id]; return st && !st.bus && st.status === 'running' && st.trainsNeeded.every((n) => n >= 4); };
     const l = w.save.lines.filter(ok)[6];
     return l ? { id: l.id, num: l.num } : null;
   });

@@ -29,14 +29,15 @@
 
 import { t } from "../i18n";
 import { render } from "preact";
-import { Icon } from "../ui/widgets";
-import { speedColour, profitColour, rgb, rgbf, LEVEL_COLOURS } from "../game/palette";
+import { Icon } from "./icons";
+import { speedColour, profitColour, rgb, rgbf, levelColour } from "../game/palette";
 import type { ShadeColours } from "../game/shadeTable";
+import type { TrackPaint } from "./rendererParts";
 import type { LineInput, LineStats, WorldView } from "../game/types";
 import { anchor, kAtY, pxPerUnitAt, toLocal, type Anchor } from "./geo";
 import { compile, PROJECT_GLSL, PROJECT_UNIFORMS, setCamera, uniforms, type LocalCamera } from "./gl";
 import type { Overlay } from "./overlay";
-import { SPEED_LEVEL, speedAt } from "./network";
+import { SPEED_LEVEL, speedAt } from "./networkEval";
 import { topSeg } from "./pick";
 import { hidden } from "./visibility";
 import { headingAtPlane } from "./halfDot";
@@ -45,10 +46,12 @@ import { factRow, headingChevron, lineBullet } from "./trackTagRows";
 import type { TipLine } from "./networkTips";
 import { ARROW_SPREAD, ARROW_ZOOM, ONE_WAY_STEP_M, oneWayEvery } from "./oneWayMarks";
 import { brtJoins, busPlaceOf, busPlaces, busStopLinks } from "../game/busLinks";
+import { drawnConnections } from "../game/busConnections";
 import { dotGroups } from "../game/complexView";
 import { checkPatches, worldDiff } from "../game/worldDiff";
 import { ROW_SLOT, profileOf } from "./profiles";
 import type { BusAhead } from "./busAhead";
+import { sameNumbers } from "../same";
 
 /** Street stops are drawn from this zoom, ends from `END_ZOOM` (T-2950). */
 export const BUS_RING_ZOOM = 13;
@@ -191,7 +194,8 @@ interface Built {
 const ARROW_STRIDE = 9;
 
 /** What the last draw drew, CSS px, for the hit tests; null when it drew nothing. */
-interface Drawn { rings: boolean; ends: boolean; ringR: number; endR: number }
+/** `stations`: the stops at train stations were drawn too (`drawStationStops`; not while stations are hidden) */
+interface Drawn { rings: boolean; ends: boolean; ringR: number; endR: number; stations: boolean }
 
 const SEG_VS = `#version 300 es
 precision highp float;
@@ -383,7 +387,7 @@ out vec4 o;
 void main() {
   float d;
   if (v_end > 0.5) {
-    float cr = 0.36 * v_r;       // the bus bullet's corner share of the side (BUS_CORNER, ui/bullet.ts) x 2
+    float cr = 0.36 * v_r;       // the bus bullet's corner share of the side (BUS_CORNER, game/bullet.ts) x 2
     vec2 q = abs(v_p) - vec2(v_r - cr);
     d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - cr;
   } else d = length(v_p) - v_r;
@@ -465,7 +469,6 @@ const pack = (colour: string) => {
   return r * 65536 + g * 256 + b;
 };
 
-const sameNums = (a: readonly number[], b: readonly number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 /** How the renderer styles the pass: its own widths and colours, which this file does not import. */
 export interface BusStyle {
@@ -488,15 +491,13 @@ export interface BusStyle {
   casingRgb: Float32Array;
   /** T-2452: the track display colouring the routes, with the run profiles (the network's keyframes)
    * the Speed view reads, and the plain track's colour */
-  paint: BusPaintKind;
+  paint: TrackPaint | null;
   phases: Float32Array;
   meta: Float32Array;
   trackRgb: Float32Array;
   /** T-4262: the target drawn into has a stencil buffer; absent: asked of GL (a getParameter waits for the GPU) */
   stencil?: boolean;
 }
-
-export type BusPaintKind = "speed" | "profit" | "level" | null;
 
 const sameSet = (a: ReadonlySet<number>, b: ReadonlySet<number>) => a === b || (a.size === b.size && [...a].every((x) => b.has(x)));
 /** T-4150: `busStopLinks` again only when a bus line's stops are other objects */
@@ -511,6 +512,10 @@ function stopLinksOf(lines: Parameters<typeof busStopLinks>[0]): number[] {
 
 /** T-4150 stage 2: each bus line's source as last made, by its figures (its row with it) */
 const sourceOf = new WeakMap<LineStats, { l: LineInput; src: BusSource }>();
+function busBuilt(st: LineStats, b: NonNullable<LineStats["bus"]>): boolean {
+  return b.built && (!!b.ferry || st.status !== "planned");
+}
+
 function busSource(l: LineInput, st: LineStats, b: NonNullable<LineStats["bus"]>): BusSource {
   const stops: number[] = [], spurs: number[] = [], stopIds: number[] = [], transfers: number[] = [];
   // a ferry's stops are its ports, drawn as the stations they are
@@ -523,7 +528,7 @@ function busSource(l: LineInput, st: LineStats, b: NonNullable<LineStats["bus"]>
   const marks = b.ferry ? b.ferry.ports.flatMap((p) => p.berth) : b.stops.flatMap((s) => [s.lng, s.lat]);
   const n = marks.length / 2;
   const runs = st.status === "running" && Math.max(l.tph.high, l.tph.medium, l.tph.low) > 0 && st.stopS.length === 2 && st.stopS.every((s) => s.length === n);
-  return { id: l.num, colour: l.colour, built: b.built, route: b.routeLL, street: b.streetLL, stops, stopIds, transfers, ferry: !!b.ferry, brt: !!b.brt, lanes: b.lanes ?? [], spurs, marks, stopS: runs ? st.stopS : null, oneWay: !!st.loop && st.oneWay, ways: st.oneWayAt ?? {} };
+  return { id: l.num, colour: l.colour, built: busBuilt(st, b), route: b.routeLL, street: b.streetLL, stops, stopIds, transfers, ferry: !!b.ferry, brt: !!b.brt, lanes: b.lanes ?? [], spurs, marks, stopS: runs ? st.stopS : null, oneWay: !!st.loop && st.oneWay, ways: st.oneWayAt ?? {} };
 }
 
 export class BusLayer {
@@ -604,7 +609,7 @@ export class BusLayer {
     this.lastW = w;
     this.lastHide = hide;
     // T-4150: an edit that changed no bus line, no BRT station and no passage, the places and the groups as they were
-    if (w && was && w !== was && !this.over && groups === this.lastGroups && sameSet(hide, wasHide) && busPlaces(w) === busPlaces(was) && !this.drawnChanged(was, w)) {
+    if (w && was && w !== was && !this.over && groups === this.lastGroups && sameSet(hide, wasHide) && busPlaces(w) === busPlaces(was) && w.save.keeps === was.save.keeps && !this.drawnChanged(was, w)) {
       if (checkPatches() && this.rebuilt(w, hide)) console.error("T-4150 check: the bus layer kept differs from a whole build");
       return false;
     }
@@ -662,15 +667,20 @@ export class BusLayer {
         const la = byNum.get(k.a.line), lb = byNum.get(k.b.line);
         if (la && lb) nextLinks.push({ at: [k.a.lng, k.a.lat, k.b.lng, k.b.lat], lines: [k.a.line, k.b.line], stops: [k.a.id, k.b.id], bp: !la.built || !lb.built, walk: k.walk });
       }
+      // T-4083: the connections made from bus stops, dashed as a walk; a station's end lit with the station's stop
+      for (const { a, b } of drawnConnections(w)) {
+        const la = byNum.get(a.line), lb = b.line >= 0 ? byNum.get(b.line) : undefined;
+        if (la && (lb || b.line < 0)) nextLinks.push({ at: [a.lng, a.lat, b.lng, b.lat], lines: [a.line, b.line], stops: [a.id, b.id], bp: !la.built || !b.built, walk: true });
+      }
       // T-4079: a BRT station's joins with no passage, lit with the station's stop (its id the station's node)
       for (const [a, b] of brtJoins(w, dotGroups.peek()?.members.values() ?? [])) nextLinks.push({ at: [a.lng, a.lat, b.lng, b.lat], lines: [-2, -2], stops: [a.num, b.num], bp: !a.built || !b.built, walk: true });
     }
     const was = this.lines;
-    const sameS = (a: number[][] | null, b: number[][] | null) => a === b || (!!a && !!b && a.length === b.length && a.every((s, k) => sameNums(s, b[k])));
-    const sameLinks = this.linkSrc.length === nextLinks.length && this.linkSrc.every((x, i) => sameNums(x.at, nextLinks[i].at) && sameNums(x.stops, nextLinks[i].stops) && x.bp === nextLinks[i].bp);
+    const sameS = (a: number[][] | null, b: number[][] | null) => a === b || (!!a && !!b && a.length === b.length && a.every((s, k) => sameNumbers(s, b[k])));
+    const sameLinks = this.linkSrc.length === nextLinks.length && this.linkSrc.every((x, i) => sameNumbers(x.at, nextLinks[i].at) && sameNumbers(x.stops, nextLinks[i].stops) && x.bp === nextLinks[i].bp);
     if (sameLinks && was.length === next.length && was.every((x, i) => {
       const y = next[i];
-      return x.id === y.id && x.route === y.route && x.stopS === y.stopS && x.lanes === y.lanes && x.street === y.street && x.stops === y.stops && x.marks === y.marks && x.spurs === y.spurs && x.colour === y.colour && x.built === y.built && x.brt === y.brt && x.oneWay === y.oneWay && sameNums(x.transfers, y.transfers) || x.id === y.id && x.colour === y.colour && x.built === y.built && x.brt === y.brt && x.oneWay === y.oneWay && sameNums(x.lanes, y.lanes) && sameNums(x.route, y.route) && sameNums(x.street, y.street) && sameNums(x.stops, y.stops) && sameNums(x.transfers, y.transfers) && sameNums(x.spurs, y.spurs) && sameNums(x.marks, y.marks) && sameS(x.stopS, y.stopS);
+      return x.id === y.id && x.route === y.route && x.stopS === y.stopS && x.lanes === y.lanes && x.street === y.street && x.stops === y.stops && x.marks === y.marks && x.spurs === y.spurs && x.colour === y.colour && x.built === y.built && x.brt === y.brt && x.oneWay === y.oneWay && sameNumbers(x.transfers, y.transfers) || x.id === y.id && x.colour === y.colour && x.built === y.built && x.brt === y.brt && x.oneWay === y.oneWay && sameNumbers(x.lanes, y.lanes) && sameNumbers(x.route, y.route) && sameNumbers(x.street, y.street) && sameNumbers(x.stops, y.stops) && sameNumbers(x.transfers, y.transfers) && sameNumbers(x.spurs, y.spurs) && sameNumbers(x.marks, y.marks) && sameS(x.stopS, y.stopS);
     })) return false;
     this.lines = next;
     this.linkSrc = nextLinks;
@@ -1019,7 +1029,7 @@ export class BusLayer {
         for (let i = 0; i < b.stopCount && this.litAt.length < LIT_STOPS; i++) if (lit.has(b.stopId[i])) this.litAt.push(i);
       }
       this.stopPass(lc, vp, s, bus, ringR, endR, rings, this.stopVao, b.plainCount, 0);
-      this.last = { rings, ends, ringR: ringR / dpr, endR: endR / dpr };
+      this.last = { rings, ends, ringR: ringR / dpr, endR: endR / dpr, stations: false };
     }
   }
 
@@ -1073,6 +1083,7 @@ export class BusLayer {
     const b = this.built, s = this.style, L = this.last;
     if (!this.gl || !this.stopProg || !b || !s || !L || b.stopCount === b.plainCount || this.onGpu !== b) return;
     this.stopPass(lc, vp, s, s.wLine * WIDTH_SHARE, L.ringR * dpr, L.endR * dpr, L.rings, this.stationStopVao, b.stopCount - b.plainCount, b.plainCount);
+    L.stations = true;
   }
 
   /** T-3890: the lit stops' places in the stops' buffer, from the last draw */
@@ -1210,7 +1221,8 @@ export class BusLayer {
   private segColours(b: Built, s: BusStyle): Float32Array {
     const out = new Float32Array(b.count).fill(-1);
     if (!s.paint) return out;
-    if (s.paint === "level") return out.fill(pack(LEVEL_COLOURS[0]));
+    if (s.paint === "level") return out.fill(pack(levelColour(0)));
+    if (s.paint === "direction") return out.fill(-2);
     if (s.paint === "speed") this.keyframes = { phases: s.phases, meta: s.meta };
     for (const l of this.lines) {
       const r = b.range.get(l.id), stops = r && this.stopsAlong(b, l.id);
@@ -1255,7 +1267,7 @@ export class BusLayer {
     // the ends were drawn last, so they are tried first
     for (let i = b.stopCount - 1; i >= 0; i--) {
       const end = b.stopEnd[i] === 1;
-      if (end ? !L.ends : !L.rings) continue;
+      if ((end ? !L.ends : !L.rings) || (i >= b.plainCount && !L.stations)) continue;
       ov.toScreenInto(b.stops[i * 4], b.stops[i * 4 + 1], p, 0);
       const r = (end ? L.endR : L.ringR) + 3;
       if ((p[0] - px) ** 2 + (p[1] - py) ** 2 <= r * r) return { line: b.stopLine[i], end, id: b.stopId[i] };
@@ -1343,7 +1355,7 @@ function vehicleIcon(kind: "bus" | "ferry"): HTMLSpanElement {
  * `rows` (its riders there) once it runs. */
 export function busLineTip(w: WorldView, line: number, rows: TipLine[] = []): TipLine[] {
   const l = w.save.lines.find((x) => x.num === line);
-  const b = l ? w.lineStats[l.id]?.bus : undefined, built = b ? b.built : true;
+  const st = l && w.lineStats[l.id], b = st?.bus, built = st && b ? busBuilt(st, b) : true;
   const name = nameRow(w, line);
   if (typeof name !== "string") name.append(vehicleIcon(b?.ferry ? "ferry" : "bus"));
   // T-3944: what the blue band round it is
@@ -1357,7 +1369,7 @@ export function busStopTip(w: WorldView, line: number, end: boolean, stop?: numb
   const way = l && stop !== undefined && stop >= 0 ? w.lineStats[l.id]?.oneWayAt[String(stop)] : undefined;
   const at = way !== undefined && ov ? l && w.lineStats[l.id]?.bus?.stops.find((x) => x.id === stop) : undefined;
   const others = stop !== undefined && stop >= 0 ? [...new Set(busPlaceOf(w, stop)?.stops.map((s) => s.line) ?? [])].filter((n) => n !== line) : [];
-  // T-4080: a stop the player named shows its name where the tag says "Bus stop"
-  const own = !end && stop !== undefined && stop >= 0 ? namedBusStops(w).get(String(stop)) : undefined;
-  return [end ? t("busLayer.endOfLine") : own ?? t("busLayer.busStop"), nameRow(w, line, at && ov && way !== undefined ? headingAtPlane(ov, at.x, at.y, way) : null), ...others.map((n) => nameRow(w, n))];
+  // T-4080: a stop the player named shows its name where the tag says "Bus stop" (T-4378: an end too)
+  const own = stop !== undefined && stop >= 0 ? namedBusStops(w).get(String(stop)) : undefined;
+  return [own ?? (end ? t("busLayer.endOfLine") : t("busLayer.busStop")), nameRow(w, line, at && ov && way !== undefined ? headingAtPlane(ov, at.x, at.y, way) : null), ...others.map((n) => nameRow(w, n))];
 }

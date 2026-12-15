@@ -2,7 +2,6 @@
 // (SPEC 8: only the UI is styled; lines, trains and stations take the line colours).
 
 import { signal } from "@preact/signals";
-import type { Level } from "./types";
 
 /** Default line colours: a normal saturated metro palette (SPEC 8), a new line taking the one
  * farthest from the lines near it (T-1278, `nextFreeColour`). Every pair is at least 19 apart in CIEDE2000 (T-223, T-856) and at least 17 from the
@@ -11,36 +10,63 @@ import type { Level } from "./types";
 export const LINE_PALETTE = ["#d7263d", "#1f6fd1", "#1a9a4a", "#f08a00", "#8a3fb8", "#f2c200", "#8f5a2a", "#0e9a9a",
   "#74797e", "#9ccb19", "#f59dc6", "#e62aa6", "#5cc3f0", "#6f7a0f", "#ee7d63", "#a9a0e8"];
 
-/** Track colour by height: blue-green, blue and indigo going up (open sky), green at ground, then
- * yellow, orange and red-orange going down (deep; T-480). Neighbours are at least 30 apart in
- * CIELAB (T-478). The one source for the drawn track, the build ghost, the Build tab's level
- * buttons and the Height key. */
-export const LEVEL_COLOURS: Record<Level, string> = {
-  3: "#4a2c9a",
+/** Track colour by height: blue-green, blue, periwinkle, light purple and light violet going up (open
+ * sky), green at ground, then yellow, orange, red-orange, maroon and dark magenta going down (deep;
+ * T-480, T-3691 Anita's picks for the outer levels). Neighbours are at least 30 apart in CIELAB (T-478).
+ * The one source for the drawn track, the build ghost, the Build tab's level buttons and the Height key; a level past
+ * +5 or -5 takes theirs (`levelColour`). */
+const LEVEL_COLOURS: Record<number, string> = {
+  5: "#e8bcf6",
+  4: "#c27ce6",
+  3: "#9db2fa",
   2: "#2f6fd0",
   1: "#16a39a",
   0: "#58b04a",
   [-1]: "#f0b928",
   [-2]: "#ee7a1a",
   [-3]: "#c2351c",
+  [-4]: "#7a1630",
+  [-5]: "#8e1a7e",
 };
+const LEVEL_STOPS: [number, string][] = Object.keys(LEVEL_COLOURS).map(Number).sort((a, b) => a - b).map((l) => [l, LEVEL_COLOURS[l]]);
+/** A level's colour, any level (T-4711); a height between two levels (T-4754) blends their colours, as the shaders do. */
+export const levelColour = (l: number): string => rampColour(LEVEL_STOPS, l);
 
 /** The Speed display's colours by km/h, one ramp for trains, trams, buses and ferries (T-3013);
  * the stroke shader is built from the same stops. Maroon to red, orange, yellow (a tram's top speed), yellow-green,
  * green, blue-green, blue, indigo and purple at high-speed track's 320. */
 export const SPEED_STOPS: [number, string][] = [[1, "#8a2232"], [20, "#d85b4b"], [40, "#e2922e"], [60, "#d9b92e"], [80, "#a3c23c"], [110, "#4aa850"], [160, "#4e9d95"], [200, "#397bc1"], [260, "#5b4fc9"], [320, "#a03fc2"]];
 
+/** Each stop list's colours as numbers, parsed once. */
+const STOP_RGB = new WeakMap<[number, string][], [number, number, number][]>();
+const HEX2 = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
+/** The colour of `v` along `stops`, blended between the two either side, as red, green and blue (whole
+ * numbers 0-255) written into `out`. */
+function rampRgb(stops: [number, string][], v: number, out: number[]): number[] {
+  let nums = STOP_RGB.get(stops);
+  if (!nums) STOP_RGB.set(stops, (nums = stops.map(([, h]) => rgb(h))));
+  const s = stops;
+  let i = 1;
+  if (v <= s[0][0]) i = 0;
+  else for (; i < s.length && v > s[i][0]; i++);
+  if (i === 0 || i === s.length) {
+    const c = nums[i === 0 ? 0 : s.length - 1];
+    out[0] = c[0]; out[1] = c[1]; out[2] = c[2];
+    return out;
+  }
+  const t = (v - s[i - 1][0]) / (s[i][0] - s[i - 1][0]), a = nums[i - 1], b = nums[i];
+  for (let k = 0; k < 3; k++) out[k] = Math.round(a[k] + (b[k] - a[k]) * t);
+  return out;
+}
+
+const RAMP_OUT = [0, 0, 0];
 /** The colour of `v` along `stops`, blended between the two either side. */
 function rampColour(stops: [number, string][], v: number): string {
-  const s = stops;
-  if (v <= s[0][0]) return s[0][1];
-  for (let i = 1; i < s.length; i++) {
-    if (v > s[i][0]) continue;
-    const t = (v - s[i - 1][0]) / (s[i][0] - s[i - 1][0]);
-    const a = rgb(s[i - 1][1]), b = rgb(s[i][1]);
-    return "#" + a.map((c, k) => Math.round(c + (b[k] - c) * t).toString(16).padStart(2, "0")).join("");
-  }
-  return s[s.length - 1][1];
+  if (v <= stops[0][0]) return stops[0][1];
+  if (!(v <= stops[stops.length - 1][0])) return stops[stops.length - 1][1];
+  const c = rampRgb(stops, v, RAMP_OUT);
+  return "#" + HEX2[c[0]] + HEX2[c[1]] + HEX2[c[2]];
 }
 
 /** The colour the Speed display gives `kmh`. */
@@ -59,6 +85,8 @@ export const profitColour = (ratio: number) => rampColour(PROFIT_STOPS, ratio);
  * strain marks start at `CROWDED_FROM` (boarding.rs), not here. */
 export const CROWD_STOPS: [number, string][] = [[0.7, "#4f9a4f"], [0.8, "#98bd3a"], [1, "#d8b425"], [1.3, "#e07a1f"], [1.4, "#c43c3c"], [1.5, "#a82846"]];
 export const crowdColour = (load: number) => rampColour(CROWD_STOPS, load);
+/** `crowdColour`'s red, green and blue, written into `out`. */
+export const crowdRgb = (load: number, out: number[]) => rampRgb(CROWD_STOPS, load, out);
 
 /** Station rings and names on the map. */
 export const NET_INK = "#2b2b2b";
@@ -69,7 +97,7 @@ export const NET_INK = "#2b2b2b";
 export const PLATFORM_BLUE = "#8085f0";
 
 /**
- * How commuters travel (T-097, Anita: Subway Builder's scheme, red car, blue train, green walk):
+ * How commuters travel (T-097, Anita: red car, blue train, green walk):
  * the commuter bubbles and the mode-split bar in the top bar use these, whatever the
  * theme. Hand-tunable. Near-pure primaries, so a bubble's mix (`modeMix`) reads as RGB: all car
  * red, all train blue, half and half magenta.
@@ -270,8 +298,26 @@ export function rgb(hex: string): [number, number, number] {
   return [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)) as [number, number, number];
 }
 
+/** A `#rrggbb` colour as a 24-bit integer. */
+export function hexInt(hex: string): number {
+  return parseInt(hex.slice(1), 16);
+}
+
+/** A 24-bit colour integer as `#rrggbb`. */
+export function hexOf(c: number): string {
+  return "#" + c.toString(16).padStart(6, "0");
+}
+
+/** `a` mixed linearly towards `b` by `t` in sRGB, as `#rrggbb`. */
+export function mixHex(a: string, b: string, t: number): string {
+  const x = rgb(a), y = rgb(b);
+  return "#" + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, "0")).join("");
+}
+
 /** The over-full red: a platform at capacity, a mark on bad track (map/renderer.ts, gradeMarks.ts). */
 export const BAD_RED = "#d23c3c";
+/** T-2761: the flat crossing mark where a line runs on one of the two tracks only (map/gradeMarks.ts). */
+export const LOOSE_AMBER = "#e08a00";
 
 const RGBF = new Map<string, Float32Array>();
 /** A hex colour as three floats 0-1 for a uniform, parsed once. The array is shared: do not change it. */
@@ -302,6 +348,7 @@ export const CLICK_MODE_COLOURS = {
   station: "#8d71b1",
   delete: "#d63f73",
   blueprint: "#9c7b31",
+  point: "#9c7b31",
   bus: "#a09e2d",
   ferry: "#16716f",
   line: "#d777ed",

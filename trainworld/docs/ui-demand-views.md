@@ -25,7 +25,7 @@ and the regional layer. Changing zone clears cell-indexed selections and cached 
 
 ## Colours
 
-**Mode colours**, Subway Builder's (Anita) [T-097, T-099; `game/palette.ts`]: driving red #e61e1e,
+**Mode colours** (Anita) [T-097, T-099; `game/palette.ts`]: driving red #e61e1e,
 train blue #1e3ce6, walking green #1eaa3c, near-pure so a mix reads as RGB (all car red, all train
 blue, half and half magenta). A bubble's mix is pulled towards a grey (190, 190, 190 in the dark theme,
 160, 160, 160 in the light one, T-1694) as its smallest
@@ -157,15 +157,14 @@ hover and clicks. They do not enlarge the station's click target.
 - **What**: every modelled trip leg at the chosen end (`cellModes`, [demand-views.md](demand-views.md)), the
   zone's res-9 cells summed into their H3 parent by zoom, each bubble at its trips' weighted
   centre. With the local legs come the regional layer's legs with other places [T-3503]: at the
-  homes the longer trips leaving the zone and the commutes and everyday outings across a zone line
-  of the people living there; at the destinations the longer trips arriving, the commutes of the
-  people working there and the outings coming there (airports' at their terminals, "Airports"
-  below). A local leg has both ends in the zone, a regional one one, so Homes adds up to the zone's
-  local legs L plus its regional legs leaving, Destinations to L plus those arriving, Total to 2L
-  plus all of them, and zoomed out (below) the zone's bubble is L plus all of them under either
-  button. The market's trips between two parts of one zone (its longer trips and long commutes,
-  T-3509) count the same way (a longer trip under Homes where it starts and under Destinations
-  where it ends, a commute at the home and at the job) and are in L, the zone's Trips within;
+  homes the longer trips, commutes and everyday outings across a zone line of the people living
+  there; at the destinations other zones' people's longer trips there, the commutes of the people
+  working there and the outings coming there (airports' at their terminals, "Airports" below), all
+  in legs there and back. Of a pair of 6 km zones' longer trips, each zone's residents make the part
+  the trip rule gives from their side (`Market::residents`) [T-5624], so no longer trip is at both
+  the homes and the destinations of one zone. The market's trips between two parts of one zone (its
+  longer trips and long commutes, T-3509) count the same way (under Homes where the traveller lives,
+  under Destinations where they go);
   trips with places that have no zone are left out, as the zone
   figures leave them out. Each 600 m square takes its 6 km zone's
   share as a selection counts it, by people at the homes, attraction at the destinations, jobs at a
@@ -173,7 +172,9 @@ hover and clicks. They do not enlarge the station's click target.
   commuters at that end, so a selected bubble's count is its far end's, local and regional.
   Under the purpose filter each purpose counts its own: Work the market's commutes, the
   everyday purposes their outings across a zone line, longer trips only under All purposes.
-  Rail is rail, walking walking, the car and the plane driving. The all-mode legs need no
+  Rail is rail, walking walking, the car and the plane driving; the legs between zones on two
+  landmasses with no plane (T-2216; the place's own and near places' zones, commutes and outings)
+  that rail does not carry are No route, as the city's figures count them. The all-mode legs need no
   network and are kept in each worker per market and day; the rail comes with each round, and until
   a round's is in the bubbles keep the last. With no regional market (a game with no line yet) the
   bubbles are the local legs alone. The **Detail** setting (Settings, 4 steps, default the third) starts resolution 9 at zoom
@@ -226,8 +227,8 @@ hover and clicks. They do not enlarge the station's click target.
   bubble adds "Click to explore this trip". Every demand hover with a mode split uses the bar (the
   airport badges too). A bubble's hover has no split by trip purpose (Anita, 2026-10-19, T-697).
 - **Airports** [T-448, T-674, `map/airportMarks.ts`]: a small black plane (14 px, a thin white
-  halo) on each airport's busiest terminal cell, so on its biggest destination bubble; no bubble
-  of its own. Shown with Destinations or Total under All purposes or Airport, for the focused zone and the
+  halo) on each airport's busiest terminal cell, found from the terminals' own legs (a terminal is a
+  Homes bubble too, as the airport's visitors are counted: below); no bubble of its own. Shown with Destinations or Total under All purposes or Airport, for the focused zone and the
   nearby zones, hidden while a bubble is selected and in the city overview. Airports are the cells
   that receive the airport purpose's legs (500 a day or more), terminal cells within 2.5 km sharing
   one plane. Planes take no clicks (a click reaches the bubble under); the hover, within 8 px of
@@ -237,6 +238,12 @@ hover and clicks. They do not enlarge the station's click target.
   from across the zone line too (an airport in a zone apart from its city, T-2896): each 6 km zone's
   share of them at the airport end spread over its terminal cells by the cells' own airport legs
   [T-3500], and at the home end over its homes as the other regional trips [T-3503].
+  Under Homes and Destinations the airport trips' visitor ends (the jobs and leisure jobs half of
+  the mix, `airport_visitor` in `everyday.rs`) count the other way round [T-4658]: the terminal is
+  the home end and the hotel's cell the destination, so hotels show under Destinations. The trip
+  explorer counts them the same way. Trips, rides and totals do not move. Across the zone line
+  the visitor share is a flat half of each airport leg (`AIRPORT_RESIDENTS` in `everyday.rs`, read through `airport_visitors()`);
+  a selection's airport legs across the zone line keep the terminal as destination.
 - **Attractions** [T-263, `map/attractionMarks.ts`]: a small classical front (12 px, map ink with
   a land-coloured halo) on each attraction of the world file, with or without bubbles. From zoom
   12, or 10 with the purpose filter on Attractions (each mark follows its attraction every frame
@@ -318,11 +325,11 @@ riders counters keep their own smoothing (Live feel).
   for clicks, the hover tag and the cursor [T-1515], except while the zone bubbles are drawn (zoom 8.5 and
   below, `OVERVIEW_ZOOM`), where a bubble comes first [T-1550]; elsewhere a bubble takes them, with its wider
   reach past a small disc, and comes before bare track and junctions. Visible bubbles take priority
-  for starting a box, but not over dragging a blueprint point [T-474]. Escape or an empty click
+  for starting a box, but not over dragging a selected point [T-474]. Escape or an empty click
   clears the selection.
 - **On the map**: the other bubbles hide; the selected ones are outlined, and their far end
   (destinations for Homes, homes for Destinations, both for Total: the two `flows` answers merged
-  cell by cell [T-1903]) is drawn as bubbles sized among themselves (the
+  cell by cell [T-1903], a local trip with both ends selected once, `map/selectionTotal.ts` [T-5624]) is drawn as bubbles sized among themselves (the
   biggest about its hexagon's area) and coloured by their own mix (`flows`) [T-098]. A click on a
   far-end bubble opens the trip explorer for the pair [T-208]; the explorer counts one way, so from
   a Total selection it opens as homes or destinations, whichever way has more of the pair's trips
@@ -350,10 +357,15 @@ riders counters keep their own smoothing (Live feel).
   zone bubble's colour, running from that bubble toward the selected one). Under every bubble, no hover (`setLines` in
   `map/demandOverlay.ts`).
 - **The inspector** (`ui/inspector/CommutersInspector.tsx`): titled "Trips from homes here",
-  "Trips to destinations here" or "Trips to and from here" (Total, both ends' legs summed [T-1903]); the selection's trip legs, local
+  "Trips to destinations here" or "Trips to and from here" (Total [T-1903]: both ends' legs, less the local legs
+  with both ends in the selection, which both have (`Flows.inside`) [T-5624]; the regional market's trips between
+  two selected zones still count twice; a bubble itself, selected or not, still adds its two ends; Total's figures
+  are worked out with its far end, from cell legs asked for alongside it, never from the bubbles' own, which may be of
+  an earlier result); the selection's
+  trip legs, local
   and with other places as its bubbles count them [T-3503] ("Trip legs per day"), and
   split (Train, Walking, Driving, and No route where it has any, its hover "No road joins their two ends", T-2215; the
-  far-end bubbles still count those trips as walking and driving, T-2256); no list of far-end places and no inter-city trips by place (the far end is on the map only) [T-1668]; for a single area the closest stations from its trip-weighted centre
+  far-end bubbles show No route the same way, T-2256); no list of far-end places and no inter-city trips by place (the far end is on the map only) [T-1668]; for a single area the closest stations from its trip-weighted centre
   [T-312, [ui-inspectors.md](ui-inspectors.md)]; purpose counts and shares for Work, School,
   Errands, Leisure, Airports, Medical, Attractions and Inter-city trips [T-142, T-192, T-263, T-1253,
   T-3510] that add up to the selection's trip legs under All purposes: each purpose with its
@@ -384,7 +396,7 @@ inspector lists no commuters or inter-city riders [T-1812].
 - Neither a station's inspector [T-1812] nor a local bubble's [T-1668] has an "Inter-city trips"
   section. A selection's inter-city section, were it shown, would list trips leaving its areas and trips arriving there, each by place with all modes, then by
   train, car and plane [T-378] (column heads are the modes' icons, `Icon.train`, `Icon.ride`,
-  `Icon.plane` in `ui/widgets.tsx`; every number's hover gives the exact count and its share), then
+  `Icon.plane` in `map/icons.tsx`; every number's hover gives the exact count and its share), then
   an "Elsewhere" row for trips with places that have no zone (all modes only; counted in the
   direction's total); its own zone's row reads "Other New York places". Each direction lists its 15 biggest places, the rest
   summed in one "To other places" (or "From other places") row whose hover counts them [T-1165].
@@ -393,7 +405,10 @@ inspector lists no commuters or inter-city riders [T-1812].
 - On the map a bubble selection's are always drawn (no setting), except under a local purpose
   filter, which draws only that purpose's outings across a zone line [T-1229] (none under Work,
   Airport and Attractions): the far end of its own end (Homes: where the trips go; Destinations:
-  where they come from; Total: both summed by place and zone, hover "to and from" [T-1903]). The focused zone's own far 6 km zones
+  where they come from; Total: both summed by place and zone, hover "to and from" [T-1903]). Every kind
+  is counted in legs, there and back, a long trip twice (`selectionFlows`, `LONG_LEGS`) [T-5594]: Homes has the trips
+  of the selection's residents, Destinations those of other places' people to it, and Total adds the two
+  [T-5624]. The focused zone's own far 6 km zones
   are drawn only from 50 km of the selection's busiest cell (`OWN_FAR_M`), past where its local everyday outings
   end, so they don't sit among its local far end (T-139); zoomed out, the focused zone is never one of the
   labelled bubbles [T-4140].
@@ -434,8 +449,8 @@ rest [T-576: an open zone's walking is green, from its split; a zone not loaded 
 has no walk split, so its walking counts in the red; of the regional trips only the everyday outings walk]. Labelled
 "Philadelphia · 187k trips" (plain text on the map with a halo, no box [T-824]; at most eight labels on screen, the biggest first [T-493], spaced as above [T-1050]). The hover
 has two lines, each with a mode bar [T-494]: "1.6m trips per day within Yamanashi" (bar from
-the zone's modelled split with its No route part [T-2215], none for a zone not loaded) and "120k inter-city trips per day on
-average to and from Yamanashi" (train blue, walking green, the rest red). One scale that depends on the zoom
+the zone's modelled split with its No route part [T-2215], none for a zone not loaded) and "120k trips per day between Yamanashi
+and other places" (every kind: long trips, commutes and everyday trips across its edge; T-4720) (train blue, walking green, the rest red). One scale that depends on the zoom
 alone, never on what is on screen [T-525, T-530]: 60,000 trips a day per px² of bubble area at
 zoom 6.5 (`TRIPS_PER_PX2`, `SCALE_ZOOM`), before the size slider, the radius times
 2^(0.35 x (zoom - 6.5)) (`ZOOM_GROWTH`), so bubbles shrink somewhat as the map zooms out.
@@ -452,7 +467,9 @@ bubble per other zone for the regional trips between the two, on a scale of its 
 with the zoom the same way [T-525, T-530]: 1,400 trips a day per px² at zoom 6.5
 (`SELECTED_TRIPS_PER_PX2`), the selected zone's own bubble its inter-city trips on that scale
 (the selected zone's hover: the inter-city line and its bar first, the local figure in brackets under it; the
-others: "N trips a day between A and B" and a bar), a fading line from each other bubble toward
+others: "N trips a day between A and B", a bar and the split "465k intercity, 309k commutes, 170k everyday"
+(zero kinds left out), all three kinds counted as the trip explorer counts them, asked from the workers when the
+hover first lands on the pair [T-4606], and where they have no answer the bubble's own figures, split the same way [T-5580]; the bubble's size and label count the same three kinds, the everyday trips from the workers by partner [T-4610]), a fading line from each other bubble toward
 it (Lines to the selection, above), under the bubbles with no hover, so the
 selection shows from afar [T-520, T-858], and the city
 inspector (`ui/inspector/CityInspector.tsx`, T-600) has, under its title, an icon button (hover "Go to Philadelphia"; T-1439)

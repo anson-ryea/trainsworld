@@ -19,6 +19,7 @@ import { DiagramTopLeft } from "./DiagramButton";
 import { live, mapBearing } from "../map/live";
 import { DEMAND_KEY } from "./toolKeys";
 import { t, tNumber, type MessageKey } from "../i18n";
+import { tipKeys } from "./tip";
 import { tPlace } from "../i18n/places";
 
 /** The map's upper left: the demand buttons with the status tag to their right (T-349), and under
@@ -101,7 +102,7 @@ export function DemandSelector() {
     <FoldCell row="bubbles" />
     {([ ["none", "demandSelector.none"], ["home", "demandSelector.homes"], ["work", "demandSelector.destinations"], ["both", "demandSelector.total"] ] as const).map(([value, label]) =>
       <button type="button" class={`btn${selected === value ? " on" : ""}${!ready && value !== "none" ? " demand-pending" : ""}`} aria-pressed={selected === value} data-guide={value === "work" ? "destinations" : undefined}
-        aria-disabled={!ready && value !== "none"} data-tip={!ready && value !== "none" ? pending : t(KEYED[value], { key: KEY })}
+        aria-disabled={!ready && value !== "none"} data-tip={!ready && value !== "none" ? pending : tipKeys(t(KEYED[value], { key: KEY }))}
         onClick={() => {
           if (!ready && value !== "none") return;
           showEnd(value);
@@ -116,6 +117,7 @@ const TRACK_OPTIONS = [
   ["height", "demandSelector.trackLevel", "demandSelector.trackLevelTip"],
   ["speed", "demandSelector.trackSpeed", "demandSelector.trackSpeedTip"],
   ["profit", "demandSelector.trackProfit", "demandSelector.trackProfitTip"],
+  ["direction", "demandSelector.trackDirection", "demandSelector.trackDirectionTip"],
 ] as const;
 
 /** The row's icon, a button folding the row down to it and opening it again (T-1448). */
@@ -155,8 +157,8 @@ function StationRidership() {
   </div>;
 }
 
-/** The track display (T-703): the five ways the network is coloured, switched often, so on the map
- * under the demand buttons. No key for the height, speed and profit colours (T-1499, T-2420): the track's hover says. */
+/** The track display (T-703, T-6069): the six ways the network is coloured, switched often, so on the map
+ * under the demand buttons. No key for the height, speed, profit and direction colours (T-1499, T-2420): the track's hover says. */
 function TrackDisplay() {
   const mode = display.value.trackColour;
   return <div class="demand-selector" role="group" aria-label={t("demandSelector.trackGroup")}>

@@ -4,9 +4,9 @@ A pipeline input, never shipped; `world_field.py` reads it.
 
     python pipeline/world_field_build.py          (downloads cached in data/raw/world_field/)
 
-Writes data/work/world_field.npz (cells), world_field.countries.json, world_field.links.json.
+Writes data/built/world_field.npz (cells), world_field.countries.json, world_field.links.json.
 Sources and method: notes/archive/t0001-0499/T-375.md."""
-import gzip, json, os, shutil, sqlite3, time, urllib.parse, urllib.request
+import gzip, json, os, shutil, sqlite3, sys, time, urllib.parse, urllib.request
 os.environ.setdefault("OMP_NUM_THREADS", "3")
 from pathlib import Path
 import numpy as np
@@ -16,12 +16,16 @@ import pyogrio
 import shapely
 from shapely.strtree import STRtree
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # a script run as `python -I` has no script folder on sys.path
+from geom import clip, overlay  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data/raw/world_field"
 KONTUR_GZ = ROOT / "data/raw/kontur/kontur_population_20231101_r6.gpkg.gz"
 KONTUR_URL = "https://geodata-eu-central-1-kontur-public.s3.amazonaws.com/kontur_datasets/kontur_population_20231101_r6.gpkg.gz"
 WORK = ROOT / "data/work"
-OUT = WORK / "world_field.npz"
+BUILT = ROOT / "data/built"  # costly to make again: kept out of data/work (T-5725)
+OUT = BUILT / "world_field.npz"
 UA = {"User-Agent": "trainworld-pipeline/0.1 (open-data build script)"}
 NE = "https://naciscdn.org/naturalearth/10m/{}/{}.zip"
 NE_FILES = [("physical", "ne_10m_land"), ("physical", "ne_10m_minor_islands"), ("cultural", "ne_10m_admin_0_countries")]
@@ -102,7 +106,7 @@ def read_ne(name, cols):
 
 def kontur_r6():
     """r6 cells: h3 int, lon, lat, population. Unpacks the gpkg to data/work and deletes it after."""
-    cache = WORK / "world_field.r6.npz"
+    cache = BUILT / "world_field.r6.npz"
     if cache.exists():
         z = np.load(cache)
         return z["h"], z["lon"], z["lat"], z["pop"]
@@ -158,11 +162,11 @@ def landmasses():
     west = np.nonzero(b[:, 0] <= -179.999)[0]; east = np.nonzero(b[:, 2] >= 179.999)[0]
     line_w, line_e = shapely.LineString([(-180, -90), (-180, 90)]), shapely.LineString([(180, -90), (180, 90)])
     for i in west:
-        si = polys[i].intersection(line_w)
+        si = overlay(polys[i], "intersection", line_w)
         if si.is_empty:
             continue
         for j in east:
-            sj = polys[j].intersection(line_e)
+            sj = overlay(polys[j], "intersection", line_e)
             if not sj.is_empty:
                 y0i, y1i = si.bounds[1], si.bounds[3]; y0j, y1j = sj.bounds[1], sj.bounds[3]
                 if min(y1i, y1j) - max(y0i, y0j) > -1e-6:
@@ -186,7 +190,7 @@ def subdivide(geoms, owner, maxv=400):
         else:
             ym = (y0 + y1) / 2; halves = [(x0, y0, x1, ym), (x0, ym, x1, y1)]
         for hb in halves:
-            c = shapely.clip_by_rect(g, *hb)
+            c = clip(g, *hb)
             for p in shapely.get_parts(c):
                 if p.geom_type == "Polygon" and p.area > 0:
                     stack.append((p, o))
@@ -332,6 +336,7 @@ def countries_table(adm):
 
 def main():
     t0 = time.time()
+    BUILT.mkdir(parents=True, exist_ok=True)
     fetch_all()
     h6, lon6, lat6, pop6 = kontur_r6()
     pts = shapely.points(np.column_stack([lon6, lat6]))
@@ -405,12 +410,11 @@ def main():
         j["landmass"] = int(rank.get(int(group[j["islands"][0]]), -1))
         j["islands_pop"] = [round(float(pop_isl[t])) for t in j["islands"]]
 
-    WORK.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(OUT, h3=u5, lon=lon5.astype(np.float32), lat=lat5.astype(np.float32),
                         pop=pop5.astype(np.float32), country=cty5.astype(np.int16), landmass=land5c,
                         island=np.array([isl_rank[g_] for g_ in isl5], np.int32))
-    json.dump({"countries": ctab}, open(WORK / "world_field.countries.json", "w", encoding="utf-8"), ensure_ascii=False, indent=0)
-    json.dump({"landmasses": lname, "joins": joins}, open(WORK / "world_field.links.json", "w", encoding="utf-8"), ensure_ascii=False, indent=0)
+    json.dump({"countries": ctab}, open(BUILT / "world_field.countries.json", "w", encoding="utf-8"), ensure_ascii=False, indent=0)
+    json.dump({"landmasses": lname, "joins": joins}, open(BUILT / "world_field.links.json", "w", encoding="utf-8"), ensure_ascii=False, indent=0)
     print(f"wrote {OUT} ({OUT.stat().st_size / 1e6:.1f} MB) in {time.time() - t0:.0f} s")
 
 

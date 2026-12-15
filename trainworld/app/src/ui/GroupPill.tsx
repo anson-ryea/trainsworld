@@ -6,7 +6,7 @@ import { legibleOn } from "../game/palette";
 import { today } from "../game/today";
 import type { LineInput } from "../game/types";
 import { shade, uiScale } from "../game/ui";
-import { bulletEpoch, inkBox } from "./bullet";
+import { bulletEpoch, inkBox } from "../game/bullet";
 
 interface PillJob {
   p: HTMLSpanElement;
@@ -51,7 +51,7 @@ function flushPills() {
   }
 }
 
-export function GroupPill({ ls, g, size = "", tip, onClick, look }: {
+export function GroupPill({ ls, g, size = "", tip, onClick, look, gone }: {
   /** the group's lines at any depth, oldest first */
   ls: readonly LineInput[];
   /** the group */
@@ -61,6 +61,8 @@ export function GroupPill({ ls, g, size = "", tip, onClick, look }: {
   onClick?: (e: MouseEvent) => void;
   /** a colour being picked, shown before the edit lands */
   look?: { colour?: string };
+  /** hidden but keeping its space (a station row's bullets past its "+") */
+  gone?: boolean;
 }) {
   const t = today.value;
   const b = groupBullet(ls, g, (id) => t.get(id)?.riders ?? 0);
@@ -81,7 +83,7 @@ export function GroupPill({ ls, g, size = "", tip, onClick, look }: {
     return () => { pending.delete(p); };
   }, [b.text, size, epoch, scale]);
   return (
-    <span ref={pill} class={"group-pill " + size + (onClick ? " link" : "")} style={{ "--c": c }} data-tip={tip} onClick={onClick}>
+    <span ref={pill} class={"group-pill " + size + (onClick ? " link" : "")} style={{ "--c": c, visibility: gone ? "hidden" : undefined }} data-tip={tip} onClick={onClick}>
       <span ref={text} class="group-pill-text">{b.text}</span>
     </span>
   );

@@ -7,7 +7,9 @@
 //! on its parent), the rest express lines over a corridor stopping at every third station. Same
 //! level corridors cross flat; the others pass over or under.
 
-use super::geom::Pi;
+use crate::track::net::PathEntry;
+use crate::track::tracks::Tracks;
+use super::geom::{Lv, Pi};
 use super::net::{EdgeData, LineData, Network, NodeData, StationData};
 use super::params::*;
 use super::save;
@@ -58,7 +60,7 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
     let mut cors: Vec<Corridor> = vec![];
     let new_node = |net: &mut Network, x: f64, y: f64, level: i8| {
         let id = net.alloc_node();
-        net.set_node(id, Some(NodeData { x: quant(x), y: quant(y), level, flying: false })).unwrap();
+        net.set_node(id, Some(NodeData { x: quant(x), y: quant(y), level: Lv::of(level), flying: false })).unwrap();
         id
     };
     for c in 0..n_corr {
@@ -120,7 +122,7 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
             run += leg;
             if run >= spacing && a.2 == V::Pi && b.2 == V::Pi && cor.pts[i - 1].2 == V::Pi && cor.pts[i + 2].2 == V::Pi {
                 let n = new_node(&mut net, (a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0, cor.level);
-                net.set_station(n, Some(StationData { platform: 160, name: format!("S{n}"), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None })).unwrap();
+                net.set_station(n, Some(StationData { platform: 160, name: format!("S{n}"), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None })).unwrap();
                 cor.pts.insert(i + 1, (net.node_x[n as usize], net.node_y[n as usize], V::Node(n)));
                 run = 0.0;
                 i += 1;
@@ -137,8 +139,8 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
         let ends = if cor.parent.is_none() { vec![cor.pts[0], *cor.pts.last().unwrap()] } else { vec![*cor.pts.last().unwrap()] };
         for p in ends {
             if let V::Node(n) = p.2 {
-                if net.node_platform[n as usize] == 0 {
-                    net.set_station(n, Some(StationData { platform: 160, name: format!("S{n}"), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None })).unwrap();
+                if net.platform_len(n) == 0 {
+                    net.set_station(n, Some(StationData { platform: 160, name: format!("S{n}"), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None })).unwrap();
                 }
             }
         }
@@ -149,11 +151,11 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
         let mut pis = vec![];
         for &(x, y, v) in &cor.pts {
             match v {
-                V::Pi => pis.push(Pi::new(x, y, 0.0, cor.level)),
+                V::Pi => pis.push(Pi::new(x, y, 0.0, Lv::of(cor.level))),
                 V::Node(n) => {
                     if let Some(a) = from {
                         let id = net.alloc_edge();
-                        net.set_edge(id, Some(EdgeData { a, b: n, tracks: 2, pis: std::mem::take(&mut pis), built: true, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 })).unwrap();
+                        net.set_edge(id, Some(EdgeData { a, b: n, tracks: Tracks::new(2), pis: std::mem::take(&mut pis), built: true, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
                     }
                     from = Some(n);
                     pis.clear();
@@ -161,13 +163,16 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
             }
         }
     }
-    // Derive once so routing can see edge times and ports.
     let mut w = TrackWorld::new(net);
-    let net = &mut w.net;
-    let station_nodes = |net: &Network, path: &[u32]| {
+    let nodes: Vec<_> = (0..w.net.node_count() as u32).collect();
+    let joins = w.store_joins_ops(&nodes);
+    if !joins.is_empty() {
+        w.apply(Op::Batch(joins)).unwrap();
+    }
+    let station_nodes = |net: &Network, path: &[PathEntry]| {
         let mut v = vec![net.path_nodes(path[0]).0];
         v.extend(path.iter().map(|&p| net.path_nodes(p).1));
-        v.into_iter().filter(|&n| net.node_platform[n as usize] > 0).collect::<Vec<u32>>()
+        v.into_iter().filter(|&n| net.platform_len(n) > 0).collect::<Vec<u32>>()
     };
     let mut made = 0;
     let ends: Vec<(u32, u32)> = cors
@@ -195,8 +200,9 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
         let express = k >= ends.len();
         k += 1;
         let (a, b) = ends[c];
-        let Some(path) = net.route(&[a, b], &[]) else { continue };
-        let mut stops = station_nodes(net, &path);
+        let Some(cy) = w.net.plain_cycle([&[a, b], &[b, a]], None, &[]) else { continue };
+        let [path, _] = cy.runs;
+        let mut stops = station_nodes(&w.net, &path);
         if express {
             let last = *stops.last().unwrap();
             stops = stops.iter().copied().enumerate().filter(|(i, _)| i % 3 == 0).map(|x| x.1).collect();
@@ -207,13 +213,15 @@ pub fn synth(km: f64, stations: usize, lines: usize, seed: u64) -> Network {
         if stops.len() < 2 {
             continue;
         }
-        let id = net.alloc_line();
+        let id = w.net.alloc_line();
         let tph = if express { [6.0, 3.0, 0.0] } else { [12.0, 6.0, 3.0] };
-        net.set_line(id, Some(LineData { rows: 0, x: Default::default(), symbol: String::new(), trains: None, auto: None, name: format!("L{id}"), colour: 0, stops, path, tph, dwell_s: 30.0, turnaround_s: 180.0, cars: 0, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, hand: false, one_way: false, limit: 0, twin: Default::default(), weekend: Default::default(), ones: vec![], only: vec![], fare_dist: false })).unwrap();
-        made += 1;
+        let d = LineData { rows: 0, x: Default::default(), symbol: String::new(), trains: None, auto: None, name: format!("L{id}"), colour: 0, stops, path, tph, dwell_s: 30.0, turnaround_s: 180.0, cars: 0, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, one_way: false, loop_kind: super::net::LoopKind::None, limit: 0, weekend: Default::default(), only: vec![], fare_dist: false, exact: false, runs: [vec![], vec![]], vias: vec![], legacy_ends: vec![], xo_drops: vec![], back: None };
+        // (each line a full cycle, its turnbacks laid with it)
+        let ok = { let op = super::wasm::mend::cycle_line(&mut w, id, d); w.apply(op).is_ok() };
+        made += ok as usize;
     }
-    let TrackWorld { net, .. } = w;
-    net
+    // (tests give TrackWorld a Drop, so its net is taken, not moved out)
+    std::mem::replace(&mut w.net, Network::new(0.0, 0.0, true))
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -232,7 +240,7 @@ pub fn run(km: f64, stations: usize, lines: usize, reps: usize) -> (String, Vec<
     let t2 = now_ms();
     let n = &w.net;
     let route_km: f64 = (0..n.edge_count()).filter(|&e| n.edge_alive[e]).map(|e| n.edge_len[e]).sum::<f64>() / 1000.0;
-    let n_st = (0..n.node_count()).filter(|&i| n.node_alive[i] && n.node_platform[i] > 0).count();
+    let n_st = (0..n.node_count()).filter(|&i| n.node_alive[i] && n.platform_len(i as u32) > 0).count();
     let n_lines = (0..n.line_count() as u32).filter(|&l| n.line_ok(l)).count();
     let ok_lines = w.svc.lines.iter().filter(|l| l.ok).count();
     let edges: Vec<u32> = (0..n.edge_count() as u32).filter(|&e| n.edge_ok(e)).collect();
@@ -282,7 +290,7 @@ pub fn run(km: f64, stations: usize, lines: usize, reps: usize) -> (String, Vec<
             edges.push(e);
             for &l in w.net.lines_on_edge(e) {
                 let run = &w.svc.lines[l as usize].runs[0];
-                edges.extend(run.segs.iter().map(|&p| p >> 1));
+                edges.extend(run.segs.iter().map(|&p| w.net.d_piece(p.edge())));
                 nodes.extend_from_slice(&run.nodes);
             }
         }
@@ -345,7 +353,7 @@ pub fn run(km: f64, stations: usize, lines: usize, reps: usize) -> (String, Vec<
         // A middle PI: the first and last set the heading at the nodes.
         let k = d.pis.len() / 2;
         d.pis[k].x = quant(d.pis[k].x + 3.0);
-        Op::Edge { id: e, data: Some(d) }
+        Op::Batch(Op::lay(e, d).to_vec())
     };
     let l0 = (0..w.net.line_count() as u32).find(|&l| w.svc.lines[l as usize].ok).unwrap();
     out += &format!(
@@ -371,9 +379,10 @@ pub fn run(km: f64, stations: usize, lines: usize, reps: usize) -> (String, Vec<
     out += &report("draw 5 km of new track no line uses", &mut w, &|w| {
         let (a, b, e) = (w.net.alloc_node(), w.net.alloc_node(), w.net.alloc_edge());
         Op::Batch(vec![
-            Op::Node { id: a, data: Some(NodeData { x: far, y: 0.0, level: 0, flying: false }) },
-            Op::Node { id: b, data: Some(NodeData { x: far + 3000.0, y: 4000.0, level: 0, flying: false }) },
-            Op::Edge { id: e, data: Some(EdgeData { a, b, tracks: 2, pis: vec![Pi::new(far + 3000.0, 0.0, 0.0, 0)], built: true, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }) },
+            Op::Node { id: a, data: Some(NodeData { x: far, y: 0.0, level: Lv::GROUND, flying: false }) },
+            Op::Node { id: b, data: Some(NodeData { x: far + 3000.0, y: 4000.0, level: Lv::GROUND, flying: false }) },
+            Op::Edge { id: e, data: Some(EdgeData { a, b, tracks: Tracks::new(2), pis: vec![Pi::new(far + 3000.0, 0.0, 0.0, Lv::GROUND)], built: true, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) },
+            Op::Laid(super::ends::LaidEnds::of(&[e])),
         ])
     });
     out += &report("delete the busiest edge (lines reroute or break)", &mut w, &|_| Op::DeleteEdge { id: busiest });

@@ -35,21 +35,35 @@ required-features = ["demand"]
 [[bin]]
 name = "track_bench"
 path = "src/bin/track_bench.rs"
+required-features = ["track-api"]
 
 # T-1283: service edits timed on a real save.
 [[bin]]
 name = "edit_bench"
 path = "src/bin/edit_bench.rs"
+required-features = ["track-api"]
 
 # T-4116: random edits, undos and previews on a real save, each panic kept to replay and shrink.
 [[bin]]
 name = "edit_fuzz"
 path = "src/bin/edit_fuzz.rs"
+required-features = ["track-api"]
 
 # T-3137: what the lanes and move tables decide, fingerprinted to compare two builds.
 [[bin]]
 name = "lanes_parity"
 path = "src/bin/lanes_parity.rs"
+required-features = ["track-api"]
+
+[[bin]]
+name = "boarding_bench"
+path = "src/bin/boarding_bench.rs"
+required-features = ["track-api"]
+
+[[bin]]
+name = "branch_bench"
+path = "src/bin/branch_bench.rs"
+required-features = ["track-api"]
 
 # T-019: the pipeline's gravity step (pipeline/build_city.py runs it).
 [[bin]]
@@ -73,7 +87,7 @@ required-features = ["demand"]
 [[bin]]
 name = "realsave"
 path = "src/bin/realsave.rs"
-required-features = ["demand"]
+required-features = ["demand", "track-api"]
 
 # T-276: one commute gravity over every zone pack (pipeline/intercity.py runs it).
 [[bin]]
@@ -97,7 +111,7 @@ required-features = ["demand"]
 [[bin]]
 name = "demand_mem"
 path = "src/bin/demand_mem.rs"
-required-features = ["demand"]
+required-features = ["demand", "track-api"]
 
 # T-509: one calibration run, a weekday on a city's real network with a parameter set.
 [[bin]]
@@ -115,6 +129,12 @@ required-features = ["demand"]
 [[bin]]
 name = "frontier"
 path = "src/bin/frontier.rs"
+required-features = ["demand", "track-api"]
+
+# T-5849: a pack's trips per resident per day by straight-line distance band and trip kind.
+[[bin]]
+name = "trip_bands"
+path = "src/bin/trip_bands.rs"
 required-features = ["demand"]
 
 # T-3443: clippy (checks/lint.cmd) runs with -D warnings; the style and complexity groups are
@@ -130,13 +150,19 @@ large_enum_variant = "allow"
 opt-level = 3
 lto = true
 
-# T-3664: agents' edit-test cycles (`cargo test --profile agent`, `npm run wasm:agent`). No LTO, incremental:
-# about a third of release's build time. Never ships; landing and 8800 use release and wasm.
+# T-3664: agents' edit-test cycles (`cargo test --profile agent`, `npm run wasm:agent`), incremental, and the main tree's
+# WASM after a landing (T-5762). Never ships: 8800, publish and the benches build `wasm` (tools/snap_wasm.py).
 [profile.agent]
 inherits = "release"
-lto = false
+# T-5738: "off", not false: false still runs ThinLTO across the crate's own code units, which re-optimises all 16 after
+# any code edit (a 22-file edit: 374 s, 275 s with it off).
+lto = "off"
 incremental = true
 codegen-units = 16
+# T-5463: opt-level 1 compiles several times faster than 3; debug = 0 keeps the PDB small. Not 0: the track suite
+# runs over five times slower there (T-5738).
+opt-level = 1
+debug = 0
 
 # T-051: the app's two wasm modules (app/package.json). One codegen unit: 2-5% smaller.
 [profile.wasm]

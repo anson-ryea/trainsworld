@@ -4,15 +4,17 @@
 // charges the full price of what changed (nothing for double track made single, T-3321). The pieces it would refuse are named in the quote and drawn in red
 // on the map (map/blueprintBox.ts) before anything is spent. Main thread only, not saved.
 
-import { computed, effect, signal } from "@preact/signals";
+import { computed, effect, signal, untracked } from "@preact/signals";
 import { queryClock } from "../workers/clockClient";
 import { distance, levelLabel, money } from "./format";
-import { bpPicked, pickedState } from "./blueprintPick";
+import { bpPicked, pickedState, tracksToLabel } from "./blueprintPick";
 import { heightRunLength, noteHeight } from "./deleteHint";
 import type { Level } from "./types";
-import { ask } from "./ui";
 import { edit, say, world } from "./world";
-import { ahead } from "./pending";
+import { ahead, setPreview } from "./pending";
+import type { EdgeLook } from "../workers/protocol";
+import { ask, tool } from "./ui";
+import { modeShown } from "./modes";
 import { describeIssues } from "./issues";
 import { t, tList } from "../i18n";
 
@@ -21,8 +23,8 @@ export type RebuildKind = "regular" | "hsr" | "tram";
 /** The level and track type chosen for the built pick; null keeps what the pieces have. */
 export const rebuildLevel = signal<Level | null>(null);
 export const rebuildKind = signal<RebuildKind | null>(null);
-/** The track count chosen for the built pick: 2 makes single track double (T-3296), 1 double track single (T-3321); null keeps. */
-export const rebuildTracks = signal<1 | 2 | null>(null);
+/** The track count chosen for the built pick (1..=16, T-5220); null keeps. */
+export const rebuildTracks = signal<number | null>(null);
 
 export interface RebuildQuote {
   /** what it would cost, US$M: the full price of what changes, built new */
@@ -39,6 +41,8 @@ export interface RebuildQuote {
   /** T-3241: track outside the pick that the ramps of the stations at its ends take: the edge, the node the
    * change starts at, and how far along the edge it reaches, m */
   beyond: { edge: number; from: number; m: number }[];
+  /** T-3060: how the changed edges look once rebuilt, for the preview on the map */
+  looks: Map<number, EdgeLook>;
   /** T-4181: the world version and the pick and choices it was worked out for */
   v: number;
   for: string;
@@ -53,19 +57,23 @@ const version = computed(() => world.value?.version);
 /** What to rebuild (built pieces and stations) and what to: the selection bar's pick and choices. A null choice
  * keeps what the pieces have. */
 export interface RebuildTarget { edges: number[]; stations: number[] }
-export interface RebuildChoice { level: Level | null; kind: RebuildKind | null; tracks: 1 | 2 | null }
+export interface RebuildChoice { level: Level | null; kind: RebuildKind | null; tracks: number | null }
 
 const opOf = (p: RebuildTarget, c: RebuildChoice) =>
-  ({ edges: p.edges, stations: p.stations, level: c.level, kind: c.kind ? KIND[c.kind] : 0 as const, tracks: c.tracks ?? 0 as const });
+  ({ edges: p.edges, stations: p.stations, level: c.level, kind: c.kind ? KIND[c.kind] : 0 as const, tracks: c.tracks ?? 0 });
+
+/** T-5439: the quote's issues that say why a picked piece keeps what it has (`plan_edges` in sim/src/track/wasm/rebuild.rs) */
+const REFUSALS = ["NoSingle:", "OneWayNoWay:", "AddTrack:", "BuswayTrack", "FlatCrossing"]; // i18n-ignore
 
 /** The track model's quote for rebuilding `p` to `c`; null when the clock has no answer. */
 export async function fetchRebuildQuote(p: RebuildTarget, c: RebuildChoice): Promise<RebuildQuote | null> {
   const v = world.peek()?.version ?? -1, op = opOf(p, c);
   const answer = await queryClock({ what: "rebuildQuote", ...op });
   if (!answer) return null;
-  // the quote, then why pieces are refused (clock.worker.ts `rebuildQuoteAnswer`)
   const d = answer.subarray(1, 1 + answer[0]);
-  const kinds = String.fromCharCode(...answer.subarray(1 + answer[0])).split("\n").filter((k) => k.startsWith("NoSingle:"));
+  const nLooks = answer[answer.length - 1], looksAt = answer.length - 1 - nLooks;
+  const kinds = String.fromCharCode(...answer.subarray(1 + answer[0], looksAt)).split("\n").filter((k) => REFUSALS.some((r) => k.startsWith(r)));
+  const looks = looksOf(answer.subarray(looksAt, looksAt + nLooks));
   const refused = d[3], red = d[4], end = 5 + refused + d[1];
   const beyond: RebuildQuote["beyond"] = [];
   for (let k = end; k + 2 < d.length; k += 3) beyond.push({ edge: d[k], from: d[k + 1], m: d[k + 2] });
@@ -77,16 +85,36 @@ export async function fetchRebuildQuote(p: RebuildTarget, c: RebuildChoice): Pro
     why: describeIssues(kinds),
     red: Array.from(d.subarray(5, 5 + red), Number),
     beyond,
+    looks,
     v,
     for: JSON.stringify(op),
   };
 }
 
+/** The edge looks of `rebuild_quote_looks`: id, track type, track count, lowest and highest level each. A level is drawn only
+ * where the edge stays on one (a ramp's slope has no look of its own, as an applied edit's word, workers/clockWordPieces.ts). */
+function looksOf(d: ArrayLike<number>): Map<number, EdgeLook> {
+  const out = new Map<number, EdgeLook>();
+  for (let k = 0; k + 4 < d.length; k += 5) {
+    const look: EdgeLook = { kind: d[k + 1] as EdgeLook["kind"], tracks: d[k + 2] };
+    if (d[k + 3] === d[k + 4]) look.level = [d[k + 3], d[k + 4]];
+    out.set(d[k], look);
+  }
+  return out;
+}
+
 const barChoice = (): RebuildChoice => ({ level: rebuildLevel.peek(), kind: rebuildKind.peek(), tracks: rebuildTracks.peek() });
+
+/** Whether the selection bar offers Tram: shown as a mode, or the pick holds tram track. */
+export const tramOffered = () => pickedState.value.tram > 0 || modeShown("tram");
 
 // T-3746: a pick that shares nothing with the last (a click on other track) starts with nothing chosen; one
 // grown or cut by Shift+click keeps the choices
 let lastPick = new Set<number>();
+effect(() => {
+  if (rebuildKind.value === "tram" && !tramOffered()) rebuildKind.value = null;
+});
+
 effect(() => {
   const p = bpPicked.value;
   const now = new Set([...p.edges, ...p.stations.map((s) => -1 - s)]);
@@ -109,12 +137,19 @@ effect(() => {
   });
 });
 
+// T-3060: the pick drawn as it would be rebuilt, while the choices are made; gone with the quote, a pick left, or the tool
+effect(() => {
+  const q = rebuildQuote.value;
+  const looks = q && tool.value === "blueprint" ? q.looks : null;
+  untracked(() => setPreview(looks));
+});
+
 /** What the pick would become, in words: "level +1 and high-speed track". */
-export function rebuildTo(level: Level | null, kind: RebuildKind | null, tracks: 1 | 2 | null = null): string {
+export function rebuildTo(level: Level | null, kind: RebuildKind | null, tracks: number | null = null): string {
   return tList([
     level === null ? "" : t("blueprintPick.levelTo", { level: levelLabel(level) }),
     kind === null ? "" : t(kind === "hsr" ? "blueprintPick.toHsr" : kind === "tram" ? "blueprintPick.toTram" : "blueprintPick.toRegular"),
-    tracks === null ? "" : t(tracks === 1 ? "blueprintPick.toSingle" : "blueprintPick.toDouble"),
+    tracks === null ? "" : tracksToLabel(tracks),
   ].filter(Boolean));
 }
 
@@ -126,7 +161,6 @@ export function lengthOf(ids: number[]): number {
   return w.edges.reduce((s, e) => s + (set.has(e.id) ? e.lengthM : 0), 0);
 }
 
-/** The track a quote changes, m: the changed edges and the stretches beyond the pick (T-3241). */
 export function quoteLength(q: RebuildQuote): number {
   return lengthOf(q.changed) + q.beyond.reduce((s, b) => s + b.m, 0);
 }
@@ -179,11 +213,11 @@ export function rebuildPieces(p: RebuildTarget, c: RebuildChoice, q: RebuildQuot
   const go = async () => {
     ask.value = null;
     const row = heightRunLength();
-    // T-4181: drawn and charged at the click as quoted, while the quote is for this pick and world (the pieces it
-    // refuses stay as they are)
+    // Only a quote for the current world and choices can be drawn and charged at the click.
     const op = opOf(p, c), fresh = q.v === world.peek()?.version && q.for === JSON.stringify(op);
-    const look = { ...(level !== null ? { level: [level, level] as [number, number] } : {}), ...(tracks ? { tracks } : {}) };
-    const shown = fresh ? ahead({ cost: q.price, ...(Object.keys(look).length ? { edges: new Map(q.changed.map((id) => [id, look])) } : {}) }) : null;
+    const edges = new Map<number, EdgeLook>();
+    for (const id of q.changed) { const l = q.looks.get(id); if (l) edges.set(id, l); }
+    const shown = fresh ? ahead({ cost: q.price, ...(edges.size ? { edges } : {}) }) : null;
     const send = () => edit({ op: "rebuild", ...op });
     const a = await (shown ? shown.send(send) : send());
     if (!a.ok) {

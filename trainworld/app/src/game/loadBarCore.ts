@@ -1,56 +1,43 @@
-// The load card's pure logic: no text, so a Node check can import it (the words are in loadBar.ts).
-// T-1195: a load's bar in stages. Each stage has the share of the bar its expected time gives it
-// (what this browser measured on the slot's last load, else a model fitted to measured loads,
-// notes/T-1195.md), and moves inside its share by what has landed (bytes, packs, solve rounds) or
-// its time against that expectation, never past the share until the stage is done. That model is a
-// guess: the bar shows it to half at most, and past half only a time left the work bounds (T-4264,
-// `barPlace`). Written by workers/demandClient.ts `jobProgress`; read through game/loading.ts `loadProgress`.
+// The loading bars' pure logic: no text, so a Node check can import it (the words are in loadBar.ts).
+// T-6202: every wait that shows a bar or a time left (the load card, the solve still running after it, a zone loading on
+// the map, the status tag's) stores only when it began and its bar's place (`Wait`). Each tick its owner works out the
+// time left fresh from what is measured now, so it may go up; `tickWait` turns that into the bar, time gone over time gone
+// plus left, never back. Until the work itself measures the time left (a solve's passes, an edit's bounded units) it is a
+// guess and the bar stops at half (T-4264, `barPlace`).
 
-export type Stage = "game" | "data" | "demand";
-export const STAGES: readonly Stage[] = ["game", "data", "demand"];
-/** what the card says while each stage is the one in hand (T-1194) */
-export type StageMs = Record<Stage, number>;
+export type Stage = "game" | "convert" | "data" | "demand";
 
-/** With nothing remembered, until the game's network reaches the demand pool: each stage's share, and
- * how long the game stage is expected to take (notes/T-1195.md: measured loads) */
-export const GUESS_SHARES: StageMs = { game: 0.06, data: 0.24, demand: 0.7 };
-export const GAME_MS = 4000;
+/** the time left of a stretch expected to take `whole` ms, `gone` ms into it: never under a fifth of the time gone, so a
+ * stretch running over its figure still shows some time */
+export const leftOf = (whole: number, gone: number) => Math.max(whole - gone, gone / 5);
 
-/** T-2574: a cached result's showing once its network and packs are in (its packs' digests, its figures unpacked) */
-export const CACHE_SHOW_MS = 1500;
-
-/** a stage running late creeps toward this share of itself, never done until it is */
-export const STEP_CAP = 0.98;
-/** a share of `expected` ms gone since `since`: in step to 90%, then slowing toward STEP_CAP */
-export function timeShare(since: number | undefined, expected: number, now: number): number {
-  if (since === undefined) return 0;
-  const x = Math.max(0, now - since) / Math.max(1, expected);
-  return x < 0.9 ? x : 0.9 + (STEP_CAP - 0.9) * (1 - Math.exp(-(x - 0.9) / 0.3));
+/** T-6202: a solve's time left to the end of round `to`, measured by its passes (crowding rounds): null before the first
+ * lands; each pass still to go as long as the last one took, or while only the first is in, as the first's time x `later`
+ * (this browser's later-to-first ratio, `loadPace`). `start`: when the solve was sent. */
+export function passesLeft(r: { start: number; roundAt?: readonly number[]; published: number }, to: number, later: number, now: number): number | null {
+  const at = r.roundAt, p = r.published;
+  if (p < 0 || at?.[p] === undefined || (p > 0 && at[p - 1] === undefined)) return null;
+  // (the round waited for is in: with packs still opening a fifth of the time since would be a figure for nothing)
+  if (p >= to) return 0;
+  const pass = p === 0 ? (at[0] - r.start) * later : at[p] - at[p - 1];
+  return leftOf((to - p) * pass, now - at[p]);
 }
 
-/** the bar's fill: each stage's share times how far it is (1 when done) */
-export function stagedFraction(shares: StageMs, done: StageMs): number {
-  let f = 0;
-  for (const s of STAGES) f += shares[s] * Math.min(1, Math.max(0, done[s]));
-  return f;
+/** T-6202: a wait that shows a bar or a time left: when it began and its bar's place; nothing else, so no figure of
+ * before has to be repaired */
+export interface Wait extends BarPlace { since: number }
+/** T-6202: the one rule every wait's bar follows, from its time left now (`left`, ms; null while there is no figure: the
+ * bar keeps its place, no time) and whether the work measured it (`measured`; a guess stops at half). */
+export function tickWait(w: Wait, o: { now: number; left: number | null; measured: boolean }): { shown: number; leftMs: number | null } {
+  if (o.left === null) return { shown: w.best, leftMs: null };
+  const gone = Math.max(0, o.now - w.since), left = Math.max(0, o.left);
+  return { shown: barPlace(w, gone / Math.max(1, gone + left), o.measured), leftMs: left };
 }
 
-/** `ms` as shares summing to 1 (a stage expected to take nothing has none) */
-export function sharesOf(ms: StageMs): StageMs {
-  const total = STAGES.reduce((n, s) => n + Math.max(0, ms[s]), 0) || 1;
-  return { game: Math.max(0, ms.game) / total, data: Math.max(0, ms.data) / total, demand: Math.max(0, ms.demand) / total };
-}
-
-/** the first stage not done: what the card names */
-export function stageInHand(done: StageMs): Stage {
-  return STAGES.find((s) => done[s] < 1) ?? "demand";
-}
-
-/** T-884, T-1195: how long each stage of a game's last load took in this browser, by slot (the last
- * 12), with the network's stops: each stage's time while it was the one in hand */
-// (T-3881: "-v2", the records of before it may hold a demand stage of seconds, which gave a cold load's solve a sliver of the bar)
+/** T-884: how long a game's last load took in this browser, by slot (the last 12), with the network's stops */
 const LAST_WAIT = "anitabuilder-load-wait-v2";
-export interface WaitRecord { ms: number; stops: number; stages?: StageMs }
+/** `workers`: the solving workers the load ended on (T-3932: Settings' Cores slider scales the wait by them) */
+export interface WaitRecord { ms: number; stops: number; workers?: number }
 export function lastWait(key: string): WaitRecord | null {
   try {
     const r = JSON.parse(localStorage.getItem(LAST_WAIT) || "null")?.[key];
@@ -65,108 +52,34 @@ export function rememberWait(key: string, rec: WaitRecord) {
     localStorage.setItem(LAST_WAIT, JSON.stringify(Object.fromEntries([...keep, [key, rec]])));
   } catch { /* storage unavailable */ }
 }
-/** T-1195: how this browser's last game load compared with the model, for a game it has not loaded
- * before: its data stage's time over the modelled one, and its game stage's time over GAME_MS */
-const LOAD_PACE = "anitabuilder-load-pace";
-/** T-1479: and `solve`, its solve's time over the solve model's; `later`, each crowding round's time
- * over the first round's (notes/T-1479.md: 0.26 on all-China, 0.6 on New York, 0.8 on Japan);
+/** How this browser's last game load compared with the model, for a game it has not loaded before (T-1195; T-6184: "-v2":
+ * `solve` before it was the solve stage's time over the model's, often 1 from a short load).
+ * `solve`: the card's solve's own time, from its sending to the card going, over the model's for it (`solveMs`); 1.6 with
+ * none timed (126 s against 78.5 s modelled on Anita's New York save): a faster browser's first load reads up to about
+ * twice long until its first pass lands. T-1479: `later`, each crowding round's time over the first round's
+ * (notes/T-1479.md: 0.26 on all-China, 0.6 on New York, 0.8 on Japan; T-6202: 0.6 with none timed, erring high so the
+ * first measured figure drops rather than rises);
  * T-4211: `lateRate`, the ms a population of all a load's later units took over the first round's (New York on 1 worker 1.06-1.17;
  * the first later round's alone 1.9), 0 until a load has timed one */
-export interface Pace { data: number; game: number; solve: number; later: number; lateRate: number }
-export const LATER_GUESS = 0.5;
+const LOAD_PACE = "anitabuilder-load-pace-v2";
+export interface Pace { solve: number; later: number; lateRate: number }
+export const FIRST_PACE = 1.6;
+export const LATER_GUESS = 0.6;
 export function loadPace(): Pace {
   try {
     const p = JSON.parse(localStorage.getItem(LOAD_PACE) || "null");
-    if (p && p.data > 0 && p.game > 0) return { data: p.data, game: p.game, solve: p.solve > 0 ? p.solve : 1, later: p.later > 0 ? p.later : LATER_GUESS, lateRate: p.lateRate > 0 ? p.lateRate : 0 };
+    if (p && p.solve > 0) return { solve: p.solve, later: p.later > 0 ? p.later : LATER_GUESS, lateRate: p.lateRate > 0 ? p.lateRate : 0 };
   } catch { /* storage unavailable */ }
-  return { data: 1, game: 1, solve: 1, later: LATER_GUESS, lateRate: 0 };
+  return { solve: FIRST_PACE, later: LATER_GUESS, lateRate: 0 };
 }
 export function rememberPace(p: Pace) {
   const clamp = (x: number) => Math.min(10, Math.max(0.3, x));
-  try { localStorage.setItem(LOAD_PACE, JSON.stringify({ data: clamp(p.data), game: clamp(p.game), solve: clamp(p.solve), later: Math.min(1.5, Math.max(0.1, p.later)), lateRate: p.lateRate > 0 ? Math.min(3, Math.max(0.5, p.lateRate)) : 0 })); } catch { /* storage unavailable */ }
+  try { localStorage.setItem(LOAD_PACE, JSON.stringify({ solve: clamp(p.solve), later: Math.min(1.5, Math.max(0.1, p.later)), lateRate: p.lateRate > 0 ? Math.min(3, Math.max(0.5, p.lateRate)) : 0 })); } catch { /* storage unavailable */ }
 }
 
 /** T-1479: the time left as the card says it, rough on purpose (T-1654: always a figure, never a count
  * that gives up) */
 export const FEW_MS = 5000;
-
-/** T-1654: the time left shown, from `prev` (shown `dt` ms ago) toward the estimate `target`. It counts
- * down with the clock, or drops to a lower estimate at once. It never climbs by degrees: an estimate
- * over JUMP_OVER times the count (and 10 s more) replaces it in one step, and under FEW_MS a higher
- * estimate of FEW_MS or more does too. A smaller excess slows the count to HOLD_RATE of the clock
- * until it meets the estimate. */
-export const JUMP_OVER = 1.4;
-export const HOLD_RATE = 0.5;
-export function nextLeft(prev: number | null, target: number, dt: number): number {
-  if (prev === null) return target;
-  const counted = Math.max(0, prev - dt);
-  if (target <= counted) return target;
-  if (counted < FEW_MS && target >= FEW_MS) return target;
-  if (target > counted * JUMP_OVER + 10_000) return target;
-  return Math.min(target, Math.max(0, prev - HOLD_RATE * dt));
-}
-
-/** a round of W waves takes about W minus this times its first period in, until a round of the same
- * solve shows its own ratio (2.6 of 3 on Japan, 2.1 on New York, 2 workers each) */
-const WAVE_SLACK = 0.4;
-/** a late round with periods still out: each wave left takes this much of the average wave so far (the last wave holds fewer periods: 24% of a round against 38%) */
-const LAST_WAVE = 0.7;
-/** T-2552: a later round's first period in under this share of a wave's expected time is one that has converged (0.5 s
- * against 10 s on Anita's 81-zone save): it says nothing of the round's pace */
-const QUICK_LAND = 0.5;
-function waveRatio(roundAt: readonly number[] | undefined, sentAt: number, firstLand: readonly (number | undefined)[] | undefined, d: number, waves: number): number {
-  const r = d - 1, end = roundAt?.[r], land = firstLand?.[r];
-  // (the first round carries the setup: its ratio is not the later ones')
-  if (r >= 1 && end !== undefined && land !== undefined) {
-    const start = r > 0 ? roundAt?.[r - 1] ?? sentAt : sentAt;
-    const q = (end - start) / (land - start);
-    if (q >= 1 && q <= waves + 1) return q;
-  }
-  return Math.max(1, waves - WAVE_SLACK);
-}
-/**
- * T-793, T-1479, T-1654: the solve stage of the bar, through the rounds up to `doneRound`. The first round
- * (setup included) and each later one are timed apart, since their ratio runs from 0.26 to 0.9 by game
- * (notes/T-1479.md): before the first lands, `prior` is split by `later` (this browser's last ratio);
- * after it, the later rounds are expected at `later` times it; from the second on, at their own mean.
- * A round running past its expectation stretches the rounds after it as well. The round in hand shows
- * what has landed of it or the time against its expectation (`timeShare`: creeping, never done until
- * published). The periods of a round land in waves, as many as `waves` (a worker takes that many
- * periods in turn): once the first is in (`firstLand`, when each round's first period landed), the round
- * is expected at that time times the waves' ratio (`waveRatio`; the first round's `setup` ms counted once, and a
- * later round's converged first period, in under QUICK_LAND of a wave, not at all), and the rounds after it at the mean of
- * the later rounds so far with it; a round past even that is expected to take as long again per wave as it
- * has so far, and with nothing landed a fifth of its time so far more. `ms` is the stage's expected
- * length, `left` the time still expected, `first` and `rest` the first round's and each later one's ms as
- * measured or expected.
- */
-export function solveStage(sentAt: number, roundAt: readonly number[] | undefined, published: number, landed: number, firstLand: readonly (number | undefined)[] | undefined, doneRound: number, prior: number, later: number, now: number, periods: number, waves: number, setup = 0): { ms: number; share: number; left: number; first: number; rest: number } {
-  const d = Math.min(published + 1, doneRound + 1);
-  const at = (r: number) => roundAt?.[r] ?? sentAt;
-  let first = d > 0 && at(0) > sentAt ? at(0) - sentAt : prior / (1 + doneRound * later);
-  let rest = d > 1 && at(d - 1) > at(0) ? (at(d - 1) - at(0)) / (d - 1) : later * first;
-  const boundary = d > 0 ? at(d - 1) : sentAt;
-  if (d > doneRound) return { ms: boundary - sentAt, share: 1, left: 0, first, rest };
-  let exp = d === 0 ? first : rest;
-  const firstLandAt = firstLand?.[d];
-  const waved = firstLandAt !== undefined && firstLandAt > boundary && landed > 0 && landed < periods && (d === 0 || firstLandAt - boundary >= QUICK_LAND * exp / waves);
-  // (T-2552: the first round's setup, before any period, is once a round, not once a wave)
-  const once = d === 0 && waved && setup < firstLandAt - boundary ? setup : 0;
-  if (waved) exp = once + (firstLandAt - boundary - once) * waveRatio(roundAt, sentAt, firstLand, d, waves);
-  const el = Math.max(0, now - boundary), part = Math.min(STEP_CAP, landed / periods);
-  let curLeft = Math.max(exp - el, 0.2 * el * (1 - part));
-  if (el > exp && landed > 0 && landed < periods && waves > 1) {
-    const done = Math.min(waves - 1, Math.ceil(landed / Math.ceil(periods / waves)));
-    curLeft = Math.max(curLeft, LAST_WAVE * el * (waves - done) / done);
-  }
-  const curMs = el + curLeft;
-  if (d === 0) { first = waved ? curMs : Math.max(first, curMs); rest = waved ? later * curMs : Math.max(rest, later * curMs); } else rest = waved ? (at(d - 1) - at(0) + curMs) / d : Math.max(rest, curMs);
-  const after = doneRound - d;
-  const ms = boundary - sentAt + curMs + after * rest;
-  const cur = Math.max(part, timeShare(boundary, exp, now));
-  const doneMs = boundary - sentAt;
-  return { ms, share: (doneMs + exp * cur) / Math.max(1, doneMs + exp + after * rest), left: curLeft + after * rest, first, rest };
-}
 
 /** a bar is full only once its work is done */
 export const BAR_TOP = 0.99;
@@ -184,35 +97,20 @@ export function keepPlace(bar: BarPlace, fraction: number): number {
   return bar.best;
 }
 
-/** T-2638: a load's model runs ahead of the clock early and crawls at the end (measured loads, notes/T-2638.md: at
- * 20% of the time the bar stood at 29-42%, at 50% at 66-68%). A guessed bar shows the model's fraction to this power. */
-export const BAR_POWER = 1.7;
 /** T-4264 (Anita, 11-25: "if we aren't able to bound the remaining time, i feel like the most we should show is like
- * 50%ish"): the most of the bar a guess fills. Where the model's fraction to BAR_POWER is 90% (her 11-22 call); it
- * stays there until the work is done or its time left is bounded. */
+ * 50%ish"): the most of the bar a guess fills; it stays there until the work is done or measures its time left. */
 export const GUESS_TOP = 0.5;
-export function guessShown(f: number): number {
-  return f <= 0 ? 0 : Math.min(GUESS_TOP, Math.pow(Math.min(1, f), BAR_POWER) * GUESS_TOP / 0.9);
-}
-/** T-4264: every bar's place (the loading card, the status tag, the zones' bars): `guess`, the work's share by a
- * model, an expected time or a remembered wait, fills at most GUESS_TOP (`guessShown`); `bounded`, its share by
- * counted work or a time left from the work's own pace (null when nothing bounds it), runs from the bar's place to the
- * top in step with it. Never back, never full before the work is done. */
-export function barPlace(bar: BarPlace, guess: number, bounded: number | null): number {
-  if (bounded === null) {
-    // (a bound that comes back later spreads what is left of it over the rest of the bar, from where the bar is)
+/** T-4264: every bar's place (the loading card, the status tag, the zones' bars) for the work's share done `fraction`:
+ * a guess (`measured` false) fills at most GUESS_TOP; a measured share runs from the bar's place to the top in step with
+ * it. Never back, never full before the work is done. */
+export function barPlace(bar: BarPlace, fraction: number, measured: boolean): number {
+  if (!measured) {
+    // (a measure that comes back later spreads what is left of it over the rest of the bar, from where the bar is)
     bar.anchor = undefined;
-    bar.best = Math.max(bar.best, guessShown(guess));
+    bar.best = Math.max(bar.best, Math.min(GUESS_TOP, fraction));
     return bar.best;
   }
-  return keepPlace(bar, bounded);
-}
-
-/** T-343, T-2552: the bar of a zone loading outside the load in hand: its download, its opening and the solve that
- * covers it (none for a zone opened bare), each by its share done and weighted by its expected ms */
-export function zoneShare(p: { dlMs: number; dl: number; openMs: number; open: number; solveMs: number; solve: number }): number {
-  const total = p.dlMs + p.openMs + p.solveMs;
-  return total > 0 ? (p.dlMs * p.dl + p.openMs * p.open + p.solveMs * p.solve) / total : 1;
+  return keepPlace(bar, fraction);
 }
 
 /** a remembered wait still describes the game: its network has not changed by over a fifth */

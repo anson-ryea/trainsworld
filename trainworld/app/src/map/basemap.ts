@@ -9,34 +9,36 @@
 // pipeline/glyphs.py (notes/T-056.md). MapLibre fetches one file per font stack and 256-codepoint
 // range, so the Noto fallback for scripts Zen Maru lacks is merged into those files. Kana, kanji
 // and hangul never come from them: MapLibre draws those in the browser (localIdeographFontFamily).
+//
+// T-5402: only the vector tiles come from OpenFreeMap. The style is its Positron as published
+// (`public/basemap/positron.json`, refresh by saving https://tiles.openfreemap.org/styles/positron
+// over it), and the sprite holds the one icon the restyled map still draws (`public/basemap/sprite*`).
 
 import * as maplibregl from "maplibre-gl";
 import { signal } from "@preact/signals";
+import { M_PER_DEG } from "../game/frame";
+import { mixHex, rgb } from "../game/palette";
 import { SHADES, type ShadeColours } from "../game/shades";
 import { display, SAT_INK_FLIP, shade, type Shade } from "../game/ui";
+import { language, type Lang } from "../i18n";
 import { styleUp } from "./styleReady";
 import { busRoadFilter, fastRoadExpr, railRoadFilter } from "./busRoads";
 import { townGeometry } from "./townArea";
 import { demBytes, flattenDem, onRedraw } from "./demFlat";
 import { canvasReadsTrue } from "./canvasRead";
-import { OPENFREEMAP, TILEJSON_PROTOCOL, checkStyle, openMapTiles, routedTileJson } from "./openMapTiles";
+import { TILEJSON_PROTOCOL, openMapTiles, routedTileJson } from "./openMapTiles";
 
-const POSITRON = `${OPENFREEMAP}styles/positron`;
+/** Our own files, absolute from the page's URL so they work under /trainworld/ and on any host. */
+const local = (path: string) => new URL(path, document.baseURI).href;
 /** The one font stack every basemap label uses: Regular only, Zen Maru has no italic. */
 const FONT = ["Zen Maru Gothic Regular", "Noto Sans Regular"];
 const RTL_PLUGIN = "rtl/mapbox-gl-rtl-text.min.js";
-
-function mix(a: string, b: string, t: number) {
-  const p = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
-  const A = p(a), B = p(b);
-  return "#" + A.map((v, i) => Math.round(v + (B[i] - v) * t).toString(16).padStart(2, "0")).join("");
-}
 
 type Paint = Record<string, Record<string, unknown>>;
 
 /** The basemap's label colour in a theme, a little stronger than the palette's label grey, which the halo used to
  * lift off water and shade; the network diagram's city names share it (T-2492). */
-export const placeNameInk = (s: Shade) => (s === "dark" ? mix(SHADES.dark.label, "#ffffff", 0.3) : mix(SHADES.light.label, "#000000", 0.35));
+export const placeNameInk = (s: Shade) => (s === "dark" ? mixHex(SHADES.dark.label, "#ffffff", 0.3) : mixHex(SHADES.light.label, "#000000", 0.35));
 
 /** The three road weights (T-676), line width in pixels by zoom, the same in both themes. Roads
  * are one colour with no casing, so only these tell a motorway from a lane. */
@@ -75,6 +77,9 @@ const DEM_PROTOCOL = "twdem";
  * browser with neither (Firefox resisting fingerprinting) would shade noise, so no shade is drawn there. */
 const demReadable = () => canvasReadsTrue() || typeof VideoFrame !== "undefined";
 const VECTOR_SOURCE = "openmaptiles";
+/** T-5478, checks only: `?notiles=1` draws a plain background, so a headless page fetches no basemap tile */
+const NO_TILES = new URLSearchParams(location.search).get("notiles") === "1";
+const BLANK_STYLE = (): maplibregl.StyleSpecification => ({ version: 8, sources: {}, layers: [{ id: "background", type: "background", paint: { "background-color": "#e9e7e1" } }] });
 /** how often a held terrain tile asks whether the basemap has stopped loading (ms): its last tile failing fires no tile event */
 const DEM_POLL_MS = 500;
 const TERRAIN_CREDIT = '<a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md" target="_blank">Terrain Tiles</a>';
@@ -99,7 +104,7 @@ function addUsgsProtocol() {
     const res = await fetch(url, { signal: abort.signal });
     if (!res.ok) throw new maplibregl.AJAXError(res.status, res.statusText, url, new Blob());
     const data = await res.arrayBuffer();
-    if (data.byteLength < USGS_BLANK_BYTES) throw new maplibregl.AJAXError(404, "no imagery", url, new Blob());
+    if (data.byteLength < USGS_BLANK_BYTES) throw new maplibregl.AJAXError(404, "no imagery", url, new Blob()); // i18n-ignore: diagnostics, not shown to players
     return { data };
   });
 }
@@ -143,30 +148,30 @@ const PLACE_PADDING = 28;
  * keeps Positron's own paint there. */
 function paintFor(c: ShadeColours, dark: boolean): Paint {
   const { land, basemapMix: warm } = c;
-  const air = mix(land, warm, dark ? 0.1 : 0.08);
+  const air = mixHex(land, warm, dark ? 0.1 : 0.08);
   const p: Paint = {
     background: { "background-color": land },
     park: { "fill-color": c.park },
     landcover_wood: { "fill-color": c.park },
     water: { "fill-color": c.water },
     waterway: { "line-color": c.water },
-    landuse_residential: { "fill-color": mix(land, warm, 0.03) },
-    building: { "fill-color": mix(land, warm, 0.04), "fill-outline-color": mix(land, warm, 0.08) },
+    landuse_residential: { "fill-color": mixHex(land, warm, 0.03) },
+    building: { "fill-color": mixHex(land, warm, 0.04), "fill-outline-color": mixHex(land, warm, 0.08) },
     road_area_pier: { "fill-color": land },
     road_pier: { "line-color": land },
     "aeroway-taxiway": { "line-color": air },
     "aeroway-runway": { "line-color": air },
     "aeroway-area": { "fill-color": air },
-    landcover_ice_shelf: { "fill-color": mix(land, dark ? warm : "#ffffff", dark ? 0.08 : 0.55) },
+    landcover_ice_shelf: { "fill-color": mixHex(land, dark ? warm : "#ffffff", dark ? 0.08 : 0.55) },
   };
   p.landcover_glacier = p.landcover_ice_shelf;
   // T-1270: the hillshade, and the water drawn again over it so the sea floor's relief stays hidden
   p[HILLSHADE] = dark
-    ? { "hillshade-shadow-color": "#000000", "hillshade-accent-color": "#000000", "hillshade-highlight-color": mix(land, "#ffffff", 0.12), "hillshade-exaggeration": 0.45 }
+    ? { "hillshade-shadow-color": "#000000", "hillshade-accent-color": "#000000", "hillshade-highlight-color": mixHex(land, "#ffffff", 0.12), "hillshade-exaggeration": 0.45 }
     : { "hillshade-shadow-color": "#5e4c33", "hillshade-accent-color": "#5e4c33", "hillshade-highlight-color": "#ffffff", "hillshade-exaggeration": 0.35 };
   p[WATER_OVER_SHADE] = { "fill-color": c.water };
   for (const [id, weight] of Object.entries(ROADS)) p[id] = { "line-color": c.road, "line-opacity": id === "tunnel_motorway_inner" ? 0.5 : 1, "line-width": ROAD_WEIGHT[weight] };
-  for (const id of ["boundary_2", "boundary_3", "boundary_disputed"]) p[id] = { "line-color": mix(land, warm, 0.25) };
+  for (const id of ["boundary_2", "boundary_3", "boundary_disputed"]) p[id] = { "line-color": mixHex(land, warm, 0.25) };
   return p;
 }
 
@@ -182,9 +187,34 @@ const HEX = /^#[0-9a-f]{6}$/i;
  * (T-1266). */
 const atContrast = (v: unknown, how: Fade, land: string, contrast: number) =>
   how === "fade" ? (typeof v === "number" ? v * contrast : v)
-  : how === "mute" && contrast < 1 && typeof v === "string" && HEX.test(v) ? mix(v, land, 1 - contrast) : v;
+  : how === "mute" && contrast < 1 && typeof v === "string" && HEX.test(v) ? mixHex(v, land, 1 - contrast) : v;
 /** Basemap symbol layers (not ours), whose visibility the "map labels" setting controls. */
 let basemapSymbols: string[] = [];
+/** T-2586: each symbol layer's guarded Positron text-field, before the player's language is preferred. */
+let basemapTextFields: { id: string; base: unknown }[] = [];
+let basemapLang: Lang = language.peek();
+
+/** OpenMapTiles `name:*` keys to prefer for a game language (empty for English, which Positron's own expression handles). */
+function langTextFields(lang: Lang): string[] {
+  if (lang === "en") return [];
+  if (lang === "zh-Hans") return ["name:zh-Hans", "name:zh-CN", "name:zh"];
+  if (lang === "zh-TW") return ["name:zh-Hant", "name:zh-TW", "name:zh"];
+  return [`name:${lang}`];
+}
+
+function localizeTextField(base: unknown, lang: Lang): unknown {
+  const keys = langTextFields(lang);
+  return keys.length ? ["coalesce", ...keys.map((k) => ["get", k]), base] : base;
+}
+
+/** T-2586, T-5212: MapLibre's `localIdeographFontFamily` for CJK/Korean labels, matching the page's font stack (ui/style.css). */
+export function ideographFont(lang: Lang): string {
+  if (lang === "ja") return "'Zen Maru Gothic', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', 'Meiryo', 'Noto Sans JP', 'Source Han Sans JP', sans-serif";
+  if (lang === "zh-Hans") return "'Hanzi Round', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', 'Source Han Sans SC', sans-serif";
+  if (lang === "zh-TW") return "'Huninn', 'PingFang TC', 'Microsoft JhengHei', 'Noto Sans TC', 'Source Han Sans TC', sans-serif";
+  if (lang === "ko") return "'Pretendard', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', 'Source Han Sans K', sans-serif";
+  return "sans-serif";
+}
 
 /** The first symbol layer's id: layers added before it draw under the basemap's labels. */
 export const firstSymbolId = (map: maplibregl.Map) => map.getStyle().layers.find((l) => l.type === "symbol")?.id;
@@ -257,6 +287,7 @@ export const basemapSlow = signal(false);
 const BASEMAP_SLOW_MS = 3000;
 let basemapTimer = 0;
 function checkBasemapWait(map: maplibregl.Map, polled = false) {
+  if (NO_TILES) return;
   const waiting = !styleUp(map) || !map.getSource(VECTOR_SOURCE) || !map.isSourceLoaded(VECTOR_SOURCE);
   if (!waiting) { clearTimeout(basemapTimer); basemapTimer = 0; if (basemapSlow.peek()) basemapSlow.value = false; }
   else if (polled) basemapSlow.value = true;
@@ -271,7 +302,7 @@ let demMap: maplibregl.Map | null = null;
 const viewLoadsGrids = () => {
   if (!demMap) return false;
   const b = demMap.getBounds();
-  return (b.getEast() - b.getWest()) * 111_320 * Math.cos((b.getCenter().lat * Math.PI) / 180) < GRID_VIEW_M;
+  return (b.getEast() - b.getWest()) * M_PER_DEG * Math.cos((b.getCenter().lat * Math.PI) / 180) < GRID_VIEW_M;
 };
 function addDemProtocol() {
   if (demProtocolAdded) return;
@@ -302,13 +333,6 @@ export function loadBasemap(map: maplibregl.Map) {
   });
   map.on("idle", () => checkBasemapWait(map));
   map.on("error", () => checkBasemapWait(map));
-  // T-4275: an error before the style is in may be a blocker refusing OpenFreeMap's whole host (ui/BasemapNote.tsx)
-  let styleChecked = false;
-  map.on("error", () => {
-    if (styleChecked || styleUp(map)) return;
-    styleChecked = true;
-    void checkStyle(POSITRON);
-  });
   map.on("sourcedata", (e) => {
     if (e.sourceId !== VECTOR_SOURCE) return;
     checkBasemapWait(map);
@@ -322,8 +346,8 @@ export function loadBasemap(map: maplibregl.Map) {
   });
   // Arabic and Hebrew names (world view) are drawn unjoined and reversed without it. Lazy: fetched
   // only once such a label is on screen (memory reference_maplibre_rtl_and_name_en).
-  if (maplibregl.getRTLTextPluginStatus() === "unavailable") maplibregl.setRTLTextPlugin(new URL(RTL_PLUGIN, document.baseURI).href, true).catch(() => {});
-  map.setStyle(POSITRON, { transformStyle: (_previous, next) => restyle(next) });
+  if (maplibregl.getRTLTextPluginStatus() === "unavailable") maplibregl.setRTLTextPlugin(local(RTL_PLUGIN), true).catch(() => {});
+  map.setStyle(NO_TILES ? BLANK_STYLE() : local("basemap/positron.json"), { transformStyle: (_previous, next) => restyle(next) });
   checkBasemapWait(map);
   // T-957: changes that came while there was no style (a lost context) are painted when it is back
   map.on("style.load", () => {
@@ -334,6 +358,7 @@ export function loadBasemap(map: maplibregl.Map) {
     setSatellite(map, satelliteWanted);
     setBasemapShade(map, ...shadeAs);
     setBasemapLabels(map, ...labelsAs);
+    setBasemapLanguage(map, basemapLang);
     setHillshade(map, hillshadeOn);
     repaintRoadHints(map);
   });
@@ -344,12 +369,16 @@ let missed = false;
 let shadeAs: [Shade, number] = ["light", 1];
 
 function restyle(style: maplibregl.StyleSpecification): maplibregl.StyleSpecification {
-  // Absolute, from the page's own URL, so it works under /trainworld/ and on any host.
-  style.glyphs = new URL("fonts/", document.baseURI).href + "{fontstack}/{range}.pbf";
+  style.glyphs = local("fonts/") + "{fontstack}/{range}.pbf";
+  style.sprite = local("basemap/sprite");
+  // a source no layer draws from (Positron's ne2_shaded) costs nothing to drop; the layers below add their own
+  const drawn = new Set(style.layers.map((l) => ("source" in l ? l.source : undefined)));
+  for (const id of Object.keys(style.sources)) if (!drawn.has(id)) delete style.sources[id];
   // T-4275: the vector tiles by whichever route a tracker list leaves open (openMapTiles.ts)
   const vector = style.sources[VECTOR_SOURCE];
   if (vector?.type === "vector" && vector.url) vector.url = routedTileJson(vector.url);
   basemapSymbols = [];
+  basemapTextFields = [];
   themed = [];
   missed = false;
   const light = paintFor(SHADES.light, false), dark = paintFor(SHADES.dark, true);
@@ -383,8 +412,10 @@ function restyle(style: maplibregl.StyleSpecification): maplibregl.StyleSpecific
       }
       if (layout["text-field"] !== undefined) {
         layout["text-font"] = FONT;
-        layout["text-field"] = guardEnglishName(layout["text-field"]);
-        if ((layout["symbol-placement"] ?? "point") === "point") layout["text-field"] = guardWrapMarks(layout["text-field"]);
+        let base = guardEnglishName(layout["text-field"]);
+        if ((layout["symbol-placement"] ?? "point") === "point") base = guardWrapMarks(base);
+        basemapTextFields.push({ id: layer.id, base });
+        layout["text-field"] = localizeTextField(base, basemapLang);
         // T-1692: plain one-colour text, no halo (a halo in the land colour shows as an outline over shade)
         paint["text-halo-width"] = 0;
         L["text-color"] = placeNameInk("light");
@@ -584,7 +615,7 @@ const ONEWAY_LAYER = "bus_roads_oneway";
 /** A chevron pointing right, the direction `symbol-placement: line` treats as forward along the road. */
 function onewayArrow(colour: string): { width: number; height: number; data: Uint8ClampedArray } {
   const s = 32;
-  if (!canvasReadsTrue()) return { width: s, height: s, data: chevronPixels(s, [1, 3, 5].map((i) => parseInt(colour.slice(i, i + 2), 16))) };
+  if (!canvasReadsTrue()) return { width: s, height: s, data: chevronPixels(s, rgb(colour)) };
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = s;
   const g = canvas.getContext("2d", { willReadFrequently: true })!;
@@ -747,7 +778,7 @@ function setTownFill(map: maplibregl.Map, on: boolean) {
   // the town's tint under the water and the roads: the ground of the town only
   if (look.town) put(TOWN_FILL, TOWN_SOURCE, look.town.colour[dark], look.town.opacity[dark], map.getLayer("water") ? "water" : layers.find((l) => l.type === "line")?.id);
   if (look.country) {
-    if (!map.getSource(WORLD_SOURCE)) map.addSource(WORLD_SOURCE, { type: "geojson", data: { type: "Polygon", coordinates: [[[-180, -85], [180, -85], [180, 85], [-180, 85], [-180, -85]]] } });
+    if (!map.getSource(WORLD_SOURCE)) map.addSource(WORLD_SOURCE, { type: "geojson", data: { type: "Polygon", coordinates: [[[-180, -85], [180, -85], [180, 85], [-180, 85], [-180, -85]]] } }); // i18n-ignore: diagnostics, not shown to players
     // right over the land, under imagery, parks and everything else
     const above = layers.slice(layers.findIndex((l) => l.type === "background") + 1).find((l) => !ids.includes(l.id))?.id;
     const land = map.getLayer("background") ? (map.getPaintProperty("background", "background-color") as string) : SHADES[shadeAs[0]].land;
@@ -826,4 +857,12 @@ export function setBasemapLabels(map: maplibregl.Map, on: boolean, noCities = fa
   for (const id of basemapSymbols) if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", on && !(noCities && CITY_LABELS.has(id)) ? "visible" : "none");
 }
 let labelsAs: [boolean, boolean] = [true, false];
+
+/** T-2586: switches basemap labels to the player's language where OpenMapTiles carries it, without reloading tiles. */
+export function setBasemapLanguage(map: maplibregl.Map, lang: Lang) {
+  basemapLang = lang;
+  if (!styleUp(map)) return void (missed = true);
+  for (const { id, base } of basemapTextFields)
+    if (map.getLayer(id)) map.setLayoutProperty(id, "text-field", localizeTextField(base, lang) as maplibregl.DataDrivenPropertyValueSpecification<string>);
+}
 

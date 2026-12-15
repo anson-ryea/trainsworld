@@ -3,16 +3,8 @@
 use super::flip::*;
 use super::*;
 use crate::track::capacity::junction_crosses;
+use crate::track::wasm::test_util::{ends, free, live as alive};
 
-fn free(x: f64, y: f64) -> [f64; 5] {
-    [0.0, 0.0, x, y, 0.0]
-}
-fn ends(a: [f64; 5], b: [f64; 5]) -> Vec<f64> {
-    a.iter().chain(b.iter()).copied().collect()
-}
-fn alive(a: &TrackApi) -> Vec<u32> {
-    (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e)).collect()
-}
 fn crossing(a: &TrackApi) -> Vec<u32> {
     let n = &a.w.net;
     (0..n.node_count() as u32).filter(|&k| n.node_ok(k) && junction_crosses(n, k)).collect()
@@ -39,6 +31,7 @@ fn end_near(a: &TrackApi, x: f64, y: f64) -> u32 {
 /// a flyover, stations at the three ends, and a line from the main's west end to the branch's.
 fn flyover_game(right_hand: bool) -> (TrackApi, u32) {
     let mut a = TrackApi::new(-73.985, 40.758, right_hand);
+    a.set_auto_crossovers(true);
     a.set_cash(1e9);
     assert_eq!(a.add_route(&ends(free(-3000.0, 0.0), free(5000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
     let e = *alive(&a).iter().find(|&&e| a.w.net.project(e, 1000.0, 0.0).1 < 1.0).unwrap();
@@ -77,8 +70,8 @@ fn t3297_side_is_set_only_on_an_empty_network() {
 fn t3297_flip_keeps_a_flyover_grade_separated() {
     for right_hand in [true, false] {
         let (mut a, line) = flyover_game(right_hand);
-        let legs = singles(&a);
-        let ways: Vec<u8> = legs.iter().map(|&e| a.w.net.edge_oneway[e as usize]).collect();
+        let legs: Vec<u32> = singles(&a).into_iter().filter(|&e| matches!(a.w.net.oneway_of(e), 1 | 2)).collect();
+        let ways: Vec<u8> = legs.iter().map(|&e| a.w.net.oneway_of(e)).collect();
         assert!(legs.len() >= 2 && ways.iter().all(|&w| w == 1 || w == 2), "{ways:?}");
         assert!(crossing(&a).is_empty(), "laid grade-separated");
         let out = a.flip_right_hand();
@@ -86,7 +79,7 @@ fn t3297_flip_keeps_a_flyover_grade_separated() {
         // every leg turned round, nothing left to fix, the line still running on the legs
         assert_eq!(sites(&out, FLIP_REVERSED).len(), legs.len(), "{out:?}");
         for (&e, &w) in legs.iter().zip(&ways) {
-            assert_eq!(a.w.net.edge_oneway[e as usize], 3 - w, "leg {e}");
+            assert_eq!(a.w.net.oneway_of(e), 3 - w, "leg {e}");
             assert_eq!(a.w.net.edge_way(e), 3 - w, "leg {e} runs its set way");
         }
         assert!(sites(&out, FLIP_BROKEN).is_empty() && sites(&out, FLIP_FLAT).is_empty() && sites(&out, FLIP_UNUSABLE).is_empty(), "{out:?}");
@@ -99,7 +92,7 @@ fn t3297_flip_keeps_a_flyover_grade_separated() {
         a.flip_right_hand();
         assert_eq!(a.right_hand(), right_hand);
         for (&e, &w) in legs.iter().zip(&ways) {
-            assert_eq!(a.w.net.edge_oneway[e as usize], w);
+            assert_eq!(a.w.net.oneway_of(e), w);
         }
         assert!(crossing(&a).is_empty());
     }
@@ -142,9 +135,9 @@ fn t3297_flip_turns_an_unjoined_set_stub() {
     let stub = *singles(&a).first().unwrap();
     assert_eq!(a.set_edge_oneway(stub, 1), 0, "{}", a.issues());
     // as an old save holds it
-    a.w.net.edge_join[stub as usize] = [0, 0];
+    a.w.net.edge_recs[stub as usize] = a.w.net.edge_recs[stub as usize].cleared_at(0).cleared_at(1);
     a.w.reload();
     let out = a.flip_right_hand();
     assert_eq!(sites(&out, FLIP_REVERSED), vec![stub], "{out:?}");
-    assert_eq!(a.w.net.edge_oneway[stub as usize], 2);
+    assert_eq!(a.w.net.oneway_of(stub), 2);
 }

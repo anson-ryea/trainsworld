@@ -15,13 +15,15 @@ import { PERIOD_CODE } from "../game/periods";
 import type { Selection, WorldView } from "../game/types";
 import { selection, tool } from "../game/ui";
 import { hoverAt } from "./demandHover";
-import { hoverHeld } from "../ui/blurHold";
+import { hoverHeld } from "../game/blurHold";
 import { nearestNode } from "./snapIndex";
 import type { Overlay } from "./overlay";
 import { perfOff } from "../perfFlags";
 import type { Map as MlMap } from "maplibre-gl";
 import { BoxGrid, MIN_LABEL_ZOOM, tipBeside } from "./labelLayout";
+import { kAtY } from "./geo";
 import { PlaceThrottle } from "./moving";
+import { hidden, nodeOff } from "./visibility";
 
 /** ?perfOff=markers (T-045, measurement only). */
 const NO_MARKERS = perfOff("markers");
@@ -57,14 +59,46 @@ export function capacityDot(rho: number, over: boolean): string {
     + `<path d="M0 0L${x} ${y}" stroke="${HAND_INK}" stroke-width="1.5" stroke-linecap="round"/><circle r="1.1" fill="${HAND_INK}"/></svg>`;
 }
 
+/** Threshold above which a resource is shown as >100% of capacity, matching `Math.round(rho * 100) > 100`. */
+const OVER_RHO = 1.005;
+
+export type LoadSpot = { rho: number; tph: number; held?: boolean };
+
 /** The dot's hover: what it is at what utilisation, its trains an hour against the most it takes,
  * and each train's wait in the period in force (`period`, an index into `PERIODS`; T-3542). */
-export function capacityTip(kind: number, rho: number, tph: number, waitS: number, period: number, vehicle: Vehicle = "train"): string[] {
-  const k = capacityKind(kind, vehicle);
-  const tip = [t("capacityMarkers.use", { kind: k.short, load: rho > 1.005 ? ">100%" : `${tNumber(Math.round(rho * 100))}%` })];
-  if (rho > 0) tip.push(t("capacityMarkers.tph", { now: tNumber(Math.round(tph)), max: tNumber(Math.round(tph / rho)), vehicle }));
-  if (Math.round(waitS) >= 2) tip.push(PERIOD_CODE[period] ? t("capacityMarkers.slowsIn", { period: PERIOD_CODE[period], wait: duration(waitS), vehicle }) : t("capacityMarkers.slowsThis", { wait: duration(waitS), vehicle }));
+export function capacityTip(m: Pick<Spot, "kind" | "rho" | "tph" | "delayS" | "held">, period: number, vehicle: Vehicle = "train"): string[] {
+  const k = capacityKind(m.kind, vehicle);
+  const tip = [t("capacityMarkers.use", { kind: k.short, load: m.rho > OVER_RHO ? ">100%" : `${tNumber(Math.round(m.rho * 100))}%` })];
+  const use = tphRow(m, vehicle);
+  if (use) tip.push(use);
+  if (Math.round(m.delayS) >= 2) tip.push(PERIOD_CODE[period] ? t("capacityMarkers.slowsIn", { period: PERIOD_CODE[period], wait: duration(m.delayS), vehicle }) : t("capacityMarkers.slowsThis", { wait: duration(m.delayS), vehicle }));
   return tip;
+}
+
+/** A spot's trains an hour against the most it takes ("12/30 trains per hour"), the dot's hover's and the track hovers' (T-4794);
+ * none where no train runs. Floors the unrounded ceiling and caps `now` at `max` unless trains are held over capacity so
+ * independent rounding never invents an overload. */
+export function tphRow(spot: LoadSpot, vehicle: Vehicle = "train"): string | null {
+  if (!(spot.rho > 0)) return null;
+  const max = Math.max(1, Math.floor(spot.tph / spot.rho + 1e-9));
+  const rawNow = Math.round(spot.tph);
+  const now = spot.held && spot.rho > OVER_RHO ? rawNow : Math.min(rawNow, max);
+  return t(spot.held ? "capacityMarkers.tphHeld" : "capacityMarkers.tph", { now: tNumber(now), max: tNumber(max), vehicle });
+}
+
+type Spot = WorldView["capacity"][number][number];
+/** The order dots take their places in: the worst delays first. */
+const worstFirst = (a: Spot, b: Spot) => b.delayS - a.delayS || b.rho - a.rho || a.kind - b.kind || a.x - b.x || a.y - b.y;
+/** Ground metres within which a spot is at a mark's point (both are the sim's node or crossing point). */
+const SAME_SPOT_M = 2;
+
+/** T-4794: `tphRow` for the flat junction (`kind` 4) or crossing (5) at local point (x, y) in demand period `period`, of
+ * the spot there its dot would show (`WorldView.flatLoads`, every load); none where no train runs through it. */
+export function flatLoadRow(w: WorldView, period: number, x: number, y: number, kind: 4 | 5): string | null {
+  const near = SAME_SPOT_M * kAtY(y);
+  let best: Spot | null = null;
+  for (const s of w.flatLoads[period] ?? []) if (s.kind === kind && Math.abs(s.x - x) <= near && Math.abs(s.y - y) <= near && (!best || worstFirst(s, best) < 0)) best = s;
+  return best && tphRow(best, tramSpot(w, best.x, best.y) ? "tram" : "train");
 }
 
 export class CapacityMarkers {
@@ -75,7 +109,10 @@ export class CapacityMarkers {
   selectClick: ((px: number, py: number, add: boolean) => void) | null = null;
   private box: HTMLDivElement;
   private plane: HTMLDivElement;
-  private items: { el: HTMLDivElement; x: number; y: number; shown?: boolean; transform?: string }[] = [];
+  /** `node`: the track node the dot is nearest, by which it hides with what the player hid (T-4400); `off`: hidden so */
+  private items: { el: HTMLDivElement; x: number; y: number; node: number | null; off?: boolean; shown?: boolean; transform?: string }[] = [];
+  /** the `hidden.v` the items' `off` were worked out for */
+  private hiddenV = -1;
   private visible = true;
   private placedMatrix: number[] | null = null;
   private placedSize = "";
@@ -110,7 +147,7 @@ export class CapacityMarkers {
   /** `level`: the demand period in force (T-3542) */
   set(w: WorldView, level: number) {
     // Keep the worst bottlenecks when several compete for the same screen space.
-    const sorted = [...(w.capacity[level] ?? [])].sort((a, b) => b.delayS - a.delayS || b.rho - a.rho || a.kind - b.kind || a.x - b.x || a.y - b.y);
+    const sorted = [...(w.capacity[level] ?? [])].sort(worstFirst);
     const junctions = sorted.map((m) => (m.kind === 4 ? nearestJunction(w, m.x, m.y) : null));
     // most edits leave the dots as they were: keep them then, no rebuild and no layout (T-496)
     const key = level + "|" + sorted.map((m, i) => `${m.kind},${m.rho},${m.delayS},${m.tph},${m.held},${m.x},${m.y},${junctions[i]}`).join("|");
@@ -119,11 +156,13 @@ export class CapacityMarkers {
     this.plane.textContent = "";
     this.tip.style.display = "none";
     this.placedMatrix = null;
+    this.hiddenV = -1;
     this.items = sorted.map((m, i) => {
       const el = document.createElement("div");
       el.className = "cap-mark";
       el.innerHTML = capacityDot(m.rho, !!m.held);
-      const tip = capacityTip(m.kind, m.rho, m.tph, m.delayS, level, tramSpot(w, m.x, m.y) ? "tram" : "train");
+      const node = nearestNode(w, m.x, m.y, "track");
+      const tip = capacityTip(m, level, node && (node.kind === 2 || node.kind === 3) ? "tram" : "train");
       const junction = m.kind === 4 ? junctions[i] : null;
       if (junction !== null) el.classList.add("link");
       const point = (e: MouseEvent) => {
@@ -155,7 +194,7 @@ export class CapacityMarkers {
       el.onmousemove = hover;
       el.onmouseleave = () => hoverHeld() || (this.tip.style.display = "none");
       this.plane.appendChild(el);
-      return { el, x: m.x, y: m.y };
+      return { el, x: m.x, y: m.y, node: node?.id ?? null };
     });
     this.place();
   }
@@ -178,6 +217,13 @@ export class CapacityMarkers {
     const m = this.overlay.camMatrix;
     if (!m) return;
     const W = this.overlay.cssW, H = this.overlay.cssH;
+    // T-4400: a dot on a hidden level or on track of a hidden kind goes with it
+    if (hidden.v !== this.hiddenV) {
+      this.hiddenV = hidden.v;
+      const any = !!(hidden.levels || hidden.modes);
+      for (const it of this.items) it.off = any && it.node !== null && nodeOff(it.node);
+      this.placedMatrix = null;
+    }
     const size = `${W},${H},${zoom < 14}`;
     if (size === this.placedSize && this.placedMatrix?.every((v, i) => v === m[i])) return;
     // T-1614: between full placements every shown dot follows its resource each frame; which dots
@@ -191,7 +237,7 @@ export class CapacityMarkers {
     for (const it of this.items) {
       const [x, y] = this.overlay.toScreen(it.x, it.y);
       const tx = Math.round(x) - half, ty = Math.round(y) - half;
-      let on = Number.isFinite(tx + ty) && !(tx + DOT < 0 || tx > W || ty + DOT < 0 || ty > H); // NaN: far side of the globe (T-1777)
+      let on = !it.off && Number.isFinite(tx + ty) && !(tx + DOT < 0 || tx > W || ty + DOT < 0 || ty > H); // NaN: far side of the globe (T-1777)
       if (on) {
         const r = [tx - pad, ty - pad, tx + DOT + pad, ty + DOT + pad];
         if (taken.hits(r)) on = false;

@@ -26,16 +26,18 @@ levels:
    T-159). A pack with no factor has 1. The fits and the alternatives tested (T-171): notes/T-159.md,
    T-162.md, T-171.md, T-181.md, T-198.md.
 
-   **Borders outside the US** (Anita, 2026-10-12, T-181; reasons in notes/T-181.md). National
-   borders get a factor; inside the Schengen area it is to be weaker (closer to 1) than across
-   other national borders (not built: every national border takes `national_default` 0.05,
+   **Borders outside the US**. National borders default to 0.05. Open European land borders
+   take 0.07 except Italy–Slovenia, which keeps the default (see
    [demand-worldwide.md](demand-worldwide.md) "Commutes between zones"). First-level regions
    (states, provinces, prefectures, Länder) inside a pack get none, factor 1, by default; a country
    whose own OD data shows an admin-1 effect can fit one, on its own commuting data when its first
-   pack is built. Between packs the joint gravity takes its factors from `pipeline/borders.json`:
-   the pack's own where one pack holds both regions, else the country's `admin1_default` (US 0.23,
-   Japan 0.5), else `pack_line_default` 0.5 (T-584, T-1163), and across a national border
-   `national` for the pair or `national_default`.
+   pack is built. Between packs the joint gravity takes its factors from `pipeline/border_pairs.json`,
+   a hand list of named pairs of packs (T-2984: Gaza with each West Bank pack 0, West Jerusalem and
+   the Ramallah pack 0.2; it also sets those packs' everyday outings and airport trips in
+   `demand/cross.rs`), else from `pipeline/borders.json`:
+   the pack's own where one pack holds both regions, else 1 within a country listed in
+   `commute_reach_km`, else `admin1_default` (US 0.23), else `pack_line_default` 0.5.
+   National borders take `national` for the pair or `national_default`.
 
    **4 km blocks in thin country** (T-852, `zone_size`). A pack may join an aligned 2x2 block of
    squares (even `gx`, `gy` at its lower-left) into one zone when at least two of its zones of one
@@ -55,20 +57,27 @@ levels:
    pack, flatter at the near end so residents of job-rich places commute out to suburban jobs as
    LODES has them, undershooting as Anita asked (how it was fitted and its effect per pack:
    notes/T-185.md, notes/T-198.md). It does not depend on the network, so edits never rerun it.
-   **The flat near end** (T-1091, Anita 2026-10-23): every other curve (fitted on borough,
-   municipality or commune pairs, or on distance bands, or borrowed from those) is held flat inside
+   **The flat near end**. The US curve and the national curves in `commute_reach_km`
+   keep their near end. Other curves are held flat inside
    2 km, f(d) = f(max(d, 2 km)) (`kernel::Curve`, `FLAT_NEAR_KM`), so a job in the home square (its
-   own pair 1.04 km) weighs as one in the next square; pairs 2 km apart and more are as before. The
-   US curve, fitted on LODES block pairs, keeps its near end (`kernel::flat_near_km`: none on the
-   US curve, 2 km on any other). A pack carries its value in its gravity block (`decay_flat_km`;
+   own pair 1.04 km) weighs as one in the next square. Pairs 2 km apart and more are unchanged.
+   A pack carries its value in its gravity block (`decay_flat_km`,
    absent, none), and every reader of the curve takes it from there: the runtime's table
    (`DemandApi::new` copies it into `Params::decay_flat_km`; `kernel::gravity` with no shipped
-   factors uses the same), the joint solve and `read_pack.check_gravity`. A pack is solved with
-   today's rule when it is built (`pack_gravity`, `coarse_zones.py`) or joined (`joint_gravity`, for
-   the packs it balances) or re-solved on its own zones (`pack_gravity --keep-zones`, for a pack
-   that joins nothing), so packs solved before keep theirs until then. A 4 km block's pairs take
+   factors uses the same) and `read_pack.check_gravity`. A build or joint solve applies the
+   current rule to each pack it balances. Coarsening and `pack_gravity --keep-zones` preserve
+   the header curve by default. A 4 km block's pairs take
    the mean over their squares of the flat curve, so a block's own pair is 3/4 at 2 km and 1/4 on
    the diagonal. The pull cap is measured against the pack's own pulls under the same curve.
+   **Trips under 500 m** (T-5980, Anita 2026-12-09; `lengths::MIN_TRIP_KM`) are left out after the
+   balancing, at every open (`Gravity::drop_short`): a pair's commutes are spread evenly over its
+   two squares' points, and the share of those point pairs under 500 m goes (`1 - LenKernel::kept`:
+   about 0.16 of a 2 km square's own pair, about 0.01 of the next square's, none further). The
+   decay table's entries are multiplied by what is kept, the city's total and each zone's
+   `home_k`, `work_k` drop by what goes, and no other pair gains it. Cut before the balancing, the
+   short trips would move to farther pairs; packs ship the uncut factors. The walk between cells
+   (`set_walk_fine`) leaves out its cell pairs under 500 m; a pair with only such cells walks
+   between zone centres.
    The pipeline solves it (Furness, the sim crate's own code run natively) and ships a zone id per
    cell and two factors per zone in the pack (notes/T-004.md); opening a city rebuilds zone trips
    from them rather than solving. **The pull cap** (T-1000, `kernel::PULL_CAP`): every worker
@@ -144,20 +153,44 @@ levels:
    (`Graph::rn_even`), share that track with no stop between to pass at, and the timetable spaces
    such lines evenly ([track-and-service.md](track-and-service.md) "Spaced from other lines"). Where
    their riders get off at the same stop after the same number of stops (`Search::alight`), they
-   are one line in the pool (`Search::merge_even`, as riders take evenly spaced trains): from the
-   cheapest, each joins while its cost from boarding is below the service's so far (the lines'
-   mean by trains an hour plus half their combined headway times the wait weight); trains an hour
-   are summed and riders split by them; a line that does not join is never taken there. So two
-   lines every 10 minutes on one track and stops wait 2.5 minutes, every 10 and every 5 split a
-   third and two thirds. A line skipping a stop has another next stop and stays independent (the 4
-   beside the 6), as do lines at platforms of their own, and coupled lines whose riders get off
-   elsewhere (bound past the split, each branch's riders board their own as above). **The lie**
-   (DECISIONS 2026-11-22): lines at different rates cannot be spread exactly evenly (every 10 and
-   every 5 really wait about 1.9 minutes, not 1.67); the cost is continuous but a line's share is
-   not: one dearer (a fare, crowding) by less than half the other's headway keeps its trains-an-hour
-   share, by more it gets none, so crowding can move a line of a pair in and out between rounds;
-   riders past the split wait for their own line at their own station (no change onto the line
-   right behind their train, below).
+   are one line in the pool (`Search::merge_even`). From the cheapest, each next line's trains come
+   between the service's so far, and a rider takes one unless the service's next train comes soon
+   enough to make up what it costs more (Anita 2026-11-27, T-4250): that gap is taken as spread
+   evenly from half the combined headway to the service's headway minus that, times the wait
+   weight (for a planned wait between cities, centred where taking the line's trains as they come
+   costs what the service so far does). So a line dearer (a fare, crowding) by up to half the
+   combined headway keeps its trains-an-hour share, from the service's headway minus that it gets
+   none, and its share fades in a straight line between; riders pay the extra or the gap,
+   whichever is less, so the pool's cost rises smoothly and never above taking every train or none
+   of the dearer line's. **Its wait is from the real gaps** (Anita 2026-11-27, T-4514): two or more
+   lines that join wait as riders turning up at random against their combined departures there do,
+   the sum of the squared gaps over twice their sum, not as if evenly spaced. In the pool the
+   service runs as if its trains an hour were divided by the factor n x (sum of squared gaps) /
+   (sum of gaps)², 1 where evenly spaced (`Graph::rn_gap` from `Network::gap_f`, the largest of
+   its joined lines'); riders still split by the trains it runs. The clock worker works the factor
+   out per period (`track::span::gaps`): runs leaving one station node for one at the next stop,
+   rides within 30 s of the shortest (`SAME_RIDE_S`), of two or more lines, each laid out from its
+   weekday departure nearest the period's middle and that departure's headway, or from its real
+   departures where one of its trains is moved there (the player's, the 90 s gap's and auto-space's,
+   [track-and-service.md](track-and-service.md) 6.3 "Moved trains"); over one headway, round, where
+   they all run at one, else over the period; sent to hundredths. So two lines every 10 minutes
+   evenly spaced wait 2.5 minutes, 2 and 8 minutes apart 3.4; every 20, 2 and 18 apart, 8.2 (not
+   5); every 10 and every 5 at their best 1.9 (not 1.67), split a third and two thirds; of two
+   every 10 evenly spaced, one dearer by 5 minutes keeps a quarter of the riders, by 7.5 none. A
+   shared stretch's wait that moved by more than 5 s (`MOVE_S`) since the network demand last got
+   calculates trips (`TrackApi::dirty_demand_lines`: a row's Offset, a moved train, a re-spacing,
+   which move no run time or rate); less does not. A line skipping a stop has another next stop and stays
+   independent (the 4 beside the 6), as do lines at platforms of their own, and coupled lines whose
+   riders get off elsewhere (bound past the split, each branch's riders board their own as above).
+   **The lies** (DECISIONS 2026-11-27): riders turn up at random through the period (on long
+   headways real riders time their arrival; the planned first wait keeps its cap), on a weekday,
+   against each line's pattern at the period's middle (a bunched half hour in an even rest counts as
+   its period's share), the timetable's gaps (not trains held on the map), and the service's largest
+   factor whichever of its lines join; on a timetable the gap behind a
+   dearer line's train comes in steps of the combined headway, not spread evenly (two lines every
+   10 minutes: always 5, so all of the dearer one's riders really leave it at once, 5 minutes
+   dearer); riders past the split wait for their own line at their own station (no change onto the
+   line right behind their train, below).
    **The service span** (T-842, Anita 2026-10-21: "demand should know the schedule, roughly").
    Riders differ in how long they would wait for the next train rather than go another way: the
    tolerance is spread log-uniformly from 30 minutes to 6 hours (half of riders take up to 1.7 h;
@@ -183,7 +216,7 @@ levels:
    like one whose trains an hour did (T-124), and the cache key (T-328) includes it. The wait
    inside service stays half the period's headway.
    **Boarding a bus** costs what boarding a train does (T-3856; from T-1576 to then a bus boarding cost 6, later 4,
-   perceived minutes). A bus line (`Network::bus_line`: the snapshot's bus cars, or a bus-only stop, a BRT line too)
+   perceived minutes). A bus line (`Network::bus_line`: a vehicle under a tram section, as every bus size is, T-5565, or a bus-only stop, a BRT line too)
    differs in its crowding (`BUS_CROWD_START`), in counting each minute aboard `BUS_RIDE_WEIGHT` (1.1) times, and in
    a headway of at least twice `BUS_MIN_WAIT_MIN` (2 minutes) in `build_graph`, so its wait is at least 2 minutes and
    its share of a stop's boardings is worked from that headway (T-4224); its real minutes and room are unchanged.
@@ -261,9 +294,14 @@ levels:
    read out (boardings, alightings, transfers, purposes, a stop's riders, the trip explorer's stops) is split
    back over the real stops, by each stop's catchment (the population and jobs of the cells nearest it, at
    least a quarter of the run's mean), and the loads inside a run move with the split boardings and alightings.
+   A change between two stations (`Fold::out_pairs`: the transfer bubbles, platform crowds and complex
+   transfers) is read out where the two runs come nearest, as the walk was measured: a change between two lines
+   of one group at the stops they share, by the stops' catchment; a walk from a group at its stop nearest the
+   other station (T-4718).
    **Station complexes are transfer points** (T-161):
-   the clock worker sends each constructed station's complex with the snapshot (game/complexes.ts
-   over constructed stations only, with the player's links, T-197; `DemandApi.set_complexes`), and
+   the clock worker sends each constructed station's complex with the snapshot (the track model's rule,
+   `Network::complexes`, over constructed stations only, with the player's links, T-197, the pairs the player separated, T-4048, and station buildings;
+   `TrackApi::demand_stations`, T-3962; `DemandApi.set_complexes`), and
    a rider leaving a train at one may walk to any other demand station of the same complex however
    far, at the same cost as any walking transfer: from the platform left to the other station's
    position, x 1.3 detour at 1.2 m/s, weighted 1.39, then the boarding's usual wait and the
@@ -279,7 +317,16 @@ levels:
    the snapshot upgrades of each building's members (game/buildings.ts, never saved), and a boarding
    at such a station pays 1 fixed minute (`Graph::change_f`; the first boarding's take-back alike;
    any transfer fare whole), and its waits count as in a waiting room (`wait_factor`, 0.8). Walks
-   are whole: cut too, they made a building's effect hang on which platforms its outline took in. The members stay separate demand stations joined by walk edges rather
+   are whole: cut too, they made a building's effect hang on which platforms its outline took in.
+   **Across an island platform** (T-3978, T-5166) a change between two route nodes carrying the
+   same non-zero island id (`TrackApi::demand_islands`, `Network::rn_island`, `Graph::rn_island`)
+   counts 0 fixed minutes instead of 2 (both inside and outside a station building), while keeping
+   the real physical walking distance across or along the platform (`platform_walk_to`): the search
+   subtracts the expected fixed-minute saving over the pooled departures by share (`platform_adj`,
+   pushing island stations by their `island_margin` so Dijkstra stays monotonic) and the trip
+   explorer shows each route's own. Snapshot stations whose route nodes share an island id merge
+   into one demand station even past 100 m (`api::merge_stations`, T-5166: long overhanging
+   platforms still change at one station with the real walk between their centres). The members stay separate demand stations joined by walk edges rather
    than one merged station: each keeps its own catchment and position, a long link is not a free
    teleport, and transfers stay counted platform to platform for the complex map (T-176). The
    trip explorer shows such a change as a walk between the two stations. The 100 m merge is single
@@ -303,7 +350,9 @@ levels:
    is searched (T-405). That call-alone table is kept as a spare until the next caller: if it brings
    the same graph (a smaller zone's everyday layer right after its commutes) it carries on from it,
    any other caller drops it before searching, so it never sits beside a new table (T-4123). The
-   worker solves each zone's everyday layer right after its commutes for this (`solveOrder`, T-4057). A table is stations² costs and stations² real minutes (u16, as metres walked at walking's pace, T-1059, T-2265) plus, per searched destination, each node's next
+   worker solves each zone's everyday layer right after its commutes for this (`solveOrder`, T-4057). It drops every
+   table after each period's round, on every solve path: a crowding round prices a new graph, so no table of the round
+   before serves the next (T-4433; New York's is about 40 MB). A table is stations² costs and stations² real minutes (u16, as metres walked at walking's pace, T-1059, T-2265) plus, per searched destination, each node's next
    node and the settle order (u16 ids below 65,535 nodes, change nodes included), one bit per
    boarding route node for the departures accepted there, each change node's station and a bit per
    boarding edge of that station for the departures it accepts: about 4 bytes a node and 10 a
@@ -423,7 +472,7 @@ levels:
    **70% of the rated load** (112 a car) to the rated load (160, 100%), running on past it to
    crush (240, 150%; T-2186): 3 at 100%, 5.4 at 120%, 10.8 at 150% (Anita, T-710: riders mind
    crowding only near full; `crowd_start`, `Network::line_rated`). A bus is minded from 85% of its rated
-   load (45 aboard, `BUS_CROWD_START`, T-2922) over the same 30% of it a train's penalty rises across. **At most three rounds**
+   load (about 40 aboard a Standard bus, `BUS_CROWD_START`, T-2922) over the same 30% of it a train's penalty rises across. **At most three rounds**
    (T-022; one round leaves the segment that takes the overflow at its worst, notes/T-022.md).
    After them the riders are held to the trains' room (below). **Each period stops early once settled**
    (T-434, `kernel::settled`): a round is skipped when the round before moved the period's summed
@@ -440,7 +489,7 @@ levels:
    trains: an even headway at the period's frequency, riders arriving at each stop by the
    account's shape for the period (fastest mid-period, the busiest hour at the busiest-hour
    factor), each train letting off the stop's alighting share and taking riders up to crush (240
-   a car, 150% of rated; a bus a third of a car, 80; a boat two cars, 480), the
+   a car, 150% of rated; a Standard bus 7/24 of a car, 70; a boat two cars, 480), the
    rest waiting a headway more for the next train of the same line and direction. A queue left
    at the period's end clears at the trains' average spare room. The rider-minutes waited
    beyond the first train, over the stop's boardings, are that boarding's average extra wait
@@ -458,7 +507,7 @@ levels:
    rounds), so the rounds alone leave an overloaded line far over what its trains carry, whatever
    the wait or the crowding curve (notes/T-1070.md). So once a period's last round is in, its
    final loads (every population's, as the rounds read them) are held to the riders who would wait
-   for a train with room no longer than 30 minutes (`WAIT_FOR_ROOM_S`, track/boarding.rs).
+   for a train with room no longer than 30 minutes (`WAIT_FOR_ROOM_S`, `sim/src/shared/mod.rs`).
    Riders come to each platform by the boarding account's shape over the period: the free-flow
    pass's boardings there (those who would ride if the trains had room), at least the rounds'
    (the worker keeps each population's free-flow boardings and sends both, `come`, as a fourth
@@ -478,4 +527,7 @@ levels:
    overall). Their rides on the trains before a refused change stay counted. The weekend reads
    the capped weekday. A line within its room is left exactly as the rounds left it. Fares and
    the money read these loads, so income is the riders who fit. The trip explorer's shares do not
-   apply it.
+   apply it. The hold and `left_behind` count a line's room from its timetable's vehicles an hour
+   (`Network::line_tph`), never a bus's wait floor (T-5901). The boarding account's arrivals are each
+   stop's boardings before the hold (the riders this line's own full trains turned away, past those
+   who ride).

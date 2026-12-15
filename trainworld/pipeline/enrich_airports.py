@@ -33,11 +33,13 @@ import numpy as np
 import pandas as pd
 import requests
 import shapely
+import shapely.ops
 from shapely.geometry import Point
 
 import build_city as b
 import packio
 import overpass
+import row_caches
 
 YEAR = 2024
 DAYS = 366
@@ -118,8 +120,9 @@ def od_shares():
 PANDEMIC = (2020, 2021, 2022)
 OLDEST_GOOD = 2016
 WIKIDATA_BATCH = 200
-# the rule's answers; a new name when the rule changes, so every code is asked again
-BOARDINGS_CACHE = "wikidata_boardings.v2.json"
+# the rule's answers; a new name when the rule changes or the answers are old, so every code is asked again
+# (v3, T-4657: v2's were asked 2026-11-12, and 1,366 of its 2,283 answers were 2019's)
+BOARDINGS_CACHE = "wikidata_boardings.v3.json"
 
 
 def wikidata_rows(codes):
@@ -243,7 +246,8 @@ def wikidata_boardings(iata):
 
 # T-2896 (1): passenger counts a national authority publishes for each of its airports
 # (pipeline/airport_passengers.csv: country, OurAirports ident, IATA, ICAO, the source's name,
-# passengers both ways, year, source). China: CAAC's 2025 bulletin.
+# passengers both ways, year, source). China: CAAC's 2025 bulletin. Turkey: DHMI's 2025
+# year-end workbook (tools/country/turkey_airports.py).
 PUBLISHED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "airport_passengers.csv")
 _published = None
 
@@ -299,6 +303,26 @@ HUB_OD_SHARE = {
 }
 
 
+# T-4657: people working on an airport (every employer there, not only the operator), where the airport or its
+# operator publishes a count; else STAFF_PER_MPAX for every million passengers both ways (the published counts at
+# JFK, Newark, Heathrow, Incheon and Hong Kong run 500-1,300; notes/T-4657.md). Two figures: the lower (Anita,
+# 2026-11-12). Tier 0 jobs only (tier0.airport_staff): real job counts (LODES, BRES, a census) have them already.
+AIRPORT_STAFF = {
+    "RKSI": (94000, "Incheon Airport, about 900 organisations (Korea Times, 2026-07-07)"),
+    "VHHH": (60000, "Hong Kong International Airport, start of 2024 (Wikipedia; 78,000 in HKIA's 2018/19 report)"),
+}
+STAFF_PER_MPAX = 800.0
+# the airport's land for its staff: the signal points this near its OurAirports point
+STAFF_RADIUS_M = 3000.0
+
+
+def staff_of(ap, boardings):
+    """(people working at the airport, where the figure came from) for an airport with these boardings a year."""
+    if ap["ident"] in AIRPORT_STAFF:
+        return AIRPORT_STAFF[ap["ident"]]
+    return STAFF_PER_MPAX * 2.0 * boardings / 1e6, f"{STAFF_PER_MPAX:.0f} a million passengers"
+
+
 def od_share_of(ap, cfg):
     """(O&D share, where it came from) for a tier 0 airport: the city's config, HUB_OD_SHARE, DB1B
     for a US airport (its 10% sample's cache only; the hand-built packs' rule), else 1."""
@@ -347,7 +371,7 @@ def pack_share(cfg, lat, lon):
 def terminals(city, boundary, airports):
     """Passenger terminal footprints near each airport: {ident: [(lat, lon, m2, name)]}."""
     s, w, n, e = overpass.bbox_of(boundary, pad=0.05)
-    data = overpass.fetch(f"{SUB}osm_terminals_{city}",
+    data = overpass.fetch(SUB + row_caches.TERMINALS.format(city),
                           f'[out:json][timeout:300];(way["aeroway"="terminal"]({s},{w},{n},{e});'
                           f'relation["aeroway"="terminal"]({s},{w},{n},{e}););out geom tags;')
     out = {a["ident"]: [] for a in airports}
@@ -369,6 +393,27 @@ def terminals(city, boundary, airports):
     return out
 
 
+def sites_of(found, ap):
+    """Where an airport's ground trips (and, in a US pack, its jobs, T-1933) sit: its terminals
+    (lat, lon, m2, name, osm id), else its point."""
+    return found.get(ap["ident"]) or [(ap["lat"], ap["lon"], 1.0, "airport point", None)]
+
+
+def boardings_of(ap, faa, statcan=None):
+    """(boardings a year, source) of a US airport (FAA, else Wikidata) or, with StatCan's table
+    in `statcan`, a Canadian one; (None, None) where no count is found."""
+    if statcan is not None:
+        import canada
+        geo, score = canada.match_airport(ap, statcan)
+        boardings, source = (statcan[geo][0], f"StatCan 23-10-0253-01 enplaned {statcan[geo][1]} ({geo})") if geo else (None, None)
+    else:
+        boardings, source = faa.get(ap["local"] or ap["iata"]), f"FAA CY{YEAR} enplanements"
+    if boardings is None and ap["iata"]:
+        boardings, when = wikidata_boardings(ap["iata"])
+        source = f"Wikidata P3872 patronage / 2 ({when})"
+    return boardings, source
+
+
 def cell_of(index, lat, lon, limit):
     hid = h3.latlng_to_cell(lat, lon, 9)
     cell = index.get(h3.str_to_int(hid))
@@ -385,26 +430,86 @@ def cell_of(index, lat, lon, limit):
     return (index[h3.str_to_int(nearest)], dist(nearest)) if dist(nearest) <= limit else (None, None)
 
 
-def airports_in(boundary):
-    """OurAirports' airports with scheduled service in the boundary, and any a national count in
-    PUBLISHED names (CAAC lists ten that OurAirports does not mark scheduled)."""
+NEAR_M = 1000.0  # coastlines are cut from land data: an airport on reclaimed land can sit a few hundred metres outside
+NEAR_DEG = 0.02  # NEAR_M with room for longitude's shrink, to skip the exact distance for far airports
+REGISTRY = os.path.join(b.ROOT, "app", "src", "game", "registry.json")
+
+
+def owners_of(lon, lat, country, zones):
+    """The zone ids an airport belongs to. `zones` {id: (country, boundary)}. The zones whose boundary covers
+    the point; else, when none does, the nearest zone of the airport's own country (OurAirports iso_country)
+    within NEAR_M. So every airport has one owner unless zones overlap, and a few metres of coast drop none;
+    Gibraltar beside a Spanish zone belongs to no zone."""
+    p = Point(lon, lat)
+    covering = {i for i, (_, g) in zones.items() if g.covers(p)}
+    if covering:
+        return covering
+    gaps = {}
+    for i, (c, g) in zones.items():
+        if c == country:
+            q = shapely.ops.nearest_points(g, p)[0]
+            gaps[i] = float(metres(lat, lon, q.y, q.x))
+    best = min(gaps.items(), key=lambda kv: (kv[1], kv[0]), default=None)
+    return {best[0]} if best and best[1] <= NEAR_M else set()
+
+
+def zone_country(city):
+    """A zone's country as the registry has it (or, before it is registered, as its config says)."""
+    with open(REGISTRY, encoding="utf-8") as f:
+        for c in json.load(f)["cities"]:
+            if c["id"] == city:
+                return c["country"]
+    cfg = b.CITIES[city]
+    iso = "CA" if cfg.get("country") == "ca" else cfg.get("iso2", "US").upper()
+    return b.PACK_COUNTRY.get(iso, iso).upper()
+
+
+def neighbour_zones(city, lon, lat):
+    """{id: (country, boundary)} of the other registered zones whose box is within NEAR_M of the point, from
+    their data/packs boundary files; a zone with no file here is skipped (and said)."""
+    with open(REGISTRY, encoding="utf-8") as f:
+        cities = json.load(f)["cities"]
+    out = {}
+    for c in cities:
+        w, s, e, n = c["box"]
+        if c["id"] == city or not (w - NEAR_DEG <= lon <= e + NEAR_DEG and s - NEAR_DEG <= lat <= n + NEAR_DEG):
+            continue
+        path = os.path.join(b.PACKS, f"{c['id']}.boundary.geojson")
+        if not os.path.exists(path):
+            print(f"  airports: no boundary file for {c['id']}, so it is not asked about an airport near its coast", flush=True)
+            continue
+        with open(path, encoding="utf-8") as f:
+            out[c["id"]] = (c["country"], shapely.geometry.shape(json.load(f)["features"][0]["geometry"]))
+    return out
+
+
+def airports_in(boundary, city):
+    """OurAirports' airports with scheduled service that belong to zone `city` (its `boundary`: owners_of's rule),
+    and any a national count in PUBLISHED names (CAAC lists ten that OurAirports does not mark scheduled)."""
     a = pd.read_csv(b.fetch(OURAIRPORTS, SUB + "ourairports-airports.csv"), low_memory=False, keep_default_na=False)
     listed = published_idents()
     a = a[((a.scheduled_service == "yes") & a.type.isin(["large_airport", "medium_airport", "small_airport"])) | a.ident.isin(listed)]
     rows = []
     shapely.prepare(boundary)  # T-425
+    country = zone_country(city)
     for r in a.itertuples():
         lat, lon = float(r.latitude_deg), float(r.longitude_deg)
-        if boundary.covers(Point(lon, lat)):
-            rows.append(dict(ident=r.ident, name=r.name, iata=r.iata_code, local=r.local_code, type=r.type,
-                             country=r.iso_country, lat=lat, lon=lon, municipality=r.municipality))
+        p = Point(lon, lat)
+        if not boundary.covers(p):
+            if r.iso_country != country or boundary.distance(p) > NEAR_DEG:
+                continue
+            zones = neighbour_zones(city, lon, lat) | {city: (country, boundary)}
+            if city not in owners_of(lon, lat, r.iso_country, zones):
+                continue
+        rows.append(dict(ident=r.ident, name=r.name, iata=r.iata_code, local=r.local_code, type=r.type,
+                         country=r.iso_country, lat=lat, lon=lon, municipality=r.municipality))
     return rows
 
 
 def main(city="nyc"):
     cfg = b.CITIES[city]
     boundary = b.build_boundary(city, cfg)
-    airports = airports_in(boundary)
+    airports = airports_in(boundary, city)
     canadian = cfg.get("country") == "ca"
     if canadian:  # T-277: StatCan's enplaned passengers by airport; no connecting share published
         import canada
@@ -426,13 +531,7 @@ def main(city="nyc"):
     audit = []
     for ap in airports:
         code = ap["local"] or ap["iata"]
-        boardings, source = faa.get(code), f"FAA CY{YEAR} enplanements"
-        if canadian:
-            geo, score = canada.match_airport(ap, statcan)
-            boardings, source = (statcan[geo][0], f"StatCan 23-10-0253-01 enplaned {statcan[geo][1]} ({geo})") if geo else (None, None)
-        if boardings is None and ap["iata"]:
-            boardings, when = wikidata_boardings(ap["iata"])
-            source = f"Wikidata P3872 patronage / 2 ({when})"
+        boardings, source = boardings_of(ap, faa, statcan if canadian else None)
         if not boardings:
             audit.append(ap | dict(skipped="no passenger count"))
             continue
@@ -442,7 +541,7 @@ def main(city="nyc"):
             od_share = canada.OD_SHARE_JUDGEMENT.get(ap["ident"], 1.0)
         share = pack_share(cfg, ap["lat"], ap["lon"])
         daily = boardings * od_share * share / DAYS
-        sites = found.get(ap["ident"]) or [(ap["lat"], ap["lon"], 1.0, "airport point", None)]
+        sites = sites_of(found, ap)
         total_m2 = sum(s[2] for s in sites)
         placed = []
         for lat, lon, m2, name, osm in sites:

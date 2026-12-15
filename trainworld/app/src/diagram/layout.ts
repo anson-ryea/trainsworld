@@ -90,6 +90,9 @@ const W_TURN = 1;
 /** A and B (T-2290): two stations that share no edge and are nearer in reality than this many of their own mean
  * hop (the longer reach of the two) stay their spacing apart along their real bearing, with this weight */
 const SIDE_HOPS = 1.5, W_SIDE = 3;
+/** the separation (T-2293): a first layout's side term gives in total at most this many median hops, since terms that
+ * cannot all be met (two lines crossing on the ground) otherwise push each other apart for as many sweeps as there are */
+const SIDE_CAP = 100;
 /** A's last ACROSS_ROUNDS rounds (T-2520): such a pair's offset across its real bearing is held at nothing with this
  * weight, so lines running side by side are not sheared against each other */
 const W_SIDE_ACROSS = 1, ACROSS_ROUNDS = 3;
@@ -132,8 +135,9 @@ const SEP_GAP = 0.5, ADJ_GAP = 1.25;
 const LEG_MIN = 2;
 /** a first layout's loading bar: where A ends and B ends, as shares of the layout's time */
 const PROGRESS_A = 0.2, PROGRESS_B = 0.7;
-/** a rebuild's spacing terms each move the drawing at most this many hops from the last drawing */
-const SEP_CAP = 0.3;
+/** a rebuild's spacing terms each move the drawing at most this many hops from the last drawing; on the rubber sheet
+ * (T-2246) allow a wider cap so busy hubs can clear overlapping pills and reserve label space while staying near the sheet */
+const SEP_CAP = 0.3, SEP_CAP_SHEET = 2;
 /** a rebuild keeps to the last drawing when at least this share of its nodes were in it */
 const PREV_SHARE = 0.9;
 /** T-2289: a station is in a city when at least URBAN_N others lie within URBAN_M of it in reality; a
@@ -441,6 +445,12 @@ function prep(g: DiagramGraph, o: LayoutOptions): Prep {
     hw[g.ea[e]] = Math.max(hw[g.ea[e]], h);
     hw[g.eb[e]] = Math.max(hw[g.eb[e]], h);
   }
+  // T-2246: multi-colour interchanges need extra clearance around their pills for crossing bundles and names at the opening zoom
+  const stopCols: Set<string>[] = Array.from({ length: n }, () => new Set());
+  for (const ln of g.lines) {
+    for (let i = 0; i < ln.chain.length; i++) if (ln.stop[i]) stopCols[ln.chain[i]].add(ln.colour);
+  }
+  for (let i = 0; i < n; i++) if (stopCols[i].size >= 2) hw[i] += Math.min(2.5, 0.6 * (stopCols[i].size - 1)) * pu;
   // the lonely stretches between cities drawn shorter, after the pitch is set from every hop (T-2289)
   const parts = cityParts(g);
   const lonely = parts.lonely;
@@ -1031,18 +1041,31 @@ function portOfLine(l: number[], end: number, tiny: number): number {
  * places) by Hildreth's method from the last drawing, which finds the drawing nearest it, each term's
  * pull capped, so an edit moves little. Returns the places to draw from, and each bent piece's bend. */
 /** a term of the separation: its variables and coefficients, target, equality or least value, |c|^2, correction */
-interface SepRow { idx: Int32Array; c: Float64Array; t: number; eq: boolean; n2: number; mu: number; key: number }
+interface SepRow { idx: Int32Array; c: Float64Array; t: number; eq: boolean; n2: number; mu: number; key: number; cap?: number }
 /** terms packed into flat arrays for the sweeps (row r's entries from start[r] to start[r + 1]; sq the root of n2) */
-interface Rows { n: number; start: Int32Array; idx: Int32Array; c: Float64Array; t: Float64Array; eq: Uint8Array; n2: Float64Array; sq: Float64Array; mu: Float64Array; rows: SepRow[] }
+export interface SepRowsPacked { n: number; start: Int32Array; idx: Int32Array; c: Float64Array; t: Float64Array; eq: Uint8Array; n2: Float64Array; sq: Float64Array; mu: Float64Array; cap: Float64Array }
+interface Rows extends SepRowsPacked { rows: SepRow[] }
+export interface SepWasm {
+  applyFixedMu(x: Float64Array): void;
+  settleHild(x: Float64Array, live: SepRowsPacked, sweeps: number, fixRepeat: number, tol: number): void;
+  settleProject(x: Float64Array, live: SepRowsPacked, sweeps: number, fixRepeat: number, tol: number): void;
+  free(): void;
+}
+export type SepSolverMaker = (fixed: SepRowsPacked, hildCap: number, nv: number) => SepWasm;
+let sepSolverMaker: SepSolverMaker | null = null;
+/** Sets a WASM separation solver (diagram/carryWasm.ts, T-2589); null uses the JavaScript one. */
+export function setSepSolver(m: SepSolverMaker | null): void {
+  sepSolverMaker = m;
+}
 function packRows(rows: SepRow[]): Rows {
   const n = rows.length, start = new Int32Array(n + 1);
   for (let r = 0; r < n; r++) start[r + 1] = start[r] + rows[r].idx.length;
-  const idx = new Int32Array(start[n]), c = new Float64Array(start[n]), t = new Float64Array(n), eq = new Uint8Array(n), n2 = new Float64Array(n), sq = new Float64Array(n), mu = new Float64Array(n);
+  const idx = new Int32Array(start[n]), c = new Float64Array(start[n]), t = new Float64Array(n), eq = new Uint8Array(n), n2 = new Float64Array(n), sq = new Float64Array(n), mu = new Float64Array(n), cap = new Float64Array(n);
   rows.forEach((row, r) => {
     idx.set(row.idx, start[r]), c.set(row.c, start[r]);
-    (t[r] = row.t), (eq[r] = +row.eq), (n2[r] = row.n2), (sq[r] = Math.sqrt(row.n2)), (mu[r] = row.mu);
+    (t[r] = row.t), (eq[r] = +row.eq), (n2[r] = row.n2), (sq[r] = Math.sqrt(row.n2)), (mu[r] = row.mu), (cap[r] = row.cap ?? Infinity);
   });
-  return { n, start, idx, c, t, eq, n2, sq, mu, rows };
+  return { n, start, idx, c, t, eq, n2, sq, mu, cap, rows };
 }
 
 function separate(g: DiagramGraph, P: Prep, raw: number[][], r: Routed, bx: Float64Array, by: Float64Array, prev: Float64Array | null, links?: Links, keepLegs?: Set<number>): { q: Float64Array; bends: Map<number, [number, number]> } {
@@ -1261,17 +1284,17 @@ function separate(g: DiagramGraph, P: Prep, raw: number[][], r: Routed, bx: Floa
   const pairs: number[] = [];
   // each term a row of the variables, its target, and whether it is an equality or a least value
   type Row = SepRow;
-  const emit = (to: Row[], t: number, eq: boolean, key = -1) => {
+  const emit = (to: Row[], t: number, eq: boolean, key = -1, cap?: number) => {
     const idx = Int32Array.from(row.keys()), c = Float64Array.from(row.values());
     row.clear();
     let n2 = 0;
     for (let i = 0; i < c.length; i++) n2 += c[i] * c[i];
-    if (n2 > 1e-12) to.push({ idx, c, t, eq, n2, mu: 0, key });
+    if (n2 > 1e-12) to.push({ idx, c, t, eq, n2, mu: 0, key, cap });
   };
   /** Hildreth's row-action method (dual coordinate ascent): each term's own correction taken back,
    * the term met the least way, its correction kept; the sweeps converge to the drawing nearest X0
    * that meets every term, which moves little when X0 moves little */
-  const cap = prev ? SEP_CAP * median(P.L) : Infinity;
+  const cap = prev ? (P.sepPairs ? SEP_CAP_SHEET : SEP_CAP) * median(P.L) : Infinity;
   const hild = (X: Float64Array, F: Rows) => {
     let worst = 0;
     const { start, idx, c, t, eq, n2, sq, mu } = F;
@@ -1294,23 +1317,37 @@ function separate(g: DiagramGraph, P: Prep, raw: number[][], r: Routed, bx: Floa
   /** sweeps of projections: each term not met moves its variables the least way that meets it */
   const project = (X: Float64Array, F: Rows) => {
     let worst = 0;
-    const { start, idx, c, t, eq, n2 } = F;
+    const { start, idx, c, t, eq, n2, sq, mu, cap } = F;
     for (let r = 0; r < F.n; r++) {
       const a = start[r], b = start[r + 1];
       let v = -t[r];
       for (let k = a; k < b; k++) v += c[k] * X[idx[k]];
       if (eq[r] ? Math.abs(v) < 1e-12 : v >= 0) continue;
-      const l = v / n2[r];
+      let l = v / n2[r];
+      // a term with a cap (mu its correction so far, negative): terms that cannot all be met would otherwise push
+      // each other apart for as many sweeps as there are
+      if (cap[r] < Infinity) {
+        l = Math.max(l, -cap[r] / sq[r] - mu[r]);
+        if (l >= 0) continue;
+        mu[r] += l;
+      }
       worst = Math.max(worst, Math.abs(l));
       for (let k = a; k < b; k++) X[idx[k]] -= l * c[k];
     }
     return worst;
   };
-  // the fixed terms packed once (their corrections copied back to the rows after each settle)
+  // the fixed terms packed once (their corrections copied back to the rows after each settle, or held in WASM)
   let fixedRows: Rows | null = null;
+  let sepWasm: SepWasm | null = null;
   /** sweeps of `list` then the fixed terms until both are met within `tol` */
   const settle = (X: Float64Array, list: Row[], sweep: typeof project, sweeps = SEP_SWEEPS) => {
     const L = packRows(list), Fx = (fixedRows ??= packRows(fixed));
+    if (sepWasm) {
+      if (sweep === hild) sepWasm.settleHild(X, L, sweeps, FIX_REPEAT, tol);
+      else sepWasm.settleProject(X, L, sweeps, FIX_REPEAT, tol);
+      for (let r = 0; r < L.n; r++) L.rows[r].mu = L.mu[r];
+      return;
+    }
     for (let s = 0; s < sweeps; s++) {
       let w = sweep(X, L);
       for (let f = 0; f < FIX_REPEAT; f++) {
@@ -1370,52 +1407,82 @@ function separate(g: DiagramGraph, P: Prep, raw: number[][], r: Routed, bx: Floa
   // A rebuild keeps a term once taken in, since its correction, dropped, would spring back.
   const taken = new Map<number, Row>();
   const nlKey = (v: number, li: number) => n * n + v * legs.length + li;
-  for (let round = 0; round < SEP_ROUNDS; round++) {
-    place(X);
-    const keys = new Set<number>(taken.keys());
-    closePairs(P, q.subarray(0, n * 2), pairs, SEP_NEAR);
-    for (let k = 0; k < pairs.length; k += 2) keys.add(pairs[k] * n + pairs[k + 1]);
-    nearLegs(P, legs, legHw, pieceOf, q, n, (v, li) => keys.add(nlKey(v, li)));
-    const live: Row[] = [];
-    for (const key of keys) {
-      const old = taken.get(key);
-      if (key < n * n) {
-        const a = Math.floor(key / n), b = key % n;
-        let ux = q[b * 2] - q[a * 2], uy = q[b * 2 + 1] - q[a * 2 + 1];
-        const dl = hyp(ux, uy);
-        if (dl > 1e-6) (ux /= dl), (uy /= dl);
-        else if (old) {
-          live.push(old);
-          continue;
-        } else (ux = 1), (uy = 0);
-        put(b, ux, uy, 1);
-        put(a, ux, uy, -1);
-        emit(live, want(a, b) * SEP_OVER, false, key);
-      } else {
-        const v = Math.floor((key - n * n) / legs.length), li = (key - n * n) % legs.length, lg = legs[li], o = legOrigin[li];
-        let nx = -lg.dy, ny = lg.dx;
-        if ((q[v * 2] - q[o * 2]) * nx + (q[v * 2 + 1] - q[o * 2 + 1]) * ny < 0) (nx = -nx), (ny = -ny);
-        put(v, nx, ny, 1);
-        if (legPiece[li].d1) put(o, nx, ny, -1);
-        else putAcross(legPiece[li], nx, ny, -1);
-        emit(live, (P.hw[v] + legHw[lg.piece] + NL_GAP * P.pu) * SEP_OVER, false, key);
-      }
-      const r = live[live.length - 1];
-      if (r && r.key === key && old) r.mu = old.mu;
-    }
-    if (!prev) {
-      if (!live.length && round) break;
-      settle(X, live, project);
-      continue;
-    }
-    taken.clear();
-    for (const r of live) taken.set(r.key, r);
-    // X from X0 and every term's correction
-    X.set(X0);
-    for (const list of [fixed, live]) for (const r of list) if (r.mu) for (let k = 0; k < r.idx.length; k++) X[r.idx[k]] -= r.mu * r.c[k];
-    settle(X, live, hild);
+  const sideBase = n * n + n * legs.length;
+  const sideMu = new Map<number, number>();
+  if (sepSolverMaker) {
+    fixedRows = packRows(fixed);
+    sepWasm = sepSolverMaker(fixedRows, cap, nv);
   }
-  settle(X, [], project, FINAL_SWEEPS);
+  try {
+    for (let round = 0; round < SEP_ROUNDS; round++) {
+      place(X);
+      const keys = new Set<number>(taken.keys());
+      closePairs(P, q.subarray(0, n * 2), pairs, SEP_NEAR);
+      for (let k = 0; k < pairs.length; k += 2) keys.add(pairs[k] * n + pairs[k + 1]);
+      nearLegs(P, legs, legHw, pieceOf, q, n, (v, li) => keys.add(nlKey(v, li)));
+      // near stations that share no edge, on the side of each other they are in reality (T-2293)
+      const S = P.side;
+      for (let k = 0; k < S.length; k += 4) {
+        const a = S[k], b = S[k + 1];
+        if ((!lin[a].vars.length && !straightOf[a]) || (!lin[b].vars.length && !straightOf[b])) continue;
+        if (pieceOf[a] >= 0 && pieceOf[a] === pieceOf[b]) continue;
+        if ((q[b * 2] - q[a * 2]) * S[k + 2] + (q[b * 2 + 1] - q[a * 2 + 1]) * S[k + 3] < want(a, b)) keys.add(sideBase + k / 4);
+      }
+      const live: Row[] = [];
+      for (const key of keys) {
+        const old = taken.get(key);
+        if (key >= sideBase) {
+          const k = (key - sideBase) * 4, a = P.side[k], b = P.side[k + 1];
+          put(b, P.side[k + 2], P.side[k + 3], 1);
+          put(a, P.side[k + 2], P.side[k + 3], -1);
+          emit(live, want(a, b), false, key, prev ? undefined : SIDE_CAP * median(P.L));
+        } else if (key < n * n) {
+          const a = Math.floor(key / n), b = key % n;
+          let ux = q[b * 2] - q[a * 2], uy = q[b * 2 + 1] - q[a * 2 + 1];
+          const dl = hyp(ux, uy);
+          if (dl > 1e-6) (ux /= dl), (uy /= dl);
+          else if (old) {
+            live.push(old);
+            continue;
+          } else (ux = 1), (uy = 0);
+          put(b, ux, uy, 1);
+          put(a, ux, uy, -1);
+          emit(live, want(a, b) * SEP_OVER, false, key);
+        } else {
+          const v = Math.floor((key - n * n) / legs.length), li = (key - n * n) % legs.length, lg = legs[li], o = legOrigin[li];
+          let nx = -lg.dy, ny = lg.dx;
+          if ((q[v * 2] - q[o * 2]) * nx + (q[v * 2 + 1] - q[o * 2 + 1]) * ny < 0) (nx = -nx), (ny = -ny);
+          put(v, nx, ny, 1);
+          if (legPiece[li].d1) put(o, nx, ny, -1);
+          else putAcross(legPiece[li], nx, ny, -1);
+          emit(live, (P.hw[v] + legHw[lg.piece] + NL_GAP * P.pu) * SEP_OVER, false, key);
+        }
+        const r = live[live.length - 1];
+        if (r && r.key === key && old) r.mu = old.mu;
+        else if (r && r.key === key && key >= sideBase && !prev) r.mu = sideMu.get(key) ?? 0;
+      }
+      if (!prev) {
+        if (!live.length && round) break;
+        settle(X, live, project);
+        for (const r of live) if (r.key >= sideBase) sideMu.set(r.key, r.mu);
+        continue;
+      }
+      taken.clear();
+      for (const r of live) taken.set(r.key, r);
+      // X from X0 and every term's correction
+      X.set(X0);
+      if (sepWasm) {
+        sepWasm.applyFixedMu(X);
+        for (const r of live) if (r.mu) for (let k = 0; k < r.idx.length; k++) X[r.idx[k]] -= r.mu * r.c[k];
+      } else {
+        for (const list of [fixed, live]) for (const r of list) if (r.mu) for (let k = 0; k < r.idx.length; k++) X[r.idx[k]] -= r.mu * r.c[k];
+      }
+      settle(X, live, hild);
+    }
+    settle(X, [], project, FINAL_SWEEPS);
+  } finally {
+    sepWasm?.free();
+  }
   place(X);
   const bends = new Map<number, [number, number]>();
   for (const [k, bi] of bendId) bends.set(k, [q[bi * 2], q[bi * 2 + 1]]);

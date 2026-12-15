@@ -30,8 +30,9 @@ import { buildingMembersById } from "../game/buildingView";
 import { buildingFrame } from "../game/buildingLayout";
 import { insideOutline } from "../game/buildings";
 import { groundScale, packToLngLat } from "../game/coords";
-import { busStopsById, listedLines, namedBusStops, stationsById, world } from "../game/world";
+import { namedKeeps, stationsById, world } from "../game/world";
 import { FLOOR_ZOOM } from "./buildingFloors";
+import { hidden, MODE_BIT, stationOff } from "./visibility";
 import { complexTitle } from "../game/complexLead";
 
 /** a station building's name goes in its cross-hall from here in (the floor's full zoom) */
@@ -51,12 +52,57 @@ interface Label {
   w: number;
   h: number;
   /** what was last written to its style, so a placement writes only what changed (T-689) */
-  hidden?: boolean;
+  hidden: boolean;
   transform?: string;
   /** its top left from its station's screen point at the last full placement (T-1621) */
   ox?: number;
   oy?: number;
 }
+
+function newLabel(plane: HTMLElement, cls: string, name: string, x: number, y: number, below = false): Label {
+  const el = document.createElement("div");
+  el.className = cls;
+  el.textContent = name;
+  // A moving camera can defer placement past the next paint.
+  el.style.visibility = "hidden";
+  plane.appendChild(el);
+  return { el, name, x, y, below, w: 0, h: 0, hidden: true };
+}
+
+function hideLabel(l: Label) {
+  if (l.hidden) return;
+  l.el.style.visibility = "hidden";
+  l.hidden = true;
+}
+
+function showAt(l: Label, rx: number, ry: number) {
+  if (!Number.isFinite(rx) || !Number.isFinite(ry)) return hideLabel(l);
+  const transform = `translate(${rx}px, ${ry}px)`;
+  if (l.transform !== transform) l.el.style.transform = l.transform = transform;
+  if (l.hidden) l.el.style.visibility = "";
+  l.hidden = false;
+}
+
+/** Labels set aside to be used again, by their text and look. Several can share a key (the buildings of one complex
+ * all show its name), and every one not taken leaves the DOM: one left behind stays on the map where it was last
+ * placed (T-4229). */
+class Spares<L extends Label> {
+  private by = new Map<string, L[]>();
+  put(key: string, l: L) {
+    const v = this.by.get(key);
+    if (v) v.push(l);
+    else this.by.set(key, [l]);
+  }
+  take(key: string): L | undefined {
+    return this.by.get(key)?.pop();
+  }
+  drop() {
+    for (const v of this.by.values()) for (const l of v) l.el.remove();
+    this.by.clear();
+  }
+}
+
+const spareKey = (l: Label) => l.el.className + "\u0000" + (l.name ?? l.el.textContent);
 
 const GAP = 10; // px from the station centre
 const BUS_GAP = 7; // px from a bus stop's dot
@@ -83,8 +129,12 @@ export class StationLabels {
   private shadowKey = "";
   private placedMatrix: number[] | null = null;
   private placedSize: [number, number] = [0, 0];
+  /** the draw anchor's version at the last full placement: a new anchor moves every local position, so it is no pan */
+  private placedAv = -1;
   private anchor: [number, number] = [0, 0];
   private needsPlacement = true;
+  /** the `hidden.v` the names were last placed for: a station hidden or shown places them again (T-4400) */
+  private hiddenV = -1;
   /** Shown labels' boxes in screen px at the last full placement, before the pan offset. */
   /** The labels behind `placed`, same order, for `follow`. */
   private shownLabels: Label[] = [];
@@ -160,34 +210,32 @@ export class StationLabels {
   private busLabels: Label[] = [];
   private busKey = "";
 
-  private setBusNames(w: WorldView) {
+  /** T-4378: one label for each named kept stop a bus stop takes its name from, at the spot the player named: a line laid
+   * out again moves its stops, and a label for each of those drew one name several times, the one shown changing as the
+   * map moved */
+  private setBusNames(w: WorldView): boolean {
     // no kept stop, no name: the common game never works out its bus stops' names here
-    const named = w.save.keeps?.length ? namedBusStops(w) : null;
-    if (!named?.size && !this.busLabels.length) return;
-    const stops = busStopsById(w);
-    const key = named?.size ? [...named].map(([id, name]) => { const s = stops.get(id); return `${id}:${name}:${s?.lng}:${s?.lat}`; }).join("|") + `@${anchor().version}` : "";
-    if (key === this.busKey) return;
+    const named = w.save.keeps?.length ? namedKeeps(w) : [];
+    if (!named.length && !this.busLabels.length) return false;
+    const key = named.map((k) => `${k.id}:${k.name}:${k.x}:${k.y}`).join("|") + (named.length ? `@${anchor().version}` : "");
+    if (key === this.busKey) return false;
     this.busKey = key;
-    const spare = new Map(this.busLabels.map((l) => [l.name + "~" + l.x + "," + l.y, l]));
+    const spare = new Spares<Label>();
+    for (const l of this.busLabels) spare.put(l.name + "~" + l.x + "," + l.y, l);
     this.busLabels = [];
-    for (const [id, name] of named ?? []) {
-      const s = stops.get(id);
-      if (!s) continue;
-      const [x, y] = toLocal(s.lng, s.lat), k = name + "~" + x + "," + y;
-      const old = spare.get(k);
-      if (old) { spare.delete(k); this.busLabels.push(old); continue; }
-      const el = document.createElement("div");
-      el.className = "stn-label bus";
-      el.textContent = name;
-      this.plane.appendChild(el);
-      this.busLabels.push({ el, name, x, y, below: false, w: 0, h: 0 });
+    for (const k of named) {
+      const [x, y] = toLocal(...packToLngLat(k.x, k.y)), at = k.name + "~" + x + "," + y;
+      this.busLabels.push(spare.take(at) ?? newLabel(this.plane, "stn-label bus", k.name, x, y));
     }
-    for (const l of spare.values()) l.el.remove();
+    spare.drop();
     this.needsPlacement = true;
+    return true;
   }
 
   set(w: WorldView, painted = false) {
-    this.setBusNames(w);
+    // a name added or moved is placed now, not when the map next draws
+    const busChanged = this.setBusNames(w);
+    if (busChanged) this.place();
     // the build waiting for the paint takes the latest world
     if (this.deferred) { this.deferred = w; return; }
     const stations = w.save.stations;
@@ -199,9 +247,9 @@ export class StationLabels {
     const cx = complexes.peek();
     // T-4150 stage 2: what changed since the world whose stations the names hold, when the complexes say which of theirs
     const held = this.names.held, base = this.heldW;
-    const roots = base && held.stations === base.save.stations && held.cx && PATCH_MODE !== "0" && ascendingBy(stations, (s) => s.num) ? complexChanges(held.cx, cx) : null;
+    const roots = base && held.stations === base.save.stations && held.cx && ascendingBy(stations, (s) => s.num) ? complexChanges(held.cx, cx) : null;
     const hint = roots ? { from: held.stations!, fromCx: held.cx!, stations: worldDiff(base, w)!.stations, roots } : null;
-    const plan = this.names.plan(stations, listedLines(w), cx, anchor().version, hint);
+    const plan = this.names.plan(stations, w.save.lines, cx, anchor().version, hint);
     try { this.take(w, plan, cx, painted); } finally { if (this.names.held.stations === stations) this.heldW = w; }
   }
 
@@ -216,7 +264,6 @@ export class StationLabels {
     }
     this.bldSeen = bk;
     if (!plan) return;
-    if (PATCH_MODE === "0") plan.full = true;
     // T-1357: many names not drawn before (a game's first network) are built once the network has
     // been painted
     let fresh = 0;
@@ -242,33 +289,23 @@ export class StationLabels {
    * whose text and look are unchanged keeps its element and measured size (T-496): a new station
    * then costs one new element, not a rebuild and a layout of every name. Shown labels never
    * overlap, so their order in the DOM draws nothing differently. */
-  private labelFor(g: NameGroup, spare: Map<string, Label[]>): Label {
+  private labelFor(g: NameGroup, spare: Spares<Label>): Label {
     const cls = "stn-label" + (g.built ? "" : " plan");
     const [x, y] = toLocal(g.lng, g.lat);
     const below = Math.abs(Math.cos(g.heading)) > Math.abs(Math.sin(g.heading));
-    const old = spare.get(cls + "\u0000" + g.name)?.pop();
-    if (old) return { ...old, x, y, below };
-    const el = document.createElement("div");
-    el.className = cls;
-    el.textContent = g.name;
-    this.plane.appendChild(el);
-    return { el, name: g.name, x, y, below, w: 0, h: 0 };
-  }
-
-  private keepSpare(spare: Map<string, Label[]>, l: Label) {
-    const k = l.el.className + "\u0000" + (l.name ?? l.el.textContent);
-    const v = spare.get(k);
-    if (v) v.push(l);
-    else spare.set(k, [l]);
+    const old = spare.take(cls + "\u0000" + g.name);
+    // the same object, so `shownLabels` (and `follow` until the next placement) moves it to its new place
+    if (old) { old.x = x; old.y = y; old.below = below; return old; }
+    return newLabel(this.plane, cls, g.name, x, y, below);
   }
 
   /** Every label and the shadow made again from the whole list of names. */
   private rebuild() {
     const names = this.names.list;
-    const spare = new Map<string, Label[]>();
-    for (const l of this.labels) this.keepSpare(spare, l);
+    const spare = new Spares<Label>();
+    for (const l of this.labels) spare.put(spareKey(l), l);
     this.labels = names.map((g) => this.labelFor(g, spare));
-    for (const v of spare.values()) for (const l of v) l.el.remove();
+    spare.drop();
     // A stop edit changes a station's lines, mostly not the shadow: MapLibre then keeps its layout
     // instead of tiling and placing every name again (T-648). The features kept then keep their ids,
     // which are those the source holds.
@@ -284,13 +321,13 @@ export class StationLabels {
 
   /** The labels and shadow features followed through the names that left and entered (T-1380). */
   private patch(ops: NameOp[]) {
-    const features = this.shadow.features, spare = new Map<string, Label[]>();
+    const features = this.shadow.features, spare = new Spares<Label>();
     type Moved = { at: number; text: string; feature: (typeof features)[number] };
     const left: Moved[] = [], entered: Moved[] = [];
     for (const op of ops) {
       if (op.kind !== "remove") continue;
       const [l] = this.labels.splice(op.at, 1);
-      this.keepSpare(spare, l);
+      spare.put(spareKey(l), l);
       left.push({ at: op.at, text: this.shadowKeys.splice(op.at, 1)[0], feature: features.splice(op.at, 1)[0] });
     }
     for (const op of ops) {
@@ -301,7 +338,7 @@ export class StationLabels {
       features.splice(op.at, 0, feature);
       entered.push({ at: op.at, text, feature });
     }
-    for (const v of spare.values()) for (const l of v) l.el.remove();
+    spare.drop();
     left.reverse();
     if (left.length === entered.length && left.every((x, i) => x.at === entered[i].at && x.text === entered[i].text)) {
       // the same features in the same places: the source keeps the ones it has
@@ -321,7 +358,7 @@ export class StationLabels {
 
   /** `?patch=check`: the labels and shadow features against the names worked out from nothing. */
   private check(w: WorldView) {
-    const want = labelGroups(w.save.stations, linesAt(listedLines(w)), complexes.peek());
+    const want = labelGroups(w.save.stations, linesAt(w.save.lines), complexes.peek());
     const feats = this.shadow.features;
     let bad = this.labels.length !== want.length || feats.length !== want.length || this.shadowKeys.length !== want.length ? "lengths" : "";
     for (let i = 0; !bad && i < want.length; i++) {
@@ -349,6 +386,7 @@ export class StationLabels {
       this.needsPlacement = true;
     }
     if (!show || !this.overlay.camMatrix) return;
+    if (hidden.v !== this.hiddenV) (this.hiddenV = hidden.v), (this.needsPlacement = true);
     const W = this.overlay.cssW, H = this.overlay.cssH;
     const m = this.overlay.camMatrix;
     const prev = this.placedMatrix;
@@ -358,7 +396,7 @@ export class StationLabels {
     // while the camera moves, a full placement at most every MOVING_PLACE_MS (T-1207); a pan between
     // them moves the names as one, past the margin if need be
     const due = this.throttle.due();
-    if ((!this.needsPlacement || !due) && prev && W === this.placedSize[0] && H === this.placedSize[1]
+    if ((!this.needsPlacement || !due) && prev && W === this.placedSize[0] && H === this.placedSize[1] && anchor().version === this.placedAv
       && m[3] === 0 && m[7] === 0
       && prev.every((v, i) => i === 12 || i === 13 || i === 14 || same(v, m[i]))) {
       const [x, y] = this.overlay.toScreen(0, 0);
@@ -374,6 +412,7 @@ export class StationLabels {
     this.needsPlacement = false;
     this.placedMatrix = Array.from(m);
     this.placedSize = [W, H];
+    this.placedAv = anchor().version;
     this.anchor = this.overlay.toScreen(0, 0);
     this.plane.style.transform = "";
     this.shownLabels = [];
@@ -381,10 +420,6 @@ export class StationLabels {
     // Reserve breathing room around each name, especially at neighbourhood scale.
     const [padX, padY] = labelPadding(zoom);
     const placedBoxes = new BoxGrid();
-    const hide = (l: Label) => {
-      if (l.hidden !== true) l.el.style.visibility = "hidden";
-      l.hidden = true;
-    };
     // T-3759: far out a complex shows one name, its own, even where some of its stations have names of their own
     const farOut = this.complexWide(zoom);
     // measure every new label first, then move them: reads between writes force a layout each
@@ -408,18 +443,24 @@ export class StationLabels {
     // stations' own names go
     const inBuilding = this.placeBuildings(zoom, W, H, margin, placedBoxes, padX, padY);
     const trams = zoom < TRAM_NAME_ZOOM ? this.tramStops() : null;
+    // T-4400: a name whose stations are all hidden (on hidden levels or of hidden kinds) goes with them
+    const offs = !!(hidden.levels || hidden.modes);
     for (let i = 0; i < this.labels.length; i++) {
       const l = this.labels[i];
+      if (offs && this.names.list[i]?.members.every((m) => stationOff(m.id))) {
+        hideLabel(l);
+        continue;
+      }
       if (trams?.size && this.names.list[i]?.members.every((m) => trams.has(m.id))) {
-        hide(l);
+        hideLabel(l);
         continue;
       }
       if (inBuilding.size && this.names.list[i]?.members.every((m) => inBuilding.has(m.id))) {
-        hide(l);
+        hideLabel(l);
         continue;
       }
       if (farOut?.hidden.has(i)) {
-        hide(l);
+        hideLabel(l);
         continue;
       }
       const [sx, sy] = this.overlay.toScreen(l.x, l.y);
@@ -430,33 +471,29 @@ export class StationLabels {
       // NaN: the far side of the globe (T-1777)
       const off = !Number.isFinite(sx + sy) || r[2] < -margin || r[0] > W + margin || r[3] < -margin || r[1] > H + margin;
       if (off || placedBoxes.hits(collision)) {
-        hide(l);
+        hideLabel(l);
         continue;
       }
       placedBoxes.add(collision);
-      if (l.hidden !== false) l.el.style.visibility = "";
-      l.hidden = false;
       const rx = Math.round(x), ry = Math.round(y);
-      const transform = `translate(${rx}px, ${ry}px)`;
-      if (l.transform !== transform) l.el.style.transform = l.transform = transform;
+      showAt(l, rx, ry);
       this.shownLabels.push(l);
       l.ox = rx - sx;
       l.oy = ry - sy;
     }
     // T-4080: a bus stop's name comes after every station's, so a station's name wins a collision
+    const busOff = (hidden.modes & MODE_BIT.bus) !== 0;
     for (const l of this.busLabels) {
-      if (zoom < BUS_NAME_ZOOM) { hide(l); continue; }
+      if (zoom < BUS_NAME_ZOOM || busOff) { hideLabel(l); continue; }
       if (!l.w) { l.w = l.el.offsetWidth; l.h = l.el.offsetHeight; }
       const [sx, sy] = this.overlay.toScreen(l.x, l.y);
       const x = sx + BUS_GAP, y = sy - l.h / 2;
       const collision: [number, number, number, number] = [x - padX, y - padY, x + l.w + padX, y + l.h + padY];
       const off = !Number.isFinite(sx + sy) || x + l.w < -margin || x > W + margin || y + l.h < -margin || y > H + margin;
-      if (off || placedBoxes.hits(collision)) { hide(l); continue; }
+      if (off || placedBoxes.hits(collision)) { hideLabel(l); continue; }
       placedBoxes.add(collision);
-      if (l.hidden !== false) l.el.style.visibility = "";
-      l.hidden = false;
-      const rx = Math.round(x), ry = Math.round(y), transform = `translate(${rx}px, ${ry}px)`;
-      if (l.transform !== transform) l.el.style.transform = l.transform = transform;
+      const rx = Math.round(x), ry = Math.round(y);
+      showAt(l, rx, ry);
       this.shownLabels.push(l);
       l.ox = rx - sx;
       l.oy = ry - sy;
@@ -518,7 +555,8 @@ export class StationLabels {
     const key = named.map((b) => `${b.id}:${b.name}:${b.corners.join(",")}`).join("|") + `@${anchor().version}`;
     if (key !== this.bldKey) {
       this.bldKey = key;
-      const spare = new Map(this.bldLabels.map((l) => [l.el.textContent ?? "", l]));
+      const spare = new Spares<Label>();
+      for (const l of this.bldLabels) spare.put(l.el.textContent ?? "", l);
       this.bldLabels = named.map((b) => {
         const n = b.corners.length / 2;
         let my = 0;
@@ -529,17 +567,10 @@ export class StationLabels {
         const [x, y] = local(um, vm);
         const corners = Array.from({ length: n }, (_, i) => toLocal(...packToLngLat(b.corners[2 * i], b.corners[2 * i + 1])));
         const ends = shortU ? [local(um - half, vm), local(um + half, vm)] : [local(um, vm - half), local(um, vm + half)];
-        const old = spare.get(b.name);
-        if (old) spare.delete(b.name);
-        const el = old?.el ?? document.createElement("div");
-        if (!old) {
-          el.className = "stn-label bld";
-          el.textContent = b.name;
-          this.plane.appendChild(el);
-        }
-        return { el, x, y, below: true, w: old?.w ?? 0, h: old?.h ?? 0, corners, ends, inside: insideOutline(b.corners, ...f.back(um, vm)) };
+        const label = spare.take(b.name) ?? newLabel(this.plane, "stn-label bld", b.name, x, y, true);
+        return Object.assign(label, { x, y, corners, ends, inside: insideOutline(b.corners, ...f.back(um, vm)) });
       });
-      for (const l of spare.values()) l.el.remove();
+      spare.drop();
     }
     // T-3759: a station unbound from its complex's name keeps its own label beside the building's
     const out = new Set<string>();
@@ -547,7 +578,6 @@ export class StationLabels {
       const unbound = this.unboundIds();
       for (const b of named) for (const id of members.get(b.id) ?? []) if (!unbound.has(id)) out.add(id);
     }
-    const hide = (l: Label) => { if (l.hidden !== true) l.el.style.visibility = "hidden"; l.hidden = true; };
     for (const l of this.bldLabels) {
       if (!l.w) { l.w = l.el.offsetWidth; l.h = l.el.offsetHeight; }
       const [sx, sy] = this.overlay.toScreen(l.x, l.y);
@@ -577,12 +607,10 @@ export class StationLabels {
         y = below ? y1 + 4 : sy - l.h / 2;
       }
       const off = !Number.isFinite(sx + sy) || x + l.w < -margin || x > W + margin || y + l.h < -margin || y > H + margin;
-      if (off) { hide(l); continue; }
+      if (off) { hideLabel(l); continue; }
       placed.add([x - padX, y - padY, x + l.w + padX, y + l.h + padY]);
-      if (l.hidden !== false) l.el.style.visibility = "";
-      l.hidden = false;
-      const rx = Math.round(x), ry = Math.round(y), transform = `translate(${rx}px, ${ry}px)`;
-      if (l.transform !== transform) l.el.style.transform = l.transform = transform;
+      const rx = Math.round(x), ry = Math.round(y);
+      showAt(l, rx, ry);
       this.shownLabels.push(l);
       l.ox = rx - sx;
       l.oy = ry - sy;
@@ -613,14 +641,7 @@ export class StationLabels {
     for (let i = 0; i < this.shownLabels.length; i++) {
       const l = this.shownLabels[i];
       this.overlay.toScreenInto(l.x, l.y, p);
-      // gone behind the globe: hidden until the next full placement (a NaN transform would leave it in place, T-1777)
-      const gone = Number.isNaN(p[0]);
-      if (l.hidden !== gone) l.el.style.visibility = gone ? "hidden" : "";
-      l.hidden = gone;
-      if (gone) continue;
-      const rx = Math.round(p[0] + l.ox!), ry = Math.round(p[1] + l.oy!);
-      const transform = `translate(${rx}px, ${ry}px)`;
-      if (l.transform !== transform) l.el.style.transform = l.transform = transform;
+      showAt(l, Math.round(p[0] + l.ox!), Math.round(p[1] + l.oy!));
     }
   }
 }

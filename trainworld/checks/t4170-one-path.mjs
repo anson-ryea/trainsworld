@@ -77,7 +77,11 @@ try {
     const byNum = new Map(w.save.stations.map((s) => [s.num, s]));
     const mid = stops.slice(1, -1).map((n) => byNum.get(n)).filter((s) => s?.built);
     const nd = (s) => w.nodes.get(s.num);
-    return { line: line.num, fast: !!w.lineStats[line.id]?.fast, del: mid[Math.floor(mid.length / 2)]?.num, plat: mid[1]?.num, platLen: mid[1] ? nd(mid[1]).platform : 0, name: mid[1]?.name, at: [nd(mid[0]).lng, nd(mid[0]).lat] };
+    const stopSet = new Set(stops);
+    const longEdge = w.edges.filter((e) => e.built && !e.kind && e.lengthM >= 400 && (stopSet.has(e.a) || stopSet.has(e.b))).sort((a, b) => a.lengthM - b.lengthM)[0]
+      ?? w.edges.filter((e) => e.built && !e.kind && e.lengthM >= 400).sort((a, b) => a.lengthM - b.lengthM)[0];
+    const at = longEdge ? [(w.nodes.get(longEdge.a).lng + w.nodes.get(longEdge.b).lng) / 2, (w.nodes.get(longEdge.a).lat + w.nodes.get(longEdge.b).lat) / 2] : [nd(mid[0]).lng, nd(mid[0]).lat];
+    return { line: line.num, fast: !!w.lineStats[line.id]?.fast, del: mid[Math.floor(mid.length / 2)]?.num, plat: mid[1]?.num, platLen: mid[1] ? nd(mid[1]).platform : 0, name: mid[1]?.name, at };
   });
   console.log('site', JSON.stringify(site));
   /** `at` a quarter of the way in from the left, clear of the panels and the loading card */
@@ -85,11 +89,13 @@ try {
   await look(site.at);
   await page.waitForTimeout(1500);
   await settle('the save loaded');
+  const dlg = page.locator('dialog.confirmation[open]');
+  if (await dlg.count()) await dlg.locator('button').first().click();
 
   // 1. a station with the station tool, on built track near the centre (its ghost's box drawn at the click)
   const spot = await page.evaluate(() => {
-    const tw = window.tw, n = tw.renderer.net, w = tw.world.value, built = new Set(w.edges.filter((e) => e.built && !e.crossover).map((e) => e.id));
-    const W = tw.map.getCanvas().clientWidth, H = tw.map.getCanvas().clientHeight;
+    const tw = window.tw, n = tw.renderer.net, w = tw.world.value, built = new Set(w.edges.filter((e) => e.built).map((e) => e.id));
+    const canvas = tw.map.getCanvas(), cr = canvas.getBoundingClientRect(), W = canvas.clientWidth, H = canvas.clientHeight;
     let best = null;
     for (const [edge, pts] of n.edgePts) {
       if (!built.has(edge)) continue;
@@ -97,9 +103,10 @@ try {
       if (!e || e.lengthM < 400) continue;
       const k = 3 * Math.floor(pts.length / 6);
       const [x, y] = tw.overlay.toScreen(pts[k], pts[k + 1]);
-      // (left of the panels and the loading card)
-      if (x < 250 || x > W / 2 - 50 || y < 200 || y > H - 200) continue;
-      const d = Math.hypot(x - W / 2, y - H / 2);
+      // clear of the panels, tool bars, and the loading card
+      if (x < 100 || x > W - 100 || y < 200 || y > H - 200) continue;
+      if (document.elementFromPoint(cr.left + x, cr.top + y) !== canvas) continue;
+      const d = Math.hypot(x - W * 0.25, y - H / 2);
       if (!best || d < best.d) best = { d, x, y, edge };
     }
     return best;
@@ -235,7 +242,7 @@ try {
     const { wm, pm } = window.t4170, w = wm.world.peek(), p0 = w.nodes.get(site.plat).platform, l = w.save.lines.find((x) => x.num === site.line);
     const a = wm.edit({ op: 'stationProps', node: site.plat, platform: 5000, name: site.name });
     const b = wm.edit({ op: 'stationProps', node: site.plat, platform: p0, name: site.name });
-    const t = wm.trainsShown(l.id);
+    const t = wm.rowTrainsShown(l.id);
     const c = pm.ahead({ hideStations: [site.plat] }).send(() => wm.edit({ op: 'setTrainCount', line: site.line, trains: [t[0] + 1, t[1], t[2]] }));
     const r = await Promise.all([a, b, c]);
     return r.map((x) => x.ok);
@@ -249,7 +256,7 @@ try {
     const r = await page.evaluate(async ([what, far, site]) => {
       const { wm, pm } = window.t4170, c = window.tw.client, R = window.tw.renderer, map = window.tw.map, w = wm.world.peek();
       const l = w.save.lines.find((x) => x.num === site.line);
-      const t = wm.trainsShown(l.id);
+      const t = wm.rowTrainsShown(l.id);
       const e = await wm.edit(what === 'a train count' ? { op: 'setTrainCount', line: site.line, trains: [t[0] + 1, t[1], t[2]] } : { op: 'removeLine', line: site.line });
       const idle = async (rows) => { const t0 = performance.now(); while (!window.t4170.settled(rows) && performance.now() - t0 < 60000) await new Promise((r) => setTimeout(r, 50)); await new Promise((r) => setTimeout(r, 1500)); };
       await idle(what === 'a train count');
@@ -282,11 +289,12 @@ try {
     const recv = c.receive.bind(c);
     /** messages held but those `pass` lets through, until the returned release */
     const holdAll = (pass) => { const q = []; c.receive = (m) => (pass?.(m) ? recv(m) : void q.push(m)); return () => { c.receive = recv; for (const m of q) recv(m); }; };
-    /** blueprint track no line runs on: an express pair beside built double track */
+    /** blueprint track no line runs on: a new piece routed out from a built node (addTrack changes built edges in place, so it makes no new edge) */
     const blueprint = async () => {
       const w = wm.world.peek(), had = new Set(w.edges.map((e) => e.id));
-      for (const e of w.edges.filter((e) => e.built && !e.crossover && e.tracks === 2 && !e.kind).slice(0, 40)) {
-        const a = await wm.edit({ op: 'doubleUp', edge: e.id }, true);
+      const nodes = [...(w.nodes?.values?.() ?? w.nodes ?? [])].filter((n) => w.edges.some((e) => e.built && (e.a === n.id || e.b === n.id))).slice(0, 12);
+      for (const n of nodes) for (const [dx, dy] of [[500, 0], [-500, 0], [0, 500], [0, -500]]) {
+        const a = await wm.edit({ op: 'route', from: { kind: 'node', node: n.id }, to: { kind: 'free', x: n.x + dx, y: n.y + dy, level: 0 }, pis: [], tracks: 2 }, true);
         if (!a.ok) continue;
         await idle();
         const now = wm.world.peek().edges.filter((x) => !had.has(x.id) && !x.built).map((x) => x.id);
@@ -375,9 +383,19 @@ try {
       else if (!near(tPick, 0) && !near(tPick, ap.charge)) bad('Construct of a pick took ' + tPick + ' at its click and charged ' + ap.charge);
       await idle();
       // all of it, quoted first as the Build tab does: at its click the cash takes exactly the charge
-      const rest = wm.world.peek().edges.filter((e) => !e.built && !e.off);
+      let rest = wm.world.peek().edges.filter((e) => !e.built && !e.off);
+      if (!rest.length) { await blueprint(); rest = wm.world.peek().edges.filter((e) => !e.built && !e.off); }
       if (rest.length) {
-        await qm.blueprintQuote(wm.world.peek().version, true);
+        const deadline = performance.now() + 20000;
+        do {
+          await qm.blueprintQuote(wm.world.peek().version, true);
+          if (qm.blueprintTotalNow(wm.world.peek().version) !== undefined) break;
+          if (performance.now() >= deadline) {
+            bad('Construct all had no final blueprint quote after 20 s');
+            return out;
+          }
+          await new Promise(requestAnimationFrame);
+        } while (true);
         const c2 = cash();
         const pa = wm.edit({ op: 'constructAll' });
         const tAll = c2 - pm.cashShown(c2);
@@ -439,7 +457,7 @@ try {
     // Rebuild as the select bar sends it: what the quote refuses is not drawn, what it changes is charged as quoted
     {
       const w = wm.world.peek(), lineEdges = new Set(w.save.lines.find((l) => l.num === site.line)?.path?.map((p) => p >> 1) ?? []);
-      const pick = w.edges.filter((e) => e.built && !e.crossover && (lineEdges.size ? lineEdges.has(e.id) : true)).slice(0, 4).map((e) => e.id);
+      const pick = w.edges.filter((e) => e.built && (lineEdges.size ? lineEdges.has(e.id) : true)).slice(0, 4).map((e) => e.id);
       for (const ch of [{ level: 1, kind: null, tracks: null }, { level: null, kind: null, tracks: 1 }]) {
         const q = await rb.fetchRebuildQuote({ edges: pick, stations: [] }, ch);
         if (!q) continue;

@@ -6,7 +6,7 @@
 //    layer); dragging a node with track on both sides shows none.
 // Screenshot of the tangent while dragging: artifacts/trainworld/linecolour/tangent-drag.png.
 import { mkdir } from 'node:fs/promises';
-import { launchChrome, GL, ARTIFACTS } from './lib.mjs';
+import { GAME_NAVIGATION, launchChrome, GL, ARTIFACTS } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6160/';
 const OUT = `${ARTIFACTS}linecolour/`;
@@ -20,7 +20,7 @@ const report = (ok, what, detail = '') => {
 try {
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log('pageerror', e.message));
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.tools, undefined, { timeout: 180000 });
   await page.waitForTimeout(2000);
 
@@ -39,7 +39,7 @@ try {
   const made = await page.evaluate(async () => {
     const tw = window.tw, c = tw.client, a = tw.lngLatToPack(-73.968, 40.778);
     const pi = { x: a.x + 400, y: a.y }, b = { x: pi.x + 400 * Math.cos(Math.PI / 3), y: pi.y + 400 * Math.sin(Math.PI / 3) };
-    await c.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: 0 }, to: { kind: 'free', x: b.x, y: b.y, level: 0 }, pis: [{ x: pi.x, y: pi.y, level: 0 }], single: false });
+    await c.edit({ op: 'route', from: { kind: 'free', x: a.x, y: a.y, level: 0 }, to: { kind: 'free', x: b.x, y: b.y, level: 0 }, pis: [{ x: pi.x, y: pi.y, level: 0 }], tracks: 2 });
     const e = tw.world.value.edges.at(-1);
     return { a: e.a, b: e.b };
   });

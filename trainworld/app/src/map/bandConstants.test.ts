@@ -1,0 +1,266 @@
+// T-5398: lines side by side on shared track tile their ribbon on every kind of track. Run with: npx vite-node src/map/bandConstants.test.ts
+import { bandGapPx, BAND_SHARE, bandShiftAt, bandWidth, copyBands, newBand, ribbonPull, sampleOnStroke, slotShift, strokeRange, strokeWalk, writeBandEnd } from "./bandConstants";
+import { BAND_END, acrossAt, bandDiffers, joinBand, writeAcross, BAND_STRIDE, BEND_ROW, KNOT, widthRamp, bandAt, bendWriter, knotBand, profileWithBends, sameBands, writeTrackTangent } from "./bandConstants";
+import { runBreak, significance, simplified } from "./strokeLod";
+import { kAtY } from "./geo";
+import { STROKE_VS, TRAM_WIDTH } from "./rendererShaders";
+import { LINE_K, lineRampPx, TRACK_K } from "./strokeWidth";
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(msg);
+}
+// (rendererParts' imports read the page's address when loaded)
+(globalThis as Record<string, unknown>).location ??= { search: "" };
+const { HSR_WIDTH } = await import("./rendererParts");
+const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+
+{
+  const b = newBand(2), merged = newBand(1), seg = Float32Array.of(0, 0, 1, 1);
+  writeAcross(b, 0, 0, 0);
+  writeAcross(b, 0, 1, -0.3);
+  writeAcross(b, 1, 0, -0.3);
+  writeAcross(b, 1, 1, -Math.PI / 2);
+  assert(b[2 * BAND_END] !== 0 && near(acrossAt(b, 0, 0, seg).x, 1), "zero angle survives");
+  assert(!bandDiffers(b, 0, 1) && !sameBands(b, 0, b, 1, 1), "only redraw depends on the axes");
+  joinBand(merged, 0, b, 0, 1);
+  assert(near(acrossAt(merged, 0, 0, seg).x, 1) && acrossAt(merged, 0, 1, seg).y < -0.99999, "merged stroke keeps outer axes");
+}
+
+// Execute the shader's own loop. JS needs GLSL's integer division and texture addressing.
+const body = /vec3 bandEnd\([^{]+\{([\s\S]*?)\n\}/.exec(STROKE_VS)?.[1];
+assert(body?.includes("texelFetch"), "missing stroke bend lookup");
+const shaderEnd = new Function("env", "with (env) {\n" + body!
+  .replace(/\b(int|float|vec2|vec3) (?=\w+ =)/g, "let ")
+  .replace(/base\.w \/ (\d+)/, "Math.trunc(base.w / $1)") + "\n}") as (env: object) => { x: number; y: number; z: number };
+function shaderBand(b: Int16Array, side: number, bends: Float32Array, pitch: number) {
+  const block = (i: number) => ({ x: b[i], y: b[i + 1], z: b[i + 2], w: b[i + 3] });
+  const start = side * BAND_END;
+  return shaderEnd({
+    base: block(start), ref: block(start + 4), pitch, widthRamp, u_stroke_bends: bends, float: Number,
+    vec3: (x: number, y: number, z: number) => ({ x, y, z }),
+    ivec2: (x: number, y: number) => x + Math.trunc(y) * BEND_ROW,
+    texelFetch: (table: Float32Array, i: number) => ({ rg: { x: table[i * 2], y: table[i * 2 + 1] } }),
+  });
+}
+{
+  const head = new Float32Array(3 + 4 * KNOT);
+  head.set([1, 0, 4]);
+  const profile = profileWithBends(head, [
+    [],
+    [{ weight: 1, bends: [{ at: 12, delta: 1 }] }],
+    [{ weight: 1, bends: [{ at: -8, delta: 2 }, { at: 14, delta: -1 }, { at: 18, delta: 0.5 }] }],
+    Array.from({ length: 4 }, () => ({ weight: 0.25, bends: Array.from({ length: 31 }, (_, i) => ({ at: i + 11, delta: 1 })) })),
+  ]);
+  // The first contact has a nonzero high word and a negative low word. Its neighbour starts on the next row.
+  const table = new Array<number>(2 * 0x1ffff).fill(0);
+  const write = bendWriter(table, { profile, first: 3, count: 4, base: 0 });
+  const bands = newBand(3);
+  for (const [seg, lo, hi] of [[0, 0, 1], [1, 1.25, 2], [2, 2.5, 3]]) {
+    writeBandEnd(bands, seg, 0, 1.2, 0.1, -2, write, lo);
+    writeBandEnd(bands, seg, 1, -0.4, 0.2, 3, write, hi);
+  }
+  const bends = Float32Array.from(table);
+  assert(bends.length === 2 * (0x1ffff + 1 + 3 + 124), "each knot's bends stored once");
+  for (const [seg, lo, hi] of [[0, 0, 1], [1, 1.25, 2], [2, 2.5, 3]]) {
+    const b = bands.subarray(seg * BAND_STRIDE);
+    for (const pitch of [0, 5, 10, 12, 16, 50]) {
+      const ends = [lo, hi].map((place, side) => {
+        const gl = shaderBand(b, side, bends, pitch), fixed = bandAt(b, 0, side);
+        const k = Math.floor(place), t = Math.round((place - k) * 32767) / 32767;
+        const a = knotBand(profile, 3 + k * KNOT, pitch || undefined);
+        const z = t ? knotBand(profile, 3 + (k + 1) * KNOT, pitch || undefined) : a;
+        assert(near(gl.x, fixed.slot + a.slot + t * (z.slot - a.slot)) && near(gl.y, fixed.metres + a.metres + t * (z.metres - a.metres)) && near(gl.z, fixed.widthLoss), "shader differs from profile at knot " + place + " pitch " + pitch);
+        return gl;
+      });
+      for (const t of [0, 0.375, 1]) {
+        const v = bandAt(b, 0, t, bends, pitch);
+        const mix = (key: "x" | "y" | "z") => ends[0][key] * (1 - t) + ends[1][key] * t;
+        assert(near(v.slot, mix("x")) && near(v.metres, mix("y")) && near(v.widthLoss, mix("z")), "CPU and shader disagree at pitch " + pitch);
+        if (pitch === 10) {
+          const fixed = bandAt(b, 0, t);
+          assert(v.slot === fixed.slot && v.metres === fixed.metres && v.widthLoss === fixed.widthLoss, "no bends active at the reference pitch");
+        }
+      }
+    }
+  }
+
+  const band = newBand(2);
+  for (const i of [0, 1]) for (const side of [0, 1] as const)
+    writeBandEnd(band, i, side, 0, 0, 0, write, 1.25 + (i + side) / 4);
+  const s = { count: 2, band, bends, seg: Float32Array.of(0, 0, 1, 0, 1, 0, 2, 0), colour: new Uint32Array(2), edge: new Uint32Array(2),
+    stretch: new Float32Array(2), level: new Float32Array(2), flags: new Float32Array(2), dist: new Float32Array(2) };
+  assert(!sameBands(band, 0, band, 1, 1, bends, bends), "cache equality must see changed weights");
+  assert(!runBreak(s, 1), "linear weights inside a knot pair do not break a run");
+  const sig = new Float32Array(2);
+  significance(s, null, sig);
+  const merged = simplified(s, sig, 1, null).strokes;
+  assert(merged.count === 1 && merged.bends === bends, "LOD shares the table and merges a straight run");
+  for (const side of [0, 1]) assert(near(bandAt(merged.band!, 0, side, bends, 16).slot, bandAt(band, side, side, bends, 16).slot), "LOD keeps the outer weights");
+  writeBandEnd(band, 1, 1, 0, 0, 0, write, 2.25);
+  assert(runBreak(s, 1), "a different knot pair breaks the run");
+
+  const track = newBand(1);
+  writeTrackTangent(track, 0, 0, -0.6, 0.8);
+  writeTrackTangent(track, 0, 1, 0.8, 0.6);
+  for (const [i, x, y] of [[0, -0.6, 0.8], [BAND_END, 0.8, 0.6]]) {
+    assert(Math.abs(track[i] / 32767 - x) < 1 / 32767 && Math.abs(track[i + 1] / 32767 - y) < 1 / 32767 && track[i + 3] === 0, "Direction tangent in the first two components, no bends");
+  }
+}
+
+// every width a line's stroke takes alone, as STROKE_VS multiplies them (tram, track and line, blueprint's middle eased
+// to all of it, high speed)
+const kinds: number[] = [];
+for (const tw of [1, TRAM_WIDTH]) for (const tk of [TRACK_K, LINE_K, 1]) for (const [, h] of [[0, 1] as const, ...HSR_WIDTH]) kinds.push(tw * tk * h);
+const full = 1 - BAND_SHARE;
+let cases = 0;
+for (const kind of kinds) {
+  assert(near(bandWidth(kind, 0), kind), `a line alone keeps its own width ${kind}`);
+  for (let n = 1; n <= 12; n++) {
+    let left = slotShift(n, 0) + bandWidth(kind, full) / 2;
+    assert(near(left, (n * BAND_SHARE) / 2), `the ribbon of ${n} is centred and ${n} slots wide (kind ${kind})`);
+    for (let s = 0; s < n; s++) {
+      const mid = slotShift(n, s), half = bandWidth(kind, full) / 2;
+      assert(near(mid + half, left), `slot ${s} of ${n} touches the band left of it, no gap or overlap (kind ${kind})`);
+      left = mid - half;
+      cases++;
+    }
+    assert(near(left, -(n * BAND_SHARE) / 2), `the ribbon of ${n} ends at its right edge (kind ${kind})`);
+    if (n >= 2 && kind <= LINE_K) assert(n * BAND_SHARE >= kind, `a ribbon of ${n} covers its own bare track (kind ${kind})`);
+  }
+  // easing into a ribbon, a line's width stays between its own and its band's
+  for (let i = 0; i <= 20; i++) {
+    const w = bandWidth(kind, (full * i) / 20);
+    assert(Math.min(kind, BAND_SHARE) - 1e-9 <= w && w <= Math.max(kind, BAND_SHARE) + 1e-9, `easing in stays between alone and band (kind ${kind})`);
+  }
+}
+// T-6147: a ribbon's metres to its middle are drawn as they are at every zoom (no cap: T-2141 reversed)
+const W = 10;
+for (const m of [-60, -0.2, 0, 0.2, 5, 60]) assert(ribbonPull(m, W) === m, `${m} px to the middle is drawn as it is`);
+assert(ribbonPull(5, 0) === 0 && ribbonPull(5, -0) === 0, "no band, no pull");
+
+// T-2141: a line's stroke, its one-way chevrons, its picking and its trains (JS and shader) are drawn at one offset at
+// every zoom, track kind and bandOn. Each written as its reader computes it: a stroke's and chevron's points lie on
+// their track `off` with metres from there (`bandPoints`); picking takes bandOn inside both numbers (`topSeg`); a
+// train samples on a spread rail measure from that rail too.
+const stroke = (slot: number, M: number, off: number, pxm: number, w: number, on: number) => off * pxm + (on > 0 ? on * (w * slot + ribbonPull((M - off) * pxm, w)) : 0);
+const pick = (slot: number, M: number, off: number, pxm: number, w: number, on: number) => off * pxm + slot * on * w + ribbonPull((M - off) * on * pxm, on * w);
+const trainJs = (slot: number, M: number, off: number, pxm: number, w: number, on: number) => off * pxm + bandShiftAt(slot, M - off, (on * w) / pxm, on) * pxm;
+const trainGl = (slot: number, M: number, off: number, pxm: number, w: number, on: number) => off * pxm + slot * on * w + ribbonPull((M - off) * on * pxm, on * w);
+// plain single/double track, a double drawn track by track, 4- and 6-track bundles (m left of the piece's centre line)
+const bundles = [[0], [-2, 2], [-6, -2, 2, 6], [-10, -6, -2, 2, 6, 10]];
+let checked = 0;
+for (const offs of bundles) {
+  for (const off of offs) {
+    for (let z = 12; z <= 22; z += 0.5) {
+      const pxm = 1.5 * 2 ** (z - 16);
+      for (const w of [2, 4.3, 8.58, 14]) {
+        for (const on of [0, 0.25, 0.7, 1]) {
+          for (const M of [-50, -25, -off, 0, 3, 25, 50]) {
+            for (const slot of [-1.2, -0.4, 0, 0.4, 1.2]) {
+              const s = stroke(slot, M, off, pxm, w, on), all = [pick, trainJs, trainGl].map((f) => f(slot, M, off, pxm, w, on));
+              const what = `${offs.length} tracks, track ${off} m, z${z}, line ${w} px, bandOn ${on}, ${M} m to the middle, slot ${slot}`;
+              assert(Number.isFinite(s), `drawn somewhere (${what})`);
+              for (const v of all) assert(Math.abs(v - s) <= 1e-9 * Math.max(1, Math.abs(s)), `stroke ${s}, its trains and picking ${all} alike (${what})`);
+              if (on === 1) assert(Math.abs(s - (M * pxm + slot * w)) <= 1e-9 * Math.max(1, Math.abs(s)), `at its slot from the ribbon's middle (${what})`);
+              if (on === 0) assert(s === off * pxm, `bands off: on its own track (${what})`);
+              checked++;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// T-5464: in the Traffic view a ribbon's slots are its lines' riders' widths side by side (trafficBands.ts placesOf), and
+// each line's colour fills its slot less the casing's pixel (BAND_GAP_PX) whatever its track (tram, rail, high speed):
+// no bare track down the middle of thin tram bands, no high-speed band over its neighbours. Read from STROKE_VS's own
+// `lineK`, the kind it passes `bandWidth`.
+const kFrom = STROKE_VS.indexOf("  bool trafficLine"), kTo = STROKE_VS.indexOf("\n", STROKE_VS.indexOf("  float lineK ="));
+assert(kFrom > 0 && kTo > kFrom && STROKE_VS.includes("bandWidth(lineK, bandOut)"), "STROKE_VS no longer sizes a line's band by lineK");
+const lineKOf = new Function("env", `with (env) {\n${STROKE_VS.slice(kFrom, kTo).replace(/^\s*(bool|float)\s+/gm, "let ")}\nreturn lineK;\n}`) as (env: object) => number;
+for (const [tram, hsr] of [[false, false], [true, false], [false, true]]) {
+  // (no `lfd` here: a built line's scale never reads its piece's track count, T-6066)
+  const env = (traffic: number) => ({ mix: (a: number, b: number, t: number) => a + (b - a) * t, u_kind: 1, u_band_traffic: traffic, tram, hsr, turnback: false, tw: tram ? TRAM_WIDTH : 1, bpShape: false, u_lanes: { z: 0 }, u_hsr: { x: HSR_WIDTH[0][1] } });
+  assert(lineKOf(env(1)) === 1, `a Traffic view line is its riders' width (tram ${tram}, high speed ${hsr})`);
+  assert(lineKOf(env(0)) !== 1, `the Line view keeps its track kind's width (tram ${tram}, high speed ${hsr})`);
+}
+// T-6164: two bands side by side carry about one lone line's ink at every zoom
+for (let z = 9.5; z <= 16; z += 0.5) {
+  const W = lineRampPx(z, 1, 1), slot = BAND_SHARE * W, ink = (2 * Math.max(1, slot - bandGapPx(slot))) / (LINE_K * W);
+  assert(ink >= 0.9 && ink <= 1.15, `two bands weigh a lone line's width at zoom ${z} (${ink.toFixed(2)})`);
+}
+const riders = [0.15, 0.2, 0.25, 0.4, 0.6, 0.9, 1.3, 2.0];
+let traffic = 0;
+for (const W of [2, 4.3, 8.58, 14]) {
+  for (let n = 2; n <= 6; n++) {
+    for (let r = 0; r < riders.length; r++) {
+      const ws = Array.from({ length: n }, (_, s) => riders[(r + s * 3) % riders.length]);
+      const total = ws.reduce((a, b) => a + b, 0);
+      // the shader's colour: wmul x bandWidth(lineK = 1, 0) line widths (bandOut is 0 in the Traffic view), a pixel less
+      // in a ribbon, never under a pixel; centred on its slot (`a_wmul.yz`), the pull alike for every line on one track
+      const pull = ribbonPull(3, W);
+      let left = (total / 2) * W + pull, prevRight = NaN;
+      for (let s = 0; s < n; s++) {
+        const slotPx = ws[s] * W, mid = left - slotPx / 2;
+        const colour = Math.max(1, slotPx * bandWidth(1, 0) - bandGapPx(BAND_SHARE * W));
+        const a = mid + colour / 2, b = mid - colour / 2;
+        const what = `line ${W} px, slot ${s} of ${n} at ${ws[s]} riders' width`;
+        // a band under two pixels is a pixel wide: it spills at most half of what it lacks each side
+        const spill = Math.max(0, (1 - slotPx) / 2) + 1e-9;
+        assert(a <= left + spill && b >= left - slotPx - spill, `colour within its slot (${what})`);
+        if (s > 0) assert(prevRight - a <= bandGapPx(BAND_SHARE * W) + 1e-9, `at most the casing's gap between bands, no bare track (${what})`);
+        prevRight = b;
+        left -= slotPx;
+        traffic++;
+      }
+      assert(near(left, -(total / 2) * W + pull), `the ribbon's slots fill it exactly (line ${W} px, ${n} lines)`);
+    }
+  }
+}
+// T-6076: a train sample's band is its stroke's: a stroke drawn 3 m left of the centre line a to b (two segments, then
+// a stroke of another line), 0.4 line widths shifted with 5 m to its ribbon's middle; samples on the centre line take
+// both, the metres from the centre line, as they are going a to b and turned round going b to a
+const k0 = kAtY(0), sy = -3 * k0, band = bandOf(3, 0.4, 5);
+const L = { seg: Float32Array.of(0, sy, 100, sy, 100, sy, 200, sy, 200, sy, 300, sy), edge: Uint32Array.of(7, 7, 7), colour: Uint32Array.of(1, 1, 2), band, count: 3 };
+for (const back of [false, true]) {
+  const xs = [10, 60, 110, 160, 199], xy = Float32Array.from((back ? [...xs].reverse() : xs).flatMap((x) => [x, 0])), out = new Float32Array(xs.length * 2), w = strokeWalk();
+  for (let q = 0; q < xs.length; q++) sampleOnStroke(L, w, 0, xy, q, 0, xs.length, null, out, q * 2);
+  const sg = back ? -1 : 1;
+  for (let q = 0; q < xs.length; q++) assert(Math.abs(out[q * 2] - sg * 0.4) < 1e-3 && Math.abs(out[q * 2 + 1] - sg * 8) < 1e-2, `sample ${q} ${back ? "b to a" : "a to b"} on its stroke: ${out[q * 2]}, ${out[q * 2 + 1]} m`);
+  assert(w.lo === 0 && w.hi === 2, "the stroke ends where the next line's begins");
+}
+/** a band of `n` segments, `v` line widths shifted with `m` m to the ribbon's middle */
+function bandOf(n: number, v: number, m: number) {
+  const b = newBand(n);
+  for (let s = 0; s < n; s++) {
+    writeBandEnd(b, s, 0, v, 0, m);
+    writeBandEnd(b, s, 1, v, 0, m);
+  }
+  return b;
+}
+// a tram loop: a stroke 3 m outside a 100 m circle round 270 degrees, a to b, and a return run coming onto it at b, which
+// the stroke's first segment points away from
+{
+  const R = 100 * k0, N = 270, ang = (i: number) => (i / N) * 1.5 * Math.PI, seg: number[] = [];
+  for (let i = 0; i < N; i++) seg.push((R + 3 * k0) * Math.cos(ang(i)), (R + 3 * k0) * Math.sin(ang(i)), (R + 3 * k0) * Math.cos(ang(i + 1)), (R + 3 * k0) * Math.sin(ang(i + 1)));
+  const loop = { seg: Float32Array.from(seg), edge: new Uint32Array(N).fill(3), band: bandOf(N, 0.4, 5), count: N };
+  // (left of a to b, anticlockwise with y south, is outward)
+  const ts = [1.45, 1.2, 0.9, 0.6, 0.3, 0.05].map((f) => f * Math.PI), xy = Float32Array.from(ts.flatMap((t) => [R * Math.cos(t), R * Math.sin(t)]));
+  const out = new Float32Array(ts.length * 2), w = strokeWalk();
+  for (let q = 0; q < ts.length; q++) sampleOnStroke(loop, w, 0, xy, q, 0, ts.length, null, out, q * 2);
+  for (let q = 0; q < ts.length; q++) assert(Math.abs(out[q * 2] + 0.4) < 1e-3 && Math.abs(out[q * 2 + 1] + 8) < 0.05, `return sample ${q} round a loop on its stroke: ${out[q * 2]}, ${out[q * 2 + 1]} m`);
+}
+// a line's forward row a to b and its return row b to a drawn on from it, one piece and stretch (a terminal): two strokes,
+// and a return sample reads its own
+{
+  const seg = Float32Array.of(0, 0, 100, 0, 100, 0, 200, 0, 200, 0, 100, 0, 100, 0, 0, 0), band = bandOf(4, 0.4, 0);
+  copyBands(band, 2, bandOf(2, 1.2, 0), 0, 2);
+  const L2 = { seg, edge: new Uint32Array(4).fill(5), stretch: new Float32Array(4), band, count: 4 };
+  const [lo, hi] = strokeRange(L2, 2);
+  assert(lo === 2 && hi === 4, `the return row is a stroke of its own: [${lo}, ${hi})`);
+  const xy = Float32Array.of(190, 0, 150, 0, 60, 0), out = new Float32Array(6), w = strokeWalk();
+  for (let q = 0; q < 3; q++) sampleOnStroke(L2, w, 2, xy, q, 0, 3, null, out, q * 2);
+  for (let q = 0; q < 3; q++) assert(Math.abs(out[q * 2] - 1.2) < 1e-3, `return sample ${q} on the return row's stroke: ${out[q * 2]}`);
+}
+console.log(`ok: ${kinds.length} track kinds, ${cases} slots tile exactly; the ribbon's pull uncapped; ${checked} strokes, trains and picks alike; ${traffic} Traffic view bands fill their slots; trains read their stroke either way`);

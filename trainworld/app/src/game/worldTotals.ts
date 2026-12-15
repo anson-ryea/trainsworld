@@ -3,11 +3,12 @@
 // both read it, so they cannot disagree.
 
 import { signal } from "@preact/signals";
-import { cityDemandViews, type DemandView } from "./demand";
-import { hashView, type CityId } from "./cities";
+import { cityDemandViews } from "./demand";
+import { hashView, zoneCountry, type CityId } from "./cities";
+import { sumModes } from "./bareSplits";
 import { stationZone } from "./listScope";
-import { world } from "./world";
-import type { ModeSplit } from "./types";
+import { busStopsById, world } from "./world";
+import type { ModeSplit, WorldView } from "./types";
 import type { SplitRides } from "./splitTip";
 
 /** Below this map zoom (a country or a few regions on screen) the top bar names the world, not a city
@@ -17,19 +18,7 @@ export const WORLD_ZOOM = 7;
 /** The map is zoomed out past `WORLD_ZOOM`; set by map/zoneFocus.ts. */
 export const worldView = signal((() => { const v = hashView(); return !!v && v.zoom < WORLD_ZOOM; })());
 
-/** The mode split of the cities' trips added up, in rides a day: null until one has a view. `train`
- * of `rides` is also the train rides a day. */
-export function sumModes(views: Iterable<DemandView | undefined>): { split: ModeSplit; rides: SplitRides } | null {
-  let all = 0, train = 0, walk = 0, drive = 0, none = 0, seen = false;
-  for (const v of views) {
-    if (!v) continue;
-    const a = v.tripsPerDay;
-    seen = true;
-    all += a; train += v.railTripsPerDay; walk += a * v.split.walk / 100; drive += a * v.split.drive / 100; none += a * (v.split.none ?? 0) / 100;
-  }
-  if (!seen || all <= 0) return null;
-  return { split: { train: 100 * train / all, walk: 100 * walk / all, drive: 100 * drive / all, none: 100 * none / all }, rides: { all, train, walk, drive, none } };
-}
+export { sumModes } from "./bareSplits";
 
 /** T-1301: the world's rides a day by every mode the split counts (train, walking, driving, the
  * last holding buses and the rest), fixed, so the world's train share is of all of them: 8.2
@@ -55,15 +44,37 @@ export function smallPct(v: number): string {
   return v.toFixed(Math.min(6, 1 - Math.floor(Math.log10(v)))) + "%";
 }
 
-/** Every city with a built station, and how many stations it has. */
-export function builtCities(): Map<CityId, number> {
+/** T-4607: every city with a built stop of any kind (a station, or a bus stop, tram stop, ferry landing: whatever the
+ * world's stops hold), and how many built stations it has (0 where only bus stops stand). The one rule for "built":
+ * the Cities tab, the city panel, the top bar, the achievements and the realms all read it. */
+export function builtCitiesOf(w: WorldView | null | undefined): Map<CityId, number> {
   const built = new Map<CityId, number>();
-  for (const s of world.value?.save.stations ?? []) {
+  if (!w) return built;
+  for (const s of w.save.stations) {
     if (!s.built) continue;
     const z = stationZone(s);
     if (z) built.set(z, (built.get(z) ?? 0) + 1);
   }
+  for (const s of busStopsById(w).values()) {
+    if (!s.built) continue;
+    const z = stationZone(s);
+    if (z && !built.has(z)) built.set(z, 0);
+  }
   return built;
+}
+
+export const builtCities = () => builtCitiesOf(world.value);
+
+/** T-4631: the built cities by country (ISO code), in a place with no country left out. */
+export function builtCountries(): Map<string, CityId[]> {
+  const out = new Map<string, CityId[]>();
+  for (const id of builtCities().keys()) {
+    const cc = zoneCountry(id);
+    if (!cc) continue;
+    const list = out.get(cc);
+    if (list) list.push(id); else out.set(cc, [id]);
+  }
+  return out;
 }
 
 /** The world's figures for the top bar: the sums over `builtCities()` with the day's demand views

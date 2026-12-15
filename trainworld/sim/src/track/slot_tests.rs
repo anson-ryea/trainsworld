@@ -6,9 +6,19 @@ use super::net::Network;
 use super::params::*;
 use super::world::{Op, TrackWorld};
 
+/// `build(slots)`, the three-row one built once and loaded from its save for each caller: the build
+/// settles 14 lines several times, a load reads the settled rates back (`LRT1`) to the bit.
+pub(super) fn busy(slots: Option<[usize; 5]>) -> TrackWorld {
+    static THREE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    match slots {
+        None => TrackWorld::new(super::save::decode(THREE.get_or_init(|| super::save::encode(&build(None).net))).unwrap()),
+        Some(_) => build(slots),
+    }
+}
+
 /// A synthetic network with shared track, two of its lines switched to headways and one line's
 /// weekends at 70%, so the settle, the pacing, the spacing and the weekend settle all run.
-pub(super) fn busy(slots: Option<[usize; 5]>) -> TrackWorld {
+fn build(slots: Option<[usize; 5]>) -> TrackWorld {
     let mut net: Network = synth(400.0, 90, 14, 11);
     if let Some(p) = slots {
         // the lines were set under the three-row slots: each row's rate into its slots again
@@ -71,8 +81,9 @@ fn t3542_slots_no_period_uses_stay_as_made() {
 /// before, to the bit.
 #[test]
 fn t3542_five_slots_settle_as_three() {
-    let three = busy(None);
-    let five = busy(Some([0, 1, 2, 3, 4]));
+    // both built the same way (neither loaded), so only the slots differ
+    let three = build(None);
+    let five = build(Some([0, 1, 2, 3, 4]));
     assert!((0..5).all(|s| five.net.slot_worked(s)));
     let of = |w: &TrackWorld, l: usize, s: usize| {
         let ls = &w.svc.lines[l];
@@ -172,6 +183,10 @@ fn t3542_switch_up_copies_down_takes_most() {
     let mut w = busy(None);
     let ls = running(&w);
     let (count, auto) = (ls[3] as usize, ls[0] as usize);
+    // Leave room for the afternoon increase even where the joined row shares a busier midday.
+    let mut trains = w.net.line_trains[count].unwrap();
+    trains[0] = 2;
+    super::tests::set_counts(&mut w, count as u32, trains);
     let before = (w.net.trains_of(count).unwrap(), w.net.auto_of(auto).unwrap());
     let op = w.rows_ops(Some(count as u32), 5).unwrap();
     w.apply(op).unwrap();
@@ -183,7 +198,7 @@ fn t3542_switch_up_copies_down_takes_most() {
     assert_eq!((a[3], a[4]), (before.1[0], before.1[0]));
     // the afternoon busier, the midday's headway shorter
     let mut x = w.net.line_x[count];
-    x.trains[1] = t[0] + 3;
+    x.trains[1] = t[0] + 1;
     w.apply(Op::Extra { id: count as u32, x }).unwrap();
     let mut x = w.net.line_x[auto];
     x.auto[0] = a[0] / 2;

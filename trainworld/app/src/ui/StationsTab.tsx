@@ -10,17 +10,20 @@ import { complexes } from "../game/complexView";
 import { membersOf } from "../game/complexes";
 import { complexTitle, leadOf } from "../game/complexLead";
 import type { EditOp } from "../workers/protocol";
-import { listedLines, edit } from "../game/world";
+import { edit, stationsById } from "../game/world";
 import { display, selection, shownDayPhrase, stationSort, uiScale, type StationUseMode } from "../game/ui";
 import { listWorld, scopedLists } from "../game/listScope";
 import { accountVersion } from "../game/boarding";
-import { stationsToday, todayLoaded, useToday } from "../game/today";
+import { stationsToday, today, todayLoaded, useToday } from "../game/today";
 import { Chip, Icon, SortHead } from "./widgets";
+import { GroupPill } from "./GroupPill";
 import { locateStation } from "./locate";
-import { byNear, natural, Near, ScopeToggle } from "./listParts";
+import { byNear, ListFind, ListFindButton, nameHas, natural, Near, ScopeToggle, stationsFind, stationsFindOpen } from "./listParts";
+import { stationLineOrder, type StationLineOrder } from "./stationLines";
 import { byHand, handOrder, setHandOrder } from "../game/handOrder";
 import { t } from "../i18n";
-import { composing } from "./keys";
+import { composing } from "../game/keys";
+import { normalise } from "../game/nameMatch";
 
 /** how far a row is dragged before it counts as a drag, not a click (px) */
 const DRAG_PX = 6;
@@ -53,11 +56,34 @@ function StationToday({ ids }: { ids: string[] }) {
 const PLUS_W = 10;
 const fitters = new WeakMap<Element, () => void>();
 let chipsObserver: ResizeObserver | null = null;
-function watchSize(el: Element, f: () => void) {
-  chipsObserver ??= new ResizeObserver((es) => { for (const e of es) fitters.get(e.target)?.(); });
-  fitters.set(el, f);
-  chipsObserver.observe(el);
-  return () => { chipsObserver?.unobserve(el); fitters.delete(el); };
+/** Calls `f` once a frame while any of `els` changes size: a row narrowing, or a bullet drawn wider once
+ * its symbol is measured (plain text until then, game/bullet.ts `bulletTextSoon`), reshaped or renamed. */
+function watchSize(els: Element[], f: () => void) {
+  chipsObserver ??= new ResizeObserver((es) => { for (const g of new Set(es.map((e) => fitters.get(e.target)))) g?.(); });
+  for (const el of els) { fitters.set(el, f); chipsObserver.observe(el); }
+  return () => { for (const el of els) { chipsObserver?.unobserve(el); fitters.delete(el); } };
+}
+
+type StationBullet =
+  | { kind: "line"; line: LineInput }
+  | { kind: "group"; g: number; ls: LineInput[]; here: LineInput[] };
+
+function rowBullets(lines: readonly LineInput[], order: StationLineOrder, collapse: boolean): StationBullet[] {
+  if (!collapse) return lines.map((line) => ({ kind: "line", line }));
+  const out: StationBullet[] = [];
+  const seen = new Map<number, { kind: "group"; g: number; ls: LineInput[]; here: LineInput[] }>();
+  for (const l of lines) {
+    const g = order.topGroup(l);
+    if (!g) { out.push({ kind: "line", line: l }); continue; }
+    let b = seen.get(g);
+    if (!b) {
+      b = { kind: "group", g, ls: order.groups.get(g) ?? [l], here: [] };
+      seen.set(g, b);
+      out.push(b);
+    }
+    b.here.push(l);
+  }
+  return out;
 }
 
 /** T-521, T-530: a station row's bullets, laid out with the row's name (`.grow > span`, its sibling)
@@ -65,15 +91,16 @@ function watchSize(el: Element, f: () => void) {
  * whole name fits beside them; otherwise as many as fit beside the whole name, never fewer than 3,
  * and only then is the name cut. Bullets left out sit behind a "+" whose hover names their lines;
  * they stay in the box, clipped, so their widths can be measured. */
-function Chips({ lines, name }: { lines: LineInput[]; name: string }) {
+function Chips({ bullets, name }: { bullets: StationBullet[]; name: string }) {
   const ref = useRef<HTMLSpanElement>(null);
-  const [fit, setFit] = useState<{ shown: number; width: number }>({ shown: lines.length, width: -1 });
-  const key = lines.map((l) => l.id).join(",");
+  const [fit, setFit] = useState<{ shown: number; width: number }>({ shown: bullets.length, width: -1 });
+  const key = bullets.map((b) => (b.kind === "line" ? b.line.id : "g:" + b.g)).join(",");
   useLayoutEffect(() => {
     const el = ref.current, row = el?.parentElement;
     if (!el || !row) return;
+    const bullets = () => el.querySelectorAll<HTMLElement>(":scope > :is(.chip, .group-pill)");
     const measure = () => {
-      const chips = el.querySelectorAll<HTMLElement>(":scope > .chip");
+      const chips = bullets();
       const n = chips.length;
       const right = (i: number) => chips[i].offsetLeft + chips[i].offsetWidth;
       const cs = getComputedStyle(row);
@@ -94,14 +121,17 @@ function Chips({ lines, name }: { lines: LineInput[]; name: string }) {
       setFit((f) => (f.shown === shown && f.width === width ? f : { shown, width }));
     };
     measure();
-    return watchSize(row, measure);
+    return watchSize([row, ...bullets()], measure);
   }, [key, name]);
-  const shown = Math.min(fit.shown, lines.length);
+  const shown = Math.min(fit.shown, bullets.length);
   return (
     <span class="chips" ref={ref} style={{ width: fit.width >= 0 ? `${fit.width}px` : undefined }}>
-      {lines.map((l, i) => <Chip line={l} size="sm" gone={i >= shown} />)}
-      {shown < lines.length && <span class="chips-more" style={{ left: `${fit.width - PLUS_W}px` }}
-        data-tip={[...new Set(lines.slice(shown).map((l) => l.name))].join("\n")}>+</span>}
+      {bullets.map((b, i) => b.kind === "line"
+        ? <Chip key={b.line.id} line={b.line} size="sm" gone={i >= shown} />
+        : <GroupPill key={"g:" + b.g} ls={b.ls} g={b.g} gone={i >= shown} tip={b.here.map((l) => l.name).join("\n")}
+            onClick={(e) => { e.stopPropagation(); selection.value = { kind: "group", group: b.g }; }} />)}
+      {shown < bullets.length && <span class="chips-more" style={{ left: `${fit.width - PLUS_W}px` }}
+        data-tip={[...new Set(bullets.slice(shown).flatMap((b) => (b.kind === "line" ? [b.line.name] : b.here.map((l) => l.name))))].join("\n")}>+</span>}
     </span>
   );
 }
@@ -141,7 +171,7 @@ interface StationRow {
 
 /** The Stations tab's rows: one per complex with a member in `stations` (T-530, Anita: Times Sq's
  * platforms were rows of one bullet each), its lines and numbers over the whole complex. */
-function stationRows(stations: readonly StationInput[], all: readonly StationInput[], lines: readonly LineInput[], dist: Map<string, number>, apart = false): StationRow[] {
+function stationRows(stations: readonly StationInput[], all: readonly StationInput[], lines: readonly LineInput[], dist: Map<string, number>, apart = false, sortLines: (ls: readonly LineInput[]) => LineInput[] = (ls) => [...ls]): StationRow[] {
   const cx = complexes.value;
   const byId = new Map(all.map((s) => [s.id, s]));
   const lineIdx = new Map<string, number[]>();
@@ -166,7 +196,7 @@ function stationRows(stations: readonly StationInput[], all: readonly StationInp
       if (dm !== undefined && (d === undefined || dm < d)) d = dm;
     }
     const lead = present.length ? leadOf(present, (id) => lineIdx.get(id)?.length ?? 0) : s;
-    rows.push({ lead, name: apart ? lead.name : complexTitle(lead), apart, members, lines: [...at].sort((a, b) => a - b).map((i) => lines[i]), built, dist: d });
+    rows.push({ lead, name: apart ? lead.name : complexTitle(lead), apart, members, lines: sortLines([...at].map((i) => lines[i])), built, dist: d });
   }
   return rows;
 }
@@ -178,6 +208,8 @@ function rowName(r: StationRow, name: string): EditOp {
 
 /** T-2788: list each station of a complex on its own row (off: one row per complex) */
 const apart = signal(false);
+/** T-4411: collapse each top-level line group's lines at a station into the group's one bullet */
+const collapseGroups = signal(false);
 
 export function StationsTab() {
   useToday(); // T-293
@@ -195,7 +227,7 @@ export function StationsTab() {
   const hand = handOrder.value.stations;
   const key = hand.length ? null : stationSort.value.key, dir = stationSort.value.dir;
   const d = display.value;
-  const sc = scopedLists(w.save.stations, listedLines(w), (k, id) => k === "station" && sel?.kind === "station" && sel.station === id);
+  const sc = scopedLists(w.save.stations, w.save.lines, (k, id) => k === "station" && sel?.kind === "station" && sel.station === id);
   // re-sorted each game hour (the past 24 hours), or as the split for the map's mode arrives
   const riders = (r: StationRow) => untracked(() => stationRiders(r.members, d.stationUse)) ?? 0;
   const split = d.stationUse === "origins" || d.stationUse === "transfers";
@@ -205,13 +237,21 @@ export function StationsTab() {
       : key === "near" ? byNear(a.dist, b.dist, dir) : 0)
     || natural(a.name, b.name) * (key === "name" ? dir : 1);
   const inOrder = (rows: StationRow[]) => (hand.length ? byHand(rows.sort(order), (r) => r.members, hand) : rows.sort(order));
-  const st = inOrder(stationRows(sc.stations, w.save.stations, listedLines(w), sc.stationDist, apart.value));
+  const tod = today.value;
+  const lineOrder = stationLineOrder(w, sc.lineDist);
+  const sortRowLines = (ls: readonly LineInput[]) => lineOrder.sortLines(ls, (l) => tod.get(l.id)?.riders ?? 0);
+  const scoped = stationRows(sc.stations, w.save.stations, w.save.lines, sc.stationDist, apart.value, sortRowLines);
+  // the name filter: a row whose name or a member station's holds what is typed, and the selected one, as the scope keeps it
+  const q = normalise(stationsFind.value);
+  const byId = stationsById(w);
+  const named = (r: StationRow) => nameHas(r.name, q) || r.members.some((id) => nameHas(byId.get(id)?.name ?? "", q)) || (sel?.kind === "station" && r.members.includes(sel.station));
+  const st = inOrder(q ? scoped.filter(named) : scoped);
   // T-1813: a row dragged into the gap above or below another goes there; the order then covers
   // every station, the viewed place's or not
   const dropRow = (d: Drag) => {
     const from = st.find((r) => r.members[0] === d.id), to = st.find((r) => r.members[0] === d.over);
     if (!from || !to || from === to) return;
-    const all = inOrder(stationRows(w.save.stations, w.save.stations, listedLines(w), sc.stationDist)).flatMap((r) => r.members);
+    const all = inOrder(stationRows(w.save.stations, w.save.stations, w.save.lines, sc.stationDist)).flatMap((r) => r.members);
     const rest = all.filter((id) => !from.members.includes(id));
     const anchor = d.after ? to.members[to.members.length - 1] : to.members[0];
     const i = rest.indexOf(anchor) + (d.after ? 1 : 0);
@@ -250,12 +290,20 @@ export function StationsTab() {
     + (drag?.on && drag.id === r.members[0] ? " dragged" : "");
   const ghost = drag?.on ? st.find((r) => r.members[0] === drag.id) : undefined;
   const ridersWhat = t("stationsTab.ridersWhat", { mode: d.stationUse, when: shownDayPhrase.value });
+  const hasStations = w.save.stations.length > 0;
+  const findOpen = hasStations && (stationsFindOpen.value || stationsFind.value.length > 0);
   return (
     <>
-      <div class="line-list-actions"><ScopeToggle />
-        <button class={"btn icon" + (apart.value ? " on" : "")} aria-pressed={apart.value} aria-label={t("stationsTab.apart")} data-tip={t("stationsTab.apart")} onClick={() => (apart.value = !apart.value)}><Icon.interchange /></button>
+      <div class="line-list-actions">
+        <span class="list-vis">
+          <button class={"btn icon" + (collapseGroups.value ? " on" : "")} aria-pressed={collapseGroups.value} aria-label={t("stationsTab.collapseGroups")} data-tip={t("stationsTab.collapseGroups")} onClick={() => (collapseGroups.value = !collapseGroups.value)}><Icon.collapseGroups /></button>
+          <button class={"btn icon" + (apart.value ? " on" : "")} aria-pressed={apart.value} aria-label={t("stationsTab.apart")} data-tip={t("stationsTab.apart")} onClick={() => (apart.value = !apart.value)}><Icon.interchange /></button>
+          {hasStations && <ListFindButton open={stationsFindOpen} text={stationsFind} on={findOpen} />}
+          <ScopeToggle />
+        </span>
       </div>
-      {st.length === 0 && <p class="muted">{w.save.stations.length === 0 ? t("stationsTab.none") : t("stationsTab.noneHere")}</p>}
+      {findOpen && <ListFind text={stationsFind} open={stationsFindOpen} />}
+      {st.length === 0 && <p class="muted">{w.save.stations.length === 0 ? t("stationsTab.none") : scoped.length ? t("stationsTab.noMatch") : t("stationsTab.noneHere")}</p>}
       {st.length > 0 && <SortHead sort={stationSort} hand={hand.length ? () => setHandOrder("stations", []) : undefined} cols={[
         { key: "name", label: t("stationsTab.name"), tip: t("stationsTab.sortName"), first: 1 },
         { key: "riders", label: t("stationsTab.riders"), tip: t("stationsTab.sortRiders", { what: ridersWhat }), first: -1, cls: "w-num" },
@@ -274,7 +322,7 @@ export function StationsTab() {
               // T-2786: a triple click renames (a double click snaps the camera)
               <span class={"grow" + (r.built ? "" : " muted")}><span onClick={(e) => { if (e.detail === 3) { e.stopPropagation(); setRenamingStation(r.lead.id); } }}>{r.name}</span></span>
             )}
-            <Chips lines={r.lines} name={r.name} />
+            <Chips bullets={rowBullets(r.lines, lineOrder, collapseGroups.value)} name={r.name} />
             {r.built ? <StationToday ids={r.members} /> : <span class="val w-num">{t("stationsTab.plan")}</span>}
             {key === "near" && <Near m={r.dist} />}
           </li>

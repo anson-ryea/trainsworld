@@ -4,21 +4,23 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
+import { LINE_SCALE_MAX, LINE_SCALE_MIN } from "../map/strokeWidth";
 import { budgetGB, budgetKind, gbText, liveGB } from "../game/memoryEstimate";
 import { CURRENCIES, CURRENCY, isCurrency } from "../game/currency";
 import { exact } from "../game/format";
 import { awayNear, rushRun, whenAway, whenBack, whenOut } from "../game/days";
-import { ask, display, setDisplay, shade, SHADE_NAMES, theme, THEMES, UI_SCALES, uiScale, type RealNetworkShown, type Shade, type Theme } from "../game/ui";
+import { ask, display, setDisplay, shade, SHADE_NAMES, theme, THEMES, UI_SCALES, uiScale, type RealNetworkShown, type Shade, type PlaceLineOrder, type StationNameLang, type Theme, type TrackLevels } from "../game/ui";
 import { moneyState } from "../game/money";
 import type { BubbleScheme } from "../game/palette";
 import { DETAIL_RANGE } from "../map/demandOverlay";
 import { TILE_CACHE_MAX, TILE_CACHE_MIN, TILE_CACHE_STEP, tileCacheSize } from "../map/tileCache";
-import { makeSandbox, saveGuide, saveSlotsState } from "../workers/clockClient";
+import { canReloadIntoGame, clockRunning, makeSandbox, reloadIntoGame, saveGuide, saveSlotsState, saveThen } from "../workers/clockClient";
+import { BETA_BUILD, otherChannelHref } from "../game/trackBuild";
+import { coresAuto, coresCapped, coresChanged, coresEstimate, coresMax, coresPicked, forgetPoolCap, forgetPoolCapAtLeave } from "../workers/demandClient";
 import { mobileDevice } from "../workers/deviceMemory";
-import { Check, Icon, LevelToggles, Segmented, ShapePicker, Stepper } from "./widgets";
-import { hiddenLevels, hideBlueprints, hideBlueprintsView, hideBuses, showAllLevels, toggleLevel } from "../game/lineVisibility";
-import { SHAPE_MODES } from "../game/lineShape";
-import type { Vehicle } from "../game/vehicle";
+import { Check, Icon, LevelToggles, ModeToggles, Segmented, ShapePicker, Stepper } from "./widgets";
+import { hiddenLevels, hiddenModes, hideBlueprints, hideBlueprintsView, showAllShown, toggleLevel, toggleMode } from "../game/lineVisibility";
+import { modesHad, modeShown, SHAPE_MODES } from "../game/modes";
 import { Credits } from "./Credits";
 import { helpOpen } from "./HelpPanel";
 import { HELP_KEY } from "./toolKeys";
@@ -27,16 +29,17 @@ import { AccountButton, AccountSection, loginText } from "./AccountPanel";
 import { CommunityButton } from "./Community";
 import { PurposeSelect } from "./DemandSelector";
 import { FeedbackButton } from "./FeedbackPanel";
-import { t, tNumber, type MessageKey } from "../i18n";
+import { t, tDuration, tNumber, type MessageKey } from "../i18n";
+import { tipKeys } from "./tip";
 import { LanguageSelect } from "./LanguageSelect";
 import { SideRow } from "./SideSwitch";
 import { SettingsSearch } from "./SettingsSearch";
 import { bindNewStations, setBindNew } from "../game/stationBinding";
 import { edit, world } from "../game/world";
+import { redrawLegacyStations } from "./ToolNotes";
 
 const THEME_NAME: Record<Theme, MessageKey> = { pink: "settingsTab.pink", blue: "settingsTab.blue", green: "settingsTab.green" };
 const SHADE_NAME: Record<Shade, MessageKey> = { light: "settingsTab.light", dark: "settingsTab.dark" };
-const MODE_NAME: Record<Vehicle, MessageKey> = { train: "settingsTab.shapeTrain", tram: "settingsTab.shapeTram", bus: "settingsTab.shapeBus", boat: "settingsTab.shapeFerry" };
 type DayShown = "average" | "weekday" | "saturday" | "sunday" | "away" | "out" | "back";
 const SCHEME_OPTIONS: [BubbleScheme, MessageKey][] = [["mode", "settingsTab.scheme3"], ["ramp", "settingsTab.scheme2"], ["purpose", "settingsTab.schemePurpose"], ["colorblind", "settingsTab.schemeColorblind"]];
 const DAY_OPTIONS: [DayShown, MessageKey][] = [["average", "settingsTab.average"], ["weekday", "settingsTab.weekday"], ["saturday", "settingsTab.sat"], ["sunday", "settingsTab.sun"]];
@@ -45,6 +48,9 @@ type Ground = "map" | "satellite";
 const GROUND_OPTIONS: [Ground, MessageKey][] = [["map", "settingsTab.mapDrawn"], ["satellite", "settingsTab.satellite"]];
 const REAL_OPTIONS: [RealNetworkShown, MessageKey][] = [["none", "settingsTab.realNone"], ["passenger", "settingsTab.realPassenger"], ["all", "settingsTab.realAll"]];
 const PROJECTION_OPTIONS: [Projection, MessageKey][] = [["flat", "settingsTab.flat"], ["globe", "settingsTab.globe"]];
+const LEVEL_OPTIONS: [TrackLevels, MessageKey][] = [["three", "settingsTab.levelsThree"], ["five", "settingsTab.levelsFive"], ["any", "settingsTab.levelsAny"]];
+const STATION_NAME_LANG_OPTIONS: [StationNameLang, MessageKey][] = [["auto", "settingsTab.stationNameAuto"], ["english", "settingsTab.stationNameEnglish"], ["local", "settingsTab.stationNameLocal"]];
+const LINE_ORDER_OPTIONS: [PlaceLineOrder, MessageKey][] = [["default", "settingsTab.lineOrderDefault"], ["name", "settingsTab.lineOrderName"], ["bullet", "settingsTab.lineOrderBullet"], ["mode", "settingsTab.lineOrderMode"], ["riders", "settingsTab.lineOrderRiders"]];
 /** Options worded in the current language, at render. */
 const worded = <T,>(opts: [T, MessageKey][]): [T, string][] => opts.map(([v, k]) => [v, t(k)]);
 const percent = (v: number) => tNumber(v, { style: "percent", maximumFractionDigits: 0 });
@@ -60,12 +66,13 @@ export function SettingsTab() {
   if (rush && wOut) days.push(["out", <span class="day-away" data-tip={t("settingsTab.dayOf", { holiday: wOut })} aria-label={wOut}><Icon.goOut /></span>]);
   if (away && wAway) days.push(["away", <span class="day-away" data-tip={t("settingsTab.dayOf", { holiday: wAway })} aria-label={wAway}><Icon.calendar /></span>]);
   if (rush && wBack) days.push(["back", <span class="day-away" data-tip={t("settingsTab.dayOf", { holiday: wBack })} aria-label={wBack}><Icon.goBack /></span>]);
+  const anyHidden = !!(hiddenLevels.value.size || hiddenModes.value.size);
   return (
     <>
       <SettingsSearch list={list} />
       <div class="settings-list" ref={list}>
       <div class="settings-top">
-        <button class={"btn icon help-open" + (helpOpen.value ? " on" : "")} data-tip={mobileDevice() ? t("help.name") : t("dock.tabTip", { name: t("help.name"), key: HELP_KEY })} aria-label={t("help.name")} aria-pressed={helpOpen.value} onClick={() => (helpOpen.value = !helpOpen.peek())}>
+        <button class={"btn icon help-open" + (helpOpen.value ? " on" : "")} data-tip={mobileDevice() ? t("help.name") : tipKeys(t("dock.tabTip", { name: t("help.name"), key: HELP_KEY }))} aria-label={t("help.name")} aria-pressed={helpOpen.value} onClick={() => (helpOpen.value = !helpOpen.peek())}>
           <Icon.question />
         </button>
         <CommunityButton settings />
@@ -117,6 +124,8 @@ export function SettingsTab() {
           {t("settingsTab.transitModes")}
         </Check>
       </div>
+      <div class="h">{t("settingsTab.stationDots")}</div>
+      <Slider label={t("settingsTab.dotSize")} min={0.5} max={2} step={0.05} value={d.stationDotSize} percent set={(v) => setDisplay("stationDotSize", v)} />
       <div class="h">{t("settingsTab.stationCircles")}</div>
       <Slider label={t("settingsTab.circleSize")} min={0.5} max={2} step={0.05} value={d.stationCircleSize} percent set={(v) => setDisplay("stationCircleSize", v)} />
       <div class="h">{t("settingsTab.show")}</div>
@@ -136,7 +145,7 @@ export function SettingsTab() {
         <Check checked={d.fullMarks} onChange={(v) => setDisplay("fullMarks", v)}>
           <span data-tip={t("settingsTab.crowdedTip")}>{t("settingsTab.crowded")}</span>
         </Check>
-        <Check checked={d.flatMarks} onChange={(v) => setDisplay("flatMarks", v)}>
+        <Check checked={d.flatMarks} onChange={(v) => setDisplay("flatMarks", v)} tip={t("settingsTab.trackIssuesTip")}>
           {t("settingsTab.flatMarks")}
         </Check>
         <Check checked={d.rampMarks} onChange={(v) => setDisplay("rampMarks", v)}>
@@ -152,22 +161,19 @@ export function SettingsTab() {
           <span data-tip={t("settingsTab.terrainTip")}>{t("settingsTab.terrain")}</span>
         </Check>
       </div>
-      {/* T-3420: every level lit; a click draws that level's track, lines, stations and trains faint and not pickable (T-3560) while the page is open */}
-      <div class="level-show">
+      {/* T-3420, T-4400, T-4406: every level and kind of line lit; a click hides its track, lines, stations and trains while the page is open */}
+      <div class="level-show" data-search-alias="settingsSearch.aliasLevels">
         <div class="level-head">
-          <span>{t("settingsTab.showLevels")}</span>
+          <span>{t("settingsTab.show")}</span>
           {/* the space is kept while nothing is hidden, so the row below does not move */}
-          <button class="btn text mini" style={{ visibility: hiddenLevels.value.size ? undefined : "hidden" }} tabIndex={hiddenLevels.value.size ? undefined : -1}
-            aria-hidden={!hiddenLevels.value.size} onClick={showAllLevels}>{t("settingsTab.showAllLevels")}</button>
+          <button class="btn text mini" style={{ visibility: anyHidden ? undefined : "hidden" }} tabIndex={anyHidden ? undefined : -1}
+            aria-hidden={!anyHidden} onClick={showAllShown}>{t("settingsTab.showAll")}</button>
         </div>
         <LevelToggles hidden={hiddenLevels.value} onToggle={toggleLevel} />
+        <ModeToggles modes={modesHad(world.value)} hidden={hiddenModes.value} onToggle={toggleMode} />
       </div>
       <div class="checks">
-        <Check checked={!hideBuses.value} onChange={(v) => (hideBuses.value = !v)}>
-          {t("settingsTab.busesFerries")}
-        </Check>
-        <Check checked={!(saveSlotsState.value.viewing ? hideBlueprintsView : hideBlueprints).value}
-          onChange={(v) => ((saveSlotsState.peek().viewing ? hideBlueprintsView : hideBlueprints).value = !v)}>
+        <Check checked={!(saveSlotsState.value.viewing ? hideBlueprintsView : hideBlueprints).value}          onChange={(v) => ((saveSlotsState.peek().viewing ? hideBlueprintsView : hideBlueprints).value = !v)}>
           {t("settingsTab.blueprints")}
         </Check>
       </div>
@@ -197,7 +203,7 @@ export function SettingsTab() {
         <Segmented<Ground> options={worded(GROUND_OPTIONS)} value={d.satellite ? "satellite" : "map"} onChange={(v) => setDisplay("satellite", v === "satellite")}
           tips={(v) => (v === "satellite" ? t("settingsTab.satelliteTip") : undefined)} />
       </div>
-      <Slider label={t("settingsTab.lineWidth")} min={0.5} max={2} step={0.05} value={d.lineWidth} percent set={(v) => setDisplay("lineWidth", v)} />
+      <Slider label={t("settingsTab.lineWidth")} min={LINE_SCALE_MIN} max={LINE_SCALE_MAX} step={0.05} value={d.lineWidth} percent set={(v) => setDisplay("lineWidth", v)} />
       <Slider label={t("settingsTab.basemap")} min={0} max={1} step={0.05} value={d.basemapContrast} percent
         tip={t("settingsTab.basemapTip")} set={(v) => setDisplay("basemapContrast", v)} />
       <div class="checks">
@@ -217,6 +223,11 @@ export function SettingsTab() {
         <Segmented options={THEMES.map((th) => [th, t(THEME_NAME[th])] as [Theme, string])} value={theme.value} onChange={(v) => (theme.value = v)} />
       </div>
       <UiScale />
+      <div class="checks">
+        <Check checked={d.sideBySide} onChange={(v) => setDisplay("sideBySide", v)}>
+          {t("settingsTab.sideBySide")}
+        </Check>
+      </div>
       <div class="h">{t("settingsTab.units")}</div>
       <div class="checks">
         <Check checked={d.usUnits} onChange={(v) => setDisplay("usUnits", v)}>
@@ -226,7 +237,6 @@ export function SettingsTab() {
       <CurrencyRow />
       <div class="h">{t("settingsTab.performance")}</div>
       <div class="checks">
-        <MoreCoresCheck />
         <Check checked={d.runInBackground} onChange={(v) => setDisplay("runInBackground", v)}>
           {t("settingsTab.runInBackground")}
         </Check>
@@ -237,19 +247,24 @@ export function SettingsTab() {
         <CoarseDemandCheck />
       </div>
       <TileCacheRow />
+      <CoresRow />
       <MemoryRow />
       <div class="h">{t("settingsTab.lineShapes")}</div>
       <div class="shape-grid">
-        {SHAPE_MODES.map((m) => (
-          <div class="slider">
-            <span>{t(MODE_NAME[m])}</span>
+        {SHAPE_MODES.filter(({ mode }) => modeShown(mode)).map(({ mode, vehicle: m, name }) => (
+          <div class="slider" key={mode}>
+            <span>{t(name)}</span>
             <ShapePicker value={d.modeShapes[m]} onChange={(s) => setDisplay("modeShapes", { ...display.peek().modeShapes, [m]: s })} />
           </div>
         ))}
       </div>
+      <LineOrderRow />
       <AccountSection />
       {/* found by their own text, not under the section above (T-3681) */}
       <div data-search-group data-search-alone>
+        {BETA_BUILD && <div class="pane-foot">
+          <button class="btn text" data-tip={t("beta.separateSavesTip")} onClick={() => saveThen(() => location.assign(otherChannelHref()))}>{t("beta.saveAndReturnTo04")}</button>
+        </div>}
         {/* T-3630: the form itself is mounted on its own (startFeedbackUi), so the start menu and the failure screen open it too */}
         <FeedbackButton />
         <div class="donate">
@@ -291,24 +306,37 @@ function MemoryRow() {
   </div>;
 }
 
-/** T-2798: the currency money is shown in, a select as the purpose's; the game counts US$ whatever it says. */
-function CurrencyRow() {
+/** A labelled dropdown, a select as the purpose's. */
+function SelectRow<T extends string>({ label, tip, value, options, set }: { label: string; tip?: string; value: T; options: readonly [T, string][]; set: (v: T) => void }) {
   const [mouse, setMouse] = useState(false);
-  const cur = isCurrency(display.value.currency) ? display.value.currency : "USD";
-  const spec = CURRENCY[cur];
   return (
-    <div class="slider" data-tip={cur === "USD" ? undefined : t("settingsTab.currencyTip", { rate: spec.rate >= 100 ? exact(spec.rate) : String(spec.rate), code: spec.label.split(" ")[0] })}>
-      <span>{t("settingsTab.currency")}</span>
+    <div class="slider" data-tip={tip}>
+      <span>{label}</span>
       <label class={"purpose-filter" + (mouse ? " mouse" : "")}>
-        <select aria-label={t("settingsTab.currency")} value={cur}
+        <select aria-label={label} value={value}
           onPointerDown={() => setMouse(true)} onKeyDown={() => setMouse(false)} onBlur={() => setMouse(false)}
-          onChange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; if (isCurrency(v)) setDisplay("currency", v); }}>
-          {CURRENCIES.map((c) => <option key={c} value={c}>{CURRENCY[c].label}</option>)}
+          onChange={(e) => set((e.currentTarget as HTMLSelectElement).value as T)}>
+          {options.map(([v, name]) => <option key={v} value={v}>{name}</option>)}
         </select>
       </label>
     </div>
   );
 }
+
+/** T-2798: the currency money is shown in; the game counts US$ whatever it says. */
+function CurrencyRow() {
+  const cur = isCurrency(display.value.currency) ? display.value.currency : "USD";
+  const spec = CURRENCY[cur];
+  return (
+    <SelectRow label={t("settingsTab.currency")} value={cur} options={CURRENCIES.map((c) => [c, CURRENCY[c].label])} set={(v) => setDisplay("currency", v)}
+      tip={cur === "USD" ? undefined : t("settingsTab.currencyTip", { rate: spec.rate >= 100 ? exact(spec.rate) : String(spec.rate), code: spec.label.split(" ")[0] })} />
+  );
+}
+
+const LineOrderRow = () => (
+  <SelectRow<PlaceLineOrder> label={t("settingsTab.lineOrder")} tip={t("settingsTab.lineOrderTip")} value={display.value.placeLineOrder}
+    options={worded(LINE_ORDER_OPTIONS)} set={(v) => setDisplay("placeLineOrder", v)} />
+);
 
 /** T-2636: the language, right under the first row; first from the browser. */
 const LanguageRow = () => <LanguageSelect class="slider" />;
@@ -366,12 +394,31 @@ function GameMode() {
       <Check checked={bindShown()} onChange={bindNew}>
         {t("settingsTab.bindNew")}
       </Check>
-      <Check checked={display.value.busOneWay} onChange={(v) => setDisplay("busOneWay", v)}>
-        {t("settingsTab.busOneWay")}
+      <Check checked={display.value.autoCrossovers} onChange={(v) => setDisplay("autoCrossovers", v)}>
+        <span data-tip={t("settingsTab.autoCrossoversTip")}>{t("settingsTab.autoCrossovers")}</span>
       </Check>
+      {modeShown("bus") && (
+        <Check checked={display.value.busOneWay} onChange={(v) => setDisplay("busOneWay", v)}>
+          {t("settingsTab.busOneWay")}
+        </Check>
+      )}
     </div>
   );
-  if (!m) return <><div class="h">{t("settingsTab.game")}</div>{playerChecks}</>;
+  // T-2586: language for new station names (Auto follows game language; English prefers English/Latin; Local prefers local names)
+  const stationNamesLang = (
+    <div class="slider" data-tip={t("settingsTab.stationNameLangTip")}>
+      <span>{t("settingsTab.stationNameLang")}</span>
+      <Segmented<StationNameLang> options={worded(STATION_NAME_LANG_OPTIONS)} value={display.value.stationNameLang} onChange={(v) => setDisplay("stationNameLang", v)} />
+    </div>
+  );
+  // T-3691, T-4711: the level buttons' range; track already further up or down draws and works whichever is picked
+  const levels = (
+    <div class="slider">
+      <span>{t("settingsTab.trackLevels")}</span>
+      <Segmented<TrackLevels> options={worded(LEVEL_OPTIONS)} value={display.value.trackLevels} onChange={(v) => setDisplay("trackLevels", v)} />
+    </div>
+  );
+  if (!m) return <><div class="h">{t("settingsTab.game")}</div>{playerChecks}{stationNamesLang}{levels}</>;
   return (
     <>
       <div class="h">{t("settingsTab.game")}</div>
@@ -389,7 +436,15 @@ function GameMode() {
           <button class="btn text" data-guide-restart onClick={() => saveGuide({ done: 0 })}>{t("settingsTab.startAgain")}</button>
         </div>
       )}
+      {/* T-6239: the load question's redraw on demand; it is asked once per saved game and never in a Community view */}
+      {world.value?.save.stations.some((s) => s.legacy) && (
+        <div class="game-mode">
+          <button class="btn text" data-legacy-redraw onClick={redrawLegacyStations}>{t("settingsTab.redrawLegacy")}</button>
+        </div>
+      )}
       {playerChecks}
+      {stationNamesLang}
+      {levels}
     </>
   );
 }
@@ -417,12 +472,46 @@ export function UiScaleStepper() {
   return <Stepper wide label={t("settingsTab.uiScaleLabel")} value={<span>{percent(s)}</span>} onStep={step} />;
 }
 
-/** T-381: more demand workers, read when a game loads; here and in the start menu's settings (T-3630). */
-export function MoreCoresCheck() {
+/** a wait as the Cores lines say it: to 5 s under a minute, to 10 s under ten minutes, else to the minute */
+const waitText = (ms: number) => {
+  const s = ms / 1000;
+  return tDuration(s < 60 ? Math.max(5, Math.round(s / 5) * 5) : s < 600 ? Math.round(s / 10) * 10 : Math.round(s / 60) * 60);
+};
+
+/** T-3932 (replacing T-381's "Use more cores"): the solving workers a game loads with, Auto (lit) for the game's own
+ * pick. Under it, in a game, its memory and waits on the count shown (red as the Memory row, past 85% of the limit),
+ * then once the pick differs from the one the game loaded with a note with Reload (none while viewing a shared
+ * network, which a reload would leave), else the count running where memory keeps it under the pick. Here and in the
+ * start menu's settings (T-3630), where no game runs yet; none where there is only one to have. */
+export function CoresRow() {
+  const [, tick] = useState(0);
+  useEffect(() => { const id = setInterval(() => tick((k) => k + 1), 2000); return () => clearInterval(id); }, []);
+  const max = coresMax();
+  if (max < 2) return null;
+  const picked = coresPicked(display.value.cores), auto = picked === null;
+  const n = picked ?? coresAuto();
+  const pick = (v: number | null) => { setDisplay("cores", v); if (clockRunning()) forgetPoolCapAtLeave(); else forgetPoolCap(); };
+  const est = coresEstimate(n), capped = coresCapped(), changed = coresChanged();
+  const gb = est ? est.bytes / 2 ** 30 : null, budget = budgetGB();
+  const bad = gb !== null && budgetKind() !== "unknown" && gb > 0.85 * budget;
   return (
-    <Check checked={display.value.moreCores} onChange={(v) => setDisplay("moreCores", v)}>
-      <span data-tip={t("settingsTab.moreCoresTip")}>{t("settingsTab.moreCores")}</span>
-    </Check>
+    <div class="cores">
+      <div class="slider">
+        <span data-tip={t("settingsTab.coresTip")}>{t("settingsTab.cores")}</span>
+        <input type="range" min={1} max={max} step={1} value={n} aria-label={t("settingsTab.cores")} onInput={(e) => pick(Number((e.target as HTMLInputElement).value))} />
+        <span class="slider-pct">{tNumber(n)}</span>
+        <button class={"btn text mini" + (auto ? " on" : "")} aria-pressed={auto} onClick={() => pick(auto ? n : null)}>{t("settingsTab.coresAuto")}</button>
+      </div>
+      {gb !== null && <div class={bad ? "memory-bad" : "muted"} data-tip={bad && auto ? t("settingsTab.coresMemoryTip", { gb: gbText(budget) }) : undefined}>{t(changed ? "settingsTab.coresMemoryWill" : "settingsTab.coresMemory", { gb: gbText(gb) })}</div>}
+      {est?.loadMs != null && <div class="muted">{t(changed ? "settingsTab.coresLoadWill" : "settingsTab.coresLoad", { time: waitText(est.loadMs) })}</div>}
+      {est?.editMs != null && <div class="muted">{t(changed ? "settingsTab.coresEditWill" : "settingsTab.coresEdit", { time: waitText(est.editMs) })}</div>}
+      {changed
+        ? <div class="cores-reload">
+            <span class="muted">{t("settingsTab.coresReload")}</span>
+            {canReloadIntoGame() && <button class="btn text mini" onClick={() => reloadIntoGame(forgetPoolCap)}>{t("settingsTab.coresReloadButton")}</button>}
+          </div>
+        : capped !== null && <div class="muted">{t("settingsTab.coresRunning", { count: capped })}</div>}
+    </div>
   );
 }
 

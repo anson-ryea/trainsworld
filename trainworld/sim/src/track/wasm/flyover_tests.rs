@@ -2,21 +2,8 @@
 
 use super::*;
 use crate::track::capacity::junction_crosses;
+use crate::track::wasm::test_util::{api_rich as api, ends, free, live as alive};
 
-fn api() -> TrackApi {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.set_cash(1e9);
-    a
-}
-fn free(x: f64, y: f64) -> [f64; 5] {
-    [0.0, 0.0, x, y, 0.0]
-}
-fn ends(a: [f64; 5], b: [f64; 5]) -> Vec<f64> {
-    a.iter().chain(b.iter()).copied().collect()
-}
-fn alive(a: &TrackApi) -> Vec<u32> {
-    (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e)).collect()
-}
 /// The node nearest (x, y) with 3+ edge ends.
 fn junction_near(a: &TrackApi, x: f64, y: f64) -> u32 {
     let n = &a.w.net;
@@ -45,24 +32,28 @@ fn y_junction(a: &mut TrackApi, y: f64, main: u8, branch: u8) -> u32 {
 #[test]
 fn t3103_badge_only_where_moves_cross() {
     let mut a = api();
-    // double track splitting: one direction's branch move crosses the other's main track
+    // double track splitting: one direction's branch move crosses the other's main track,
+    // but with no active running lines the map badge flag stays 0 (T-5204)
     let j = y_junction(&mut a, 0.0, 2, 2);
     assert!(junction_crosses(&a.w.net, j));
-    assert_eq!(flags(&a, j), 2);
+    assert_eq!(flags(&a, j) & 2, 0);
+    assert_eq!(flags(&a, j) & 16, 16);
     // T-3137: a single stub off double track joins the track on its own side, so runs one way and
     // crosses nothing; a station at its end makes it a two-way branch, whose trains back cross
     let j = y_junction(&mut a, 3000.0, 2, 1);
     assert!(!junction_crosses(&a.w.net, j));
-    let end = *dead_ends(&a).iter().find(|&&n| (a.w.net.node_x[n as usize] - 2000.0).abs() < 1.0 && (a.w.net.node_y[n as usize] - 2400.0).abs() < 1.0).unwrap();
+    // (the stub's track ends at the click, its centre line 2 m off it: T-4727)
+    let end = *dead_ends(&a).iter().find(|&&n| (a.w.net.node_x[n as usize] - 2000.0).hypot(a.w.net.node_y[n as usize] - 2400.0) < 3.0).unwrap();
     let (x, y) = (a.w.net.node_x[end as usize], a.w.net.node_y[end as usize]);
     assert_eq!(a.add_station(1, end, x, y, 200, "Branch".into()), 0, "{}", a.issues());
-    assert!(junction_crosses(&a.w.net, j));
+    // T-5121: no automatic single-lead crossover to the far track, so no move crosses
+    assert!(!junction_crosses(&a.w.net, j));
     // joined to the far track, the stub's one way crosses the near one
     assert_eq!(a.add_route(&ends(free(0.0, 15000.0), free(3000.0, 15000.0)), &[], 2, false), 0, "{}", a.issues());
     let e = *alive(&a).iter().find(|&&e| a.w.net.project(e, 1000.0, 15000.0).1 < 1.0).unwrap();
     a.set_route_join(&[1000.0, 15002.0, f64::NAN, f64::NAN]);
     assert_eq!(a.add_route(&ends([2.0, e as f64, 1000.0, 15000.0, 0.0], free(2000.0, 14400.0)), &[], 1, false), 0, "{}", a.issues());
-    assert_eq!(a.route_joins()[0], 1, "the left track looking out along the branch");
+    assert_eq!(a.w.net.end_join(a.route_pieces[0] << 1), Join::Link, "linked to the north track");
     assert!(junction_crosses(&a.w.net, junction_near(&a, 1000.0, 15000.0)));
     // single track throughout: every move shares the one track; merges only
     let j = y_junction(&mut a, 6000.0, 1, 1);
@@ -135,7 +126,7 @@ fn t3092_flyover_lays_two_one_way_legs() {
         // T-3120: J is the point clicked
         assert!(js.iter().any(|&j| (net.node_x[j as usize] - 1000.0).abs() < 1.0 && net.node_y[j as usize].abs() < 1.0 && net.node_ports[j as usize].n == 4));
         let singles: Vec<u32> = alive(&a).into_iter().filter(|&e| net.edge_tracks[e as usize] == 1).collect();
-        assert!(singles.len() >= 2 && singles.iter().all(|&e| net.edge_oneway[e as usize] != 0), "{singles:?}");
+        assert!(singles.len() >= 2 && singles.iter().all(|&e| net.oneway_of(e) != 0), "{singles:?}");
         // the leg goes a level up over the main
         let up = singles.iter().any(|&e| net.edge_vert(e).iter().any(|v| v[1] >= LEVEL_H - 0.01));
         assert!(up, "the crossing leg is ramped");
@@ -176,7 +167,7 @@ fn t3092_flyover_lays_two_one_way_legs() {
         assert_eq!(a.set_line_with_trains(main, &[w, e], 4, 2, 0, 30.0, 180.0, 0, 0, "Main".into()), 0, "{}", a.issues());
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
         let ls = &a.w.svc.lines[branch as usize];
-        let used = |r: usize| -> Vec<u32> { ls.runs[r].segs.iter().map(|&p| p >> 1).filter(|e| a.w.net.edge_tracks[*e as usize] == 1).collect() };
+        let used = |r: usize| -> Vec<u32> { ls.runs[r].piece_path(&a.w.net).iter().map(|&p| crate::track::net::path_edge(p)).filter(|e| a.w.net.edge_tracks[*e as usize] == 1).collect() };
         let (out, back) = (used(0), used(1));
         assert!(!out.is_empty() && !back.is_empty());
         assert!(out.iter().all(|e| !back.contains(e)), "each direction its own leg: {out:?} {back:?}");
@@ -325,23 +316,22 @@ fn t3170_high_speed_flyover() {
         assert_eq!(js.len(), 2, "high-speed main {hsr_main}");
         assert!(js.iter().all(|&j| !junction_crosses(net, j)));
         let singles: Vec<u32> = alive(&a).into_iter().filter(|&e| net.edge_tracks[e as usize] == 1).collect();
-        assert!(singles.len() >= 2 && singles.iter().all(|&e| net.edge_oneway[e as usize] != 0 && net.edge_kind[e as usize].is_hsr()), "{singles:?}");
+        assert!(singles.len() >= 2 && singles.iter().all(|&e| net.oneway_of(e) != 0 && net.edge_kind[e as usize].is_hsr()), "{singles:?}");
         assert!(tightest_leg(&a) >= HSR_MIN_RADIUS);
         // it saves and loads as it was
         let bytes = a.save();
         let mut b = api();
         assert!(b.load(&bytes), "{}", b.issues());
         let m = &b.w.net;
-        assert_eq!(alive(&b).into_iter().filter(|&e| m.edge_tracks[e as usize] == 1 && m.edge_kind[e as usize].is_hsr() && m.edge_oneway[e as usize] != 0).count(), singles.len());
+        assert_eq!(alive(&b).into_iter().filter(|&e| m.edge_tracks[e as usize] == 1 && m.edge_kind[e as usize].is_hsr() && m.oneway_of(e) != 0).count(), singles.len());
     }
     // T-3352: two-way single high-speed track is allowed
     let mut a = api();
     a.set_route_hsr(true);
-    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(3000.0, 0.0)), &[], 2, false), 0);
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(3000.0, 0.0)), &[], 1, false), 0, "{}", a.issues());
     let e = alive(&a)[0];
-    let mut d = a.w.net.edge_data(e).unwrap();
-    d.tracks = 1;
-    assert!(a.w.net.set_edge(e, Some(d)).is_ok());
+    let net = &a.w.net;
+    assert!(net.edge_tracks[e as usize] == 1 && net.edge_kind[e as usize].is_hsr() && net.oneway_of(e) == 0);
 }
 
 /// T-3120: a flyover needs no main behind the point clicked, and its length along the main is
@@ -366,14 +356,14 @@ fn t3120_flyover_right_after_a_station() {
     assert_eq!(a.add_route(&ends(free(-3000.0, 0.0), free(5000.0, 0.0)), &[], 2, false), 0);
     let e = *alive(&a).iter().find(|&&e| a.w.net.project(e, 1000.0, 0.0).1 < 1.0).unwrap();
     assert_eq!(a.add_station(2, e, 1000.0, 0.0, 200, "S".into()), 0, "{}", a.issues());
-    let st = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && a.w.net.node_platform[n as usize] > 0).unwrap();
+    let st = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && a.w.net.platform_len(n) > 0).unwrap();
     a.set_route_ramp(true);
     assert_eq!(a.add_route(&ends([1.0, st as f64, 1000.0, 0.0, 0.0], free(3500.0, 1500.0)), &[], 2, true), 0, "{}", a.issues());
     assert_eq!(a.route_flyovers_flat(), 0);
     let js = junctions(&a);
     assert_eq!(js.len(), 2, "{js:?}");
     let k = a.w.net.k_at(0.0);
-    let reach = (100.0 + super::draw::BRANCH_CLEAR) * k;
+    let reach = (100.0 + super::draw::PLAT_TURNOUT_CLEAR) * k;
     assert!(js.iter().all(|&j| a.w.net.node_x[j as usize] > 1000.0 + reach - 1.0), "nothing laid behind the click past the platform");
 }
 
@@ -465,4 +455,161 @@ fn t3352_a_hand_built_high_speed_flyover_leg() {
     let mut b = api();
     assert!(b.load(&bytes), "{}", b.issues());
     assert_eq!(b.save(), bytes);
+}
+
+/// T-5246 (supersedes T-5220 G4): automatic flyovers trigger only when merging or splitting a 2-track segment
+/// from a 2-track bundle, never for 3+ track bundles or 3+ track branches (both sides and both running hands).
+#[test]
+fn t5246_auto_flyover_only_for_two_from_two_branches() {
+    for (main_tracks, branch_tracks, expect_flyover) in [(2u8, 2u8, true), (3, 2, false), (4, 2, false), (6, 2, false), (2, 3, false), (2, 4, false), (4, 3, false), (4, 4, false)] {
+        for right_hand in [true, false] {
+            for side in [1.0f64, -1.0] {
+                for merge in [false, true] {
+                    let mut a = TrackApi::new(-73.985, 40.758, right_hand);
+                    a.set_cash(1e9);
+                    assert_eq!(a.add_route(&ends(free(-3000.0, 0.0), free(5000.0, 0.0)), &[], main_tracks, false), 0, "{}", a.issues());
+                    let e = *alive(&a).iter().find(|&&e| a.w.net.project(e, 1000.0, 0.0).1 < 1.0).unwrap();
+                    a.set_route_ramp(true);
+                    let on_main = [2.0, e as f64, 1000.0, 0.0, 0.0];
+                    let off_main = free(3500.0, 1500.0 * side);
+                    let to = if merge { ends(off_main, on_main) } else { ends(on_main, off_main) };
+                    assert_eq!(
+                        a.add_route(&to, &[], branch_tracks, true),
+                        0,
+                        "main {main_tracks} branch {branch_tracks} rh {right_hand} side {side} merge {merge}: {}",
+                        a.issues()
+                    );
+                    assert_eq!(a.route_flyovers_flat(), 0, "main {main_tracks} branch {branch_tracks} rh {right_hand} side {side} merge {merge}: unexpected fallback");
+                    let js = junctions(&a);
+                    let has_single_leg = alive(&a).into_iter().any(|id| a.w.net.edge_tracks[id as usize] == 1);
+                    if expect_flyover {
+                        assert_eq!(js.len(), 2, "main {main_tracks} branch {branch_tracks} rh {right_hand} side {side} merge {merge}: expected flyover junctions {js:?}");
+                        assert!(has_single_leg, "main {main_tracks} branch {branch_tracks}: expected flyover legs");
+                        for &j in &js {
+                            assert!(!junction_crosses(&a.w.net, j), "main {main_tracks} branch {branch_tracks}: crossing at {j}");
+                        }
+                    } else {
+                        assert_eq!(js.len(), 1, "main {main_tracks} branch {branch_tracks} rh {right_hand} side {side} merge {merge}: expected flat junction {js:?}");
+                        assert!(!has_single_leg, "main {main_tracks} branch {branch_tracks} rh {right_hand} side {side} merge {merge}: unexpected flyover leg");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// T-5835: automatic flyovers use 5% ramps (160 m) at <=128 km/h and follow `ramp_for` above
+/// (200 m -> stored 0 on regular rail at 160 km/h).
+#[test]
+fn t5835_five_percent_ramps_and_speed_rule() {
+    let leg_edge = |a: &TrackApi| -> u32 {
+        let net = &a.w.net;
+        alive(a)
+            .into_iter()
+            .find(|&e| net.edge_tracks[e as usize] == 1 && net.edge_vert(e).iter().any(|v| v[1] >= LEVEL_H - 0.01))
+            .expect("expected a ramped crossing leg")
+    };
+    // 5 degrees at 80 km/h: stored ramp is 160 (5%) and takes less main ahead than the old 200 m ramps (~670 m)
+    let mut a = api();
+    a.set_flyover_speed(FLYOVER_KMH);
+    let th = 5.0f64.to_radians();
+    assert_eq!(flyover_y(&mut a, 0.0, 1.0, (1000.0 + 3500.0 * th.cos(), 3500.0 * th.sin())), 0, "{}", a.issues());
+    assert_eq!(a.route_flyovers_flat(), 0);
+    let js80 = junctions(&a);
+    assert_eq!(js80.len(), 2);
+    let k = a.w.net.k_at(0.0);
+    let ahead80 = js80.iter().map(|&j| (a.w.net.node_x[j as usize] - 1000.0) / k).fold(0.0f64, f64::max);
+    assert!(ahead80 < 600.0, "5% ramps should take less main ahead than 200 m ramps (~670 m), got {ahead80:.1} m");
+    let leg80 = leg_edge(&a);
+    assert_eq!(a.w.net.edge_ramp[leg80 as usize], 160, "80 km/h flyover should store 160 m (5%) ramps");
+    assert!(js80.iter().all(|&j| !junction_crosses(&a.w.net, j)));
+    // 160 km/h target where 160 km/h fits: stored ramp is 0 (200 m on regular rail)
+    let mut b = api();
+    b.set_design_speed(160.0);
+    b.set_flyover_speed(160.0);
+    let th15 = 15.0f64.to_radians();
+    assert_eq!(flyover_y(&mut b, 0.0, 1.0, (1000.0 + 5000.0 * th15.cos(), 5000.0 * th15.sin())), 0, "{}", b.issues());
+    assert_eq!(b.route_flyovers_flat(), 0);
+    assert_eq!(junctions(&b).len(), 2);
+    let leg160 = leg_edge(&b);
+    assert_eq!(b.w.net.edge_ramp[leg160 as usize], 0, "160 km/h regular flyover should store 0 (200 m)");
+    // Nested check claim: route_op_placed's op passes full sketch(all, true) on the plain world
+    let mut c = api();
+    c.set_flyover_speed(FLYOVER_KMH);
+    assert_eq!(c.add_route(&ends(free(-3000.0, 0.0), free(5000.0, 0.0)), &[], 2, false), 0, "{}", c.issues());
+    let e = *alive(&c).iter().find(|&&e| c.w.net.project(e, 1000.0, 0.0).1 < 1.0).unwrap();
+    c.set_route_ramp(true);
+    let (op, _, nn, ne) = c.route_op_placed(&ends([2.0, e as f64, 1000.0, 0.0, 0.0], free(1000.0 + 3500.0 * th.cos(), 3500.0 * th.sin())), &[], 2, true).unwrap();
+    assert_eq!(c.route_flyovers_flat(), 0);
+    let inv = c.w.sketch(op, true).expect("nested-checked flyover must pass full sketch on plain world");
+    c.w.unsketch(inv);
+    c.release(&nn, &ne);
+}
+
+/// T-5835: when the first J3 spot that fits lands on the branch's own ramp or elevated section,
+/// the spot filter skips it and lays a flyover at the next ground-level spot instead of going flat.
+#[test]
+fn t5835_spot_filter_skips_branch_ramp_and_viaduct() {
+    let mut a = api();
+    assert_eq!(a.add_route(&ends(free(-3000.0, 0.0), free(5000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let e = *alive(&a).iter().find(|&&e| a.w.net.project(e, 1000.0, 0.0).1 < 1.0).unwrap();
+    a.set_route_ramp(true);
+    // 30-degree branch that ramps up to level 1 around 400-600 m out (where the first J3 lands) and returns to ground
+    let pis = [1350.0, 200.0, 0.0, 0.0, 1650.0, 375.0, 0.0, 1.0, 2050.0, 605.0, 0.0, 0.0];
+    let to = ends([2.0, e as f64, 1000.0, 0.0, 0.0], free(3600.0, 1500.0));
+    assert_eq!(a.add_route(&to, &pis, 2, true), 0, "{}", a.issues());
+    assert_eq!(a.route_flyovers_flat(), 0, "should retry past branch ramp instead of going flat");
+    let js = junctions(&a);
+    assert_eq!(js.len(), 2, "expected J and J3: {js:?}");
+    let net = &a.w.net;
+    for &j in &js {
+        assert!(!junction_crosses(net, j), "moves cross at {j}");
+        assert_eq!(net.node_level[j as usize], Lv::GROUND, "junction {j} should be at ground level");
+    }
+    // J3 must be past the elevated stretch (PI3 at x=2050), confirming the ramp/viaduct spots were skipped
+    let j3_x = js.iter().map(|&j| net.node_x[j as usize]).fold(f64::MIN, f64::max);
+    assert!(j3_x > 2050.0, "expected J3 past branch ramp/viaduct (x > 2050), got {j3_x:.1}");
+}
+
+/// T-6484: where 160 m ramps do not fit a short branch, the automatic flyover falls back to 120 m
+/// (`RAMP_FLOOR`) instead of going flat.
+#[test]
+fn t6484_flyover_falls_back_to_floor_where_room_is_tight() {
+    let mut a = api();
+    a.set_design_speed(60.0);
+    a.set_flyover_speed(FLYOVER_KMH);
+    let th = 30.0f64.to_radians();
+    // 380 m branch at 30 degrees (limit 330 m -> J3 at (286, 165), ~180 m from crossing at 214.5):
+    // under 194.5 m (160 m ramp_room), over 154.5 m (120 m ramp_room)
+    assert_eq!(flyover_y(&mut a, 0.0, 1.0, (1000.0 + 380.0 * th.cos(), 380.0 * th.sin())), 0, "{}", a.issues());
+    assert_eq!(a.route_flyovers_flat(), 0, "expected flyover at 120 m floor instead of flat");
+    let js = junctions(&a);
+    assert_eq!(js.len(), 2, "expected J and J3: {js:?}");
+    let net = &a.w.net;
+    let leg = alive(&a)
+        .into_iter()
+        .find(|&e| net.edge_tracks[e as usize] == 1 && net.edge_vert(e).iter().any(|v| v[1] >= LEVEL_H - 0.01))
+        .expect("expected a ramped crossing leg");
+    assert_eq!(net.edge_ramp[leg as usize], RAMP_FLOOR as u16, "tight flyover should store RAMP_FLOOR (120 m) ramps");
+}
+
+/// T-6484: when 160 m ramps fit at a lower aimed speed, the flyover keeps 160 m ramps rather than
+/// shrinking to 120 m at the higher aimed speed.
+#[test]
+fn t6484_flyover_keeps_aim_ramp_when_lower_speed_fits() {
+    let mut a = api();
+    a.set_design_speed(160.0);
+    a.set_flyover_speed(FLYOVER_KMH);
+    let th = 30.0f64.to_radians();
+    // 500 m branch at 30 degrees: too short for 80 km/h at 160 m, fits a lower aimed speed at 160 m
+    assert_eq!(flyover_y(&mut a, 0.0, 1.0, (1000.0 + 500.0 * th.cos(), 500.0 * th.sin())), 0, "{}", a.issues());
+    assert_eq!(a.route_flyovers_flat(), 0, "expected a flyover");
+    assert_eq!(junctions(&a).len(), 2);
+    assert!(tightest_leg(&a) < design_radius(FLYOVER_KMH) * 0.98, "expected lower aimed speed, got r={}", tightest_leg(&a));
+    let net = &a.w.net;
+    let leg = alive(&a)
+        .into_iter()
+        .find(|&e| net.edge_tracks[e as usize] == 1 && net.edge_vert(e).iter().any(|v| v[1] >= LEVEL_H - 0.01))
+        .expect("expected a ramped crossing leg");
+    assert_eq!(net.edge_ramp[leg as usize], RAMP_AIM_FLOOR as u16, "flyover should keep 160 m ramp at lower aimed speed");
 }

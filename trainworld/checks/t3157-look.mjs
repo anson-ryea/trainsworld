@@ -8,7 +8,7 @@
 //   node trainworld/checks/t3157-look.mjs [dev url]
 // About 1 minute. Pictures in artifacts/trainworld/t3157-check-*.png.
 import { join } from 'node:path';
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 
 const BASE = process.argv.slice(2).find((a) => /^https?:/.test(a)) ?? 'http://localhost:6201/';
 let fail = 0;
@@ -23,7 +23,7 @@ collectErrors(page, errors);
 const settle = async (ms = 800) => { await page.waitForFunction(() => window.tw.map.loaded() && !window.tw.map.isMoving(), undefined, { timeout: 60000 }); await page.waitForTimeout(ms); };
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
   // a double main, a station on it, a branch from there with the ramp switch on (two single legs and ramps), a line on each
   const junctions = await page.evaluate(async ([c]) => {
@@ -33,13 +33,13 @@ try {
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p.x, n.y - p.y); if (d < bd) { bd = d; best = n.id; } } return best; };
     const w0 = P(-3000, 0), e0 = P(3000, 0), b0 = P(1800, 2200), s0 = P(-1200, 0);
     const before = new Set(tw.world.value.nodes.keys());
-    await cl.edit({ op: 'route', from: { kind: 'free', ...w0, level: 0 }, to: { kind: 'free', ...e0, level: 0 }, pis: [], single: false });
+    await cl.edit({ op: 'route', from: { kind: 'free', ...w0, level: 0 }, to: { kind: 'free', ...e0, level: 0 }, pis: [], tracks: 2 });
     await pause(400);
     const main = tw.world.value.edges.find((e) => e.tracks === 2 && !before.has(e.a));
     await cl.edit({ op: 'addStation', at: { kind: 'edge', edge: main.id, ...s0 }, platform: 200, name: '' });
     await pause(300);
     const S = near(s0);
-    await cl.edit({ op: 'route', from: { kind: 'node', node: S }, to: { kind: 'free', ...b0, level: 0 }, pis: [], single: false, ramp: true, design: 160 });
+    await cl.edit({ op: 'route', from: { kind: 'node', node: S }, to: { kind: 'free', ...b0, level: 0 }, pis: [], tracks: 2, ramp: true, design: 160 });
     await pause(500);
     const [W, E, B] = [near(w0), near(e0), near(b0)];
     for (const n of [W, E, B]) { await cl.edit({ op: 'addStation', at: { kind: 'node', node: n }, platform: 200, name: '' }); await pause(200); }
@@ -57,13 +57,15 @@ try {
   await page.waitForTimeout(1500);
 
   // T-3158: the strokes of lines on single track
-  const widths = await page.evaluate(() => {
+  const widths = await page.evaluate(async () => {
+    const { bandAt } = await import('/src/map/bandConstants.ts');
     const n = window.tw.renderer.net, single = new Set(window.tw.world.value.edges.filter((e) => e.tracks === 1).map((e) => e.id));
     const s = n.lines, seen = new Map();
     for (let i = 0; i < s.count; i++) {
       if (!single.has(s.edge[i])) continue;
       // the width values: its band's `1 - width share` at both ends, and the lane
-      const key = [s.band ? s.band[i * 6 + 2] : 0, s.band ? s.band[i * 6 + 3] : 0, s.lane[i * 2], s.lane[i * 2 + 1]].join('/');
+      const loss = (side) => s.band ? bandAt(s.band, i, side, s.bends, window.tw.renderer.bandPitch).widthLoss : 0;
+      const key = [loss(0), loss(1), s.lane[i * 2], s.lane[i * 2 + 1]].join('/');
       const e = seen.get(s.edge[i]) ?? new Set();
       e.add(key);
       seen.set(s.edge[i], e);
@@ -91,12 +93,12 @@ try {
     const cv = document.createElement('canvas'); cv.width = img.width; cv.height = img.height;
     const cx = cv.getContext('2d', { willReadFrequently: true }); cx.drawImage(img, 0, 0);
     const lc = tw.renderer.levelColours;
-    const colourAt = (h) => { const lh = Math.max(0, Math.min(6, 3 - h)), lo = Math.floor(lh), f = lh - lo, hi = Math.min(6, lo + 1); return [0, 1, 2].map((k) => 255 * (lc[lo * 3 + k] + (lc[hi * 3 + k] - lc[lo * 3 + k]) * f)); };
+    const colourAt = (h) => { const lh = Math.max(0, Math.min(10, 5 - h)), lo = Math.floor(lh), f = lh - lo, hi = Math.min(10, lo + 1); return [0, 1, 2].map((k) => 255 * (lc[lo * 3 + k] + (lc[hi * 3 + k] - lc[lo * 3 + k]) * f)); };
     const out = { ramp: 0, heights: [], match: 0, rows: [], whole: colourAt(0).concat(colourAt(1)) };
     for (let i = 0; i < T.count; i++) {
-      const q0 = Math.floor(T.level[i] / 256), q1 = T.level[i] - q0 * 256;
+      const q0 = Math.floor(T.level[i] / 4096), q1 = T.level[i] - q0 * 4096;
       if (q0 === q1) continue;
-      const h = (q0 + q1) / 2 / 32 - 4;
+      const h = (q0 + q1) / 2 / 20 - 102; // map/levelCode.ts (T-4711)
       const x = (T.seg[i * 4] + T.seg[i * 4 + 2]) / 2, y = (T.seg[i * 4 + 1] + T.seg[i * 4 + 3]) / 2;
       const p = map.project(geo.toLngLat(x, y));
       const px = Math.round(p.x + rect.left), py = Math.round(p.y + rect.top);

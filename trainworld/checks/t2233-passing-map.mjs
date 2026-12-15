@@ -15,7 +15,7 @@
 //   node trainworld/checks/t2233-passing-map.mjs [url] [hours] [local s] [express s] [--count]
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
 
 const OUT = join(ARTIFACTS, 't2233');
 await mkdir(OUT, { recursive: true });
@@ -33,11 +33,8 @@ const check = (ok, what) => { console.log(`${ok ? 'PASS' : 'FAIL'} ${what}`); if
 
 const LAT = 40.3, LNG0 = -79.6, N = 7, STEP_KM = 30, KM = 1 / (111.32 * Math.cos((LAT * Math.PI) / 180));
 const PTS = Array.from({ length: N }, (_, k) => [LNG0 + k * STEP_KM * KM, LAT]);
-/** as trainGuard.ts: a stopping train is on the outer track from its back this much of the lead short
- * of the platform to its front past the lead */
-const PASS_IN = 0.2, PASS_LEAD_M = 100;
-/** as network.ts: NetworkBuffers.passing's stride, and where a line's trains are */
-const STRIDE = 7, OUTER = 1, INNER = 2;
+/** a passing station's 4-track zone reaches ~250 m each side of the station centre */
+const PASS_ZONE_M = 400;
 
 const chrome = await launchChrome({ prefix: 'tw-t2233-', size: [3700, 700] });
 const errors = [];
@@ -45,7 +42,7 @@ try {
   const page = await chrome.ctx.newPage();
   await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', v: 2 })); } catch {} });
   collectErrors(page, errors);
-  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`);
+  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.client, undefined, { timeout: 180000 });
   await page.evaluate(() => window.tw.client.post({ kind: 'sandbox' }));
   await page.waitForTimeout(1000);
@@ -55,10 +52,10 @@ try {
     const xy = PTS.map(([lng, lat]) => { const p = tw.lngLatToPack(lng, lat); return [p.x, p.y]; });
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p[0], n.y - p[1]); if (d < bd) { bd = d; best = n.id; } } return best; };
     const log = [];
-    log.push((await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: 0 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: 0 }, pis: [], single: false, hsr: true, design: 320 }))?.ok);
+    log.push((await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: 0 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: 0 }, pis: [], tracks: 2, hsr: true, design: 320 }))?.ok);
     for (let k = 2; k < xy.length; k++) {
       await pause(250);
-      log.push((await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: 0 }, pis: [], single: false, hsr: true, design: 320 }))?.ok);
+      log.push((await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: 0 }, pis: [], tracks: 2, hsr: true, design: 320 }))?.ok);
     }
     await pause(500);
     for (const [k, p] of xy.entries()) { log.push((await c.edit({ op: 'addStation', at: { kind: 'node', node: near(p) }, platform: 400, name: 'ABCDEFG'[k] }))?.ok); await pause(150); }
@@ -67,7 +64,7 @@ try {
     // 400 m platform to join the running track, short of the 100 m lead
     const ef = tw.world.value.edges.find((e) => (e.a === stops[4] && e.b === stops[5]) || (e.a === stops[5] && e.b === stops[4]));
     const perM = 1 / Math.cos((PTS[4][1] * Math.PI) / 180), E = tw.world.value.nodes.get(stops[4]);
-    log.push(!!ef && (await c.edit({ op: 'route', from: { kind: 'edge', edge: ef.id, x: E.x + 280 * perM, y: E.y }, to: { kind: 'free', x: E.x + 280 * perM, y: E.y - 3000 * perM, level: 0 }, pis: [], single: false, hsr: false, design: 160 }))?.ok);
+    log.push(!!ef && (await c.edit({ op: 'route', from: { kind: 'edge', edge: ef.id, x: E.x + 280 * perM, y: E.y }, to: { kind: 'free', x: E.x + 280 * perM, y: E.y - 3000 * perM, level: 0 }, pis: [], tracks: 2, hsr: false, design: 160 }))?.ok);
     await pause(300);
     log.push((await c.edit({ op: 'constructAll' }))?.ok);
     await pause(600);
@@ -80,18 +77,14 @@ try {
     for (const [line, x] of [[local, HW[0]], [express, HW[1]]])
       await c.edit(COUNT ? { op: 'setTrainCount', line, trains: [x, x, 0] } : { op: 'setHeadway', line, seconds: [x, x, 0] });
     log.push((await c.edit({ op: 'stationUpgrade', nodes: stops.slice(1, 6), bit: 8, on: true }))?.ok);
+    log.push((await c.edit({ op: 'constructAll' }))?.ok);
     await pause(2500);
-    const n = tw.renderer.net, T = n.turnbacks;
-    // the outer tracks' polylines (F_PASSING), each with the lane at its far end (0: back on the running track)
-    const outerEnds = [];
-    for (let i = 0; T && i < T.count; i++) {
-      if (!(T.flags[i] & 1024)) continue;
-      const last = i + 1 >= T.count || !(T.flags[i + 1] & 1024) || T.seg[i * 4 + 2] !== T.seg[i * 4 + 4] || T.seg[i * 4 + 3] !== T.seg[i * 4 + 5];
-      if (last) outerEnds.push([T.edge[i], T.lane ? T.lane[i * 2 + 1] : -1]);
-    }
-    return { log, stops, local, express, passing: n.passing ? Array.from(n.passing) : [], outerEnds, cars: [n.lineCars?.[local] ?? 8, n.lineCars?.[express] ?? 8] };
+    const n = tw.renderer.net, w = tw.world.value;
+    const trackCounts = stops.map((s) => Math.max(0, ...w.edges.filter((e) => e.a === s || e.b === s).map((e) => e.tracks ?? 2)));
+    const stationS = stops.map((_, k) => k * STEP_KM * 1000);
+    return { log, stops, local, express, trackCounts, stationS, cars: [n.lineCars?.[local] ?? 8, n.lineCars?.[express] ?? 8] };
   }, [PTS, HW, COUNT]);
-  console.log('built', JSON.stringify({ ...built, passing: built.passing.length / STRIDE }));
+  console.log('built', JSON.stringify(built));
   // the game as built, for a Rust probe of the same timetable (`SAVE_TO=<file>`)
   if (process.env.SAVE_TO) {
     const dl = page.waitForEvent('download', { timeout: 60000 });
@@ -99,22 +92,7 @@ try {
     await writeFile(process.env.SAVE_TO, await readFile(await (await dl).path()));
   }
   check(built.log.every(Boolean), 'the test line was built, a spur 280 m past E, passing tracks at B to F');
-  // where each line's trains are at passing stations, along run 0 (m): on the outer track (stopsOf) or
-  // the running track (through: running through, or stopping beside a slower line, T-2248)
-  const stopsOf = new Map(), through = new Map(), innerOf = new Map();
-  for (let k = 0; k + STRIDE <= built.passing.length; k += STRIDE) {
-    const [line, d, ph, node, where, lin, lout] = built.passing.slice(k, k + STRIDE);
-    const m = where === OUTER ? stopsOf : through;
-    if (!m.has(line)) m.set(line, []);
-    m.get(line).push([d, ph, node, lin, lout]);
-    if (where === INNER) innerOf.set(line, [...(innerOf.get(line) ?? []), node]);
-  }
-  check((stopsOf.get(built.local)?.length ?? 0) === 5 && (through.get(built.express)?.length ?? 0) === 5, `the local stands on the outer track at 5 passing stations, the express is on the running track at 5 (${stopsOf.get(built.local)?.length ?? 0}, ${through.get(built.express)?.length ?? 0})`);
-  check(JSON.stringify(innerOf.get(built.express) ?? []) === JSON.stringify([built.stops[3]]) && !innerOf.has(built.local), `T-2248: the express stops on the running track at D, beside the local (${JSON.stringify(innerOf.get(built.express) ?? [])})`);
-  const eLeads = (stopsOf.get(built.local) ?? []).find((p) => p[2] === built.stops[4]);
-  check(!!eLeads && Math.abs(eLeads[3] - PASS_LEAD_M) < 1e-3 && Math.abs(eLeads[4] - 80) < 2, `T-2248: E's outer track joins 100 m out towards D and ${eLeads?.[4]?.toFixed(1)} m out towards the spur 280 m away`);
-  const loose = built.outerEnds.filter((x) => x[1] !== 0);
-  check(built.outerEnds.length === 20 && !loose.length, `every outer track ends back on the running track (${built.outerEnds.length} ends, ${loose.length} not: ${JSON.stringify(loose)})`);
+  check(built.trackCounts.join(',') === '2,4,4,4,4,4,2', `four tracks at the five middle stations (${built.trackCounts.join(',')})`);
 
   await page.evaluate(([lng, lat]) => window.tw.map.jumpTo({ center: [lng, lat], zoom: 10.0 }), PTS[3]);
   // (the whole line in the guard's view: it holds only trains in or near it)
@@ -154,21 +132,21 @@ try {
       requestAnimationFrame(step);
     });
     c.setRunning(false);
-    return { frames, error, passedBy: r.guard.passedBy, wall: performance.now() - w0, pv: tw.profiles.PROFILE_VARS };
+    return { frames, error, wall: performance.now() - w0, pv: tw.profiles.PROFILE_VARS };
   }, [HOURS, [built.local, built.express]]);
   check(!run.error, `the sampling ran${run.error ? ': ' + run.error : ''}`);
   const f = run.frames;
   const halfOf = (line) => Math.min(Math.max(1, line === built.local ? built.cars[0] : built.cars[1]) * 20) / 2;
-  // the passing station whose outer track a train is on, or null
+  // the passing station (B..F) whose 4-track zone a train is in, or null
   const outer = (x) => {
-    const [, line, rn, s, , L] = x, h = halfOf(line);
-    for (const [d, ph, node, lb, la] of stopsOf.get(line) ?? []) {
-      const at = rn === 0 ? d : L - d, [lin, lout] = rn === 0 ? [lb, la] : [la, lb];
-      if (s - h >= at - ph - PASS_IN * lin && s + h <= at + ph + lout) return node;
+    const [, , rn, s, , L] = x;
+    const d0 = rn === 0 ? s : L - s;
+    for (let k = 1; k <= 5; k++) {
+      if (Math.abs(d0 - built.stationS[k]) <= PASS_ZONE_M) return built.stops[k];
     }
     return null;
   };
-  const besides = (a, b) => { const oa = outer(a), ob = outer(b); return (oa !== null && (through.get(b[1]) ?? []).some((p) => p[2] === oa)) || (ob !== null && (through.get(a[1]) ?? []).some((p) => p[2] === ob)); };
+  const besides = (a, b) => { const oa = outer(a), ob = outer(b); return oa !== null && oa === ob && a[1] !== b[1]; };
   // away from the run's ends, where trains turn (they stand there for their next trip)
   const midRun = (x) => x[3] > 1000 && x[3] < x[5] - 1000;
   let overlaps = 0, besideFrames = 0, passes = 0, passesBad = 0, lagMax = 0;
@@ -204,7 +182,7 @@ try {
         const o = outer(y);
         const name = o === null ? 'none' : nodeName.get(o);
         where[name] = (where[name] ?? 0) + 1;
-        if (o === null || !(through.get(built.express) ?? []).some((p) => p[2] === o)) { passesBad++; if (bad.length < 10) bad.push({ pass: true, t: f[k][0], x, y }); }
+        if (o === null) { passesBad++; if (bad.length < 10) bad.push({ pass: true, t: f[k][0], x, y }); }
       }
     }
   }
@@ -237,7 +215,7 @@ try {
   // which of its timetables (0: the slot's, k: its kth train-by-train version) each run's trips ran
   const vars = {};
   for (const [, tr] of f) for (const x of tr) { const k = `${x[1] === built.local ? 'local' : 'express'} run ${x[2]}`; (vars[k] ??= new Set()).add(x[4] % run.pv); }
-  const res = { headways: HW, count: COUNT, vars: Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, [...v].sort((a, b) => a - b)])), leaveTimetable: leaveT, leaveMap: leaveM, frames: f.length, gameHours: f.length ? +((f[f.length - 1][0] - f[0][0]) / 3600).toFixed(2) : 0, wallS: +(run.wall / 1000).toFixed(0), passes, where, passesBad, overlaps, besideFrames, guardBeside: run.passedBy, lagMax, lags, bad };
+  const res = { headways: HW, count: COUNT, vars: Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, [...v].sort((a, b) => a - b)])), leaveTimetable: leaveT, leaveMap: leaveM, frames: f.length, gameHours: f.length ? +((f[f.length - 1][0] - f[0][0]) / 3600).toFixed(2) : 0, wallS: +(run.wall / 1000).toFixed(0), passes, where, passesBad, overlaps, besideFrames, lagMax, lags, bad };
   console.log(JSON.stringify(res));
   await writeFile(join(OUT, `passing-map${TAG}.json`), JSON.stringify(res));
   if (process.env.DUMP) await writeFile(process.env.DUMP, JSON.stringify(f));
@@ -276,7 +254,7 @@ try {
       requestAnimationFrame(step);
     });
     return found;
-  }, [built.local, built.express, (stopsOf.get(built.local) ?? []).find((p) => p[2] === E)?.[0] ?? 0]);
+  }, [built.local, built.express, built.stationS[shotK] ?? 0]);
   check(!!shotAt, `an express caught passing a local standing at ${EN}${shotAt ? ' at ' + new Date(shotAt.t * 1000).toISOString().slice(11, 19) : ''}`);
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.evaluate(([lng, lat]) => window.tw.map.jumpTo({ center: [lng, lat], zoom: 15 }), PTS[shotK]);

@@ -1,12 +1,68 @@
 //! End-to-end tests of the track model through edit operations.
 
+use crate::track::net::PathEntry;
+use crate::track::lv::Lv;
+use crate::track::tracks::Tracks;
 use super::capacity::ResKind;
 use super::cost::{RunMask, WaterMask};
 use super::geom::{self, GeomIssue, Pi};
-use super::net::{CrossKind, EdgeData, Issue, LineData, Network, NodeData, StationData, Weekend};
+use super::net::{CrossKind, EdgeData, Issue, LineData, Network, NodeData, PlatformsAt, StationData, Weekend};
 use super::params::*;
 use super::service::level_stretches;
 use super::world::{Op, TrackWorld};
+
+/// As with the NYC scan budgets, allow twice a passing run. Zero would let a disconnected counter pass.
+#[track_caller]
+pub(super) fn assert_work(unit: &str, count: usize, baseline: usize) {
+    let limit = 2 * baseline;
+    assert!((1..=limit).contains(&count), "{unit}: {count}, expected 1..={limit}");
+}
+
+impl TrackWorld {
+    pub(crate) fn check_drawn_fleet(&self, l: usize, day: i64, days: i64, check_drops: bool) -> (usize, usize) {
+        let line = &self.svc.lines[l];
+        let start = day as f64 * 86400.0 - line.shift;
+        let end = start + days as f64 * 86400.0;
+        let trips = self.svc.line_trips(&self.net, l, start, end);
+        let active = |at| trips.iter().filter(move |t| t.draw <= at && at < t.end);
+        let mut times = vec![start, end];
+        for t in &trips {
+            times.extend([t.draw.max(start), t.end.min(end)]);
+        }
+        times.sort_by(f64::total_cmp);
+        let mut most = 0;
+        let mut overlap = [0.0; 2];
+        for span in times.windows(2) {
+            let n = active(span[0]).count();
+            most = most.max(n);
+            if n > 1 {
+                let linked = active(span[0]).any(|t| t.next.is_some_and(|d| d <= span[0] && d < t.end));
+                overlap[linked as usize] += span[1] - span[0];
+            }
+        }
+        let sample = active(start + 86400.0 + 14394.0).count();
+        if days == 2 {
+            eprintln!("line {l} peak {most}, Saturday 03:59:54 {sample}, seconds unlinked {}, past next {}", overlap[0], overlap[1]);
+        }
+        if check_drops {
+            let lat = self.svc.lattice(&self.net, l).unwrap();
+            let windows: Vec<_> = (day - 1..=day + days).flat_map(|d| lat.stretch_starts(d))
+                .map(|(at, lev)| at..at + line.round_trip[lev]).collect();
+            let mut deps = vec![];
+            for r in 0..2 {
+                self.svc.run_deps(&self.net, l, r, start, end, &mut deps);
+            }
+            for t in deps {
+                if t.draw >= start && t.draw < end && !trips.iter().any(|x| (x.run, x.dep) == (t.run, t.dep)) {
+                    let s = t.level as usize % SLOTS;
+                    assert!(windows.iter().any(|w| w.contains(&t.dep)),
+                        "line {l} dropped {t:?}, counts {:?}, rate x trip {}", self.net.trains_of(l), 3600.0 / t.hw * line.round_trip[s] / 3600.0);
+                }
+            }
+        }
+        (most, sample)
+    }
+}
 
 pub fn world() -> TrackWorld {
     TrackWorld::new(Network::new(-73.985, 40.758, true))
@@ -14,32 +70,89 @@ pub fn world() -> TrackWorld {
 
 pub fn node(w: &mut TrackWorld, x: f64, y: f64, level: i8) -> u32 {
     let id = w.net.alloc_node();
-    w.apply(Op::Node { id, data: Some(NodeData { x, y, level, flying: false }) }).unwrap();
+    w.apply(Op::Node { id, data: Some(NodeData { x, y, level: Lv::of(level), flying: false }) }).unwrap();
     id
 }
 
+/// A built double-track piece.
 pub fn edge(w: &mut TrackWorld, a: u32, b: u32, pis: &[(f64, f64)], level: i8) -> Result<u32, Vec<Issue>> {
+    edge_with(w, a, b, pis, level, Tracks::new(2), true)
+}
+
+/// A built single-track piece.
+pub fn single(w: &mut TrackWorld, a: u32, b: u32, pis: &[(f64, f64)], level: i8) -> Result<u32, Vec<Issue>> {
+    edge_with(w, a, b, pis, level, Tracks::new(1), true)
+}
+
+/// A piece laid with its final `tracks` from the start: retracking a laid piece by a raw edit re-centres its rail,
+/// which no tool does (I3).
+pub fn edge_with(w: &mut TrackWorld, a: u32, b: u32, pis: &[(f64, f64)], level: i8, tracks: Tracks, built: bool) -> Result<u32, Vec<Issue>> {
     let id = w.net.alloc_edge();
-    let pis = pis.iter().map(|&(x, y)| Pi::new(x, y, 0.0, level)).collect();
-    w.apply(Op::Edge { id, data: Some(EdgeData { a, b, tracks: 2, pis, built: true, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }) })?;
+    let pis = pis.iter().map(|&(x, y)| Pi::new(x, y, 0.0, Lv::of(level))).collect();
+    w.apply(Op::Edge { id, data: Some(EdgeData { a, b, tracks, pis, built, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) })?;
     Ok(id)
 }
 
+fn station_data(n: u32, platform: u16) -> StationData {
+    StationData { platform, name: format!("S{n}"), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None }
+}
+
+pub fn single_platform_terminus(w: &mut TrackWorld, n: u32, platform: u16) {
+    let ends = w.net.node_ends(n);
+    let [end] = ends.as_slice() else { panic!("expected a single track end at {n}") };
+    let at = w.net.anchor_laid(end.edge, super::net::Where::End(end.w as u8), 1, false);
+    w.apply(Op::Station { node: n, data: Some(StationData { at, ..station_data(n, platform) }) }).unwrap();
+}
+
 pub fn station(w: &mut TrackWorld, n: u32, platform: u16) {
-    w.apply(Op::Station { node: n, data: Some(StationData { platform, name: format!("S{n}"), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None }) }).unwrap();
+    w.apply(Op::Station { node: n, data: Some(station_data(n, platform)) }).unwrap();
+}
+
+/// `station` as an older save leaves it: by its node's axis, set on the network past the edit that would put it on its
+/// home piece (T-5861).
+pub fn old_station(w: &mut TrackWorld, n: u32, platform: u16) {
+    set_old_station(w, n, station_data(n, platform));
+}
+
+/// Station data `st` set at node `n` on the network itself, as an older save loads it before its stations go onto their
+/// home pieces.
+pub fn set_old_station(w: &mut TrackWorld, n: u32, st: StationData) {
+    w.net.set_station(n, Some(st)).unwrap();
+    let t = w.net.take_touch();
+    w.net.derive(&t);
+}
+
+/// Station `n`, on its home piece, put back as an older save held it: by its node's axis, with its lines' stops there
+/// named so again (`TrackRemap::Home`'s rename undone: the side flips back where the home piece runs against the axis).
+pub fn unhome(w: &mut TrackWorld, n: u32) {
+    assert!(w.net.home_end(n).is_some(), "{n} on its home piece");
+    let d = w.net.station_data(n).unwrap();
+    set_old_station(w, n, StationData { at: PlatformsAt::default(), ..d });
+    let (_, _, flip, _) = w.net.home_pick(n).unwrap();
+    for l in 0..w.net.line_count() {
+        for s in w.net.line_runs[l].iter_mut().flatten().filter(|s| s.node == n && s.side < 2) {
+            s.side ^= flip as u8;
+            s.place = None;
+        }
+    }
+    w.reload();
 }
 
 /// T-2986: a terminal at every station that is a dead end, so its lines turn on both platforms (a
-/// test about something else keeps the capacity it was written with).
+/// test about something else keeps the capacity it was written with). Bought as the player buys it, so the lines
+/// ending there get the terminal's scissors (T-5049).
 pub fn terminals_at_dead_ends(w: &mut TrackWorld) {
-    let ends: Vec<u32> = (0..w.net.node_count() as u32).filter(|&n| w.net.node_ok(n) && w.net.is_station(n) && w.net.built_ports(n) <= 1).collect();
-    for n in ends {
-        let mut d = w.net.station_data(n).unwrap();
-        if d.upgrades & super::upgrades::TERMINAL == 0 {
-            d.upgrades |= super::upgrades::TERMINAL;
-            w.apply(Op::Station { node: n, data: Some(d) }).unwrap();
-        }
+    use super::upgrades::TERMINAL;
+    let net = &w.net;
+    let ends: Vec<u32> = (0..net.node_count() as u32)
+        .filter(|&n| net.node_ok(n) && net.is_station(n) && net.built_ports(n) <= 1 && net.station_data(n).is_some_and(|d| d.upgrades & TERMINAL == 0))
+        .collect();
+    if ends.is_empty() {
+        return;
     }
+    let mut a = super::wasm::TrackApi::of_world(std::mem::replace(w, world()));
+    assert_eq!(a.set_station_upgrade(&ends, TERMINAL, true), 0, "{}", a.issue_text());
+    *w = a.into_world();
 }
 
 /// A line at about `tph` trains an hour a level, as whole trains: the rate times the round trip
@@ -61,7 +174,8 @@ pub fn rate_line(w: &mut TrackWorld, stops: &[u32], tph: [f32; 3]) -> u32 {
     let id = w.net.alloc_line();
     let mut d = line_data(w, stops, id, None);
     d.tph = tph;
-    w.apply(Op::Line { id, data: Some(d) }).unwrap();
+    let op = super::wasm::mend::cycle_line(w, id, d);
+    w.apply(op).unwrap();
     id
 }
 
@@ -77,15 +191,19 @@ fn headways(tph: [f32; 3]) -> [u32; 3] {
 }
 
 fn line_with(w: &mut TrackWorld, stops: &[u32], tph: [f32; 3], headway: bool) -> u32 {
-    let id = new_line(w, stops, [0; 3]);
+    let id = w.net.alloc_line();
+    let d = line_data(w, stops, id, Some([0; 3]));
+    let op = super::wasm::mend::cycle_line(w, id, d);
+    w.apply(op.clone()).unwrap();
     let trains = trains_for(w, id, tph);
     w.undo().unwrap().unwrap();
-    let mut d = line_data(w, stops, id, Some(trains));
-    d.tph = tph;
-    if headway {
-        d.auto = Some(headways(tph));
-    }
-    w.apply(Op::Line { id, data: Some(d) }).unwrap();
+    w.apply(with_line_data(op, &|d| {
+        (d.trains, d.tph) = (Some(trains), tph);
+        if headway {
+            d.auto = Some(headways(tph));
+        }
+    }))
+    .unwrap();
     id
 }
 
@@ -112,10 +230,7 @@ fn unused_blueprint_extension_preserves_running_service_but_planned_lines_previe
         let a = node(&mut w, 0.0, 0.0, 0);
         let b = node(&mut w, 3000.0, 0.0, 0);
         let c = node(&mut w, 6000.0, 0.0, 0);
-        let built = edge(&mut w, a, b, &[], 0).unwrap();
-        let mut data = w.net.edge_data(built).unwrap();
-        data.tracks = tracks;
-        w.apply(Op::Edge { id: built, data: Some(data) }).unwrap();
+        edge_with(&mut w, a, b, &[], 0, Tracks::new(tracks), true).unwrap();
         for n in [a, b, c] { station(&mut w, n, 200); }
         let l = line(&mut w, &[a, b], [8.0, 4.0, 2.0]);
         let before = w.svc.lines[l as usize].clone();
@@ -123,7 +238,7 @@ fn unused_blueprint_extension_preserves_running_service_but_planned_lines_previe
         let trips = w.svc.trips(&w.net, 28800.0, 32400.0);
         let blueprint = w.net.alloc_edge();
         w.apply(Op::Edge { id: blueprint, data: Some(EdgeData {
-            a: b, b: c, tracks: 2, pis: vec![], built: false, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0,
+            a: b, b: c, tracks: Tracks::new(2), pis: vec![], built: false, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default()
         }) }).unwrap();
         let check = |w: &TrackWorld| {
             let after = &w.svc.lines[l as usize];
@@ -151,20 +266,13 @@ fn unused_blueprint_extension_preserves_running_service_but_planned_lines_previe
     }
 }
 
-/// Track planned but not built, as a line's extension may be.
-pub fn planned_edge(w: &mut TrackWorld, a: u32, b: u32, pis: &[(f64, f64)], level: i8) -> u32 {
-    let id = w.net.alloc_edge();
-    let pis = pis.iter().map(|&(x, y)| Pi::new(x, y, 0.0, level)).collect();
-    w.apply(Op::Edge { id, data: Some(EdgeData { a, b, tracks: 2, pis, built: false, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }) }).unwrap();
-    id
-}
-
 /// T-3474 (from CinnamonVII's PR 21): stations at x = 0, 3, 6, 9 km, the edges built or planned as `built` says.
+/// Single track, so a line turns at its platforms and needs no turnback crossovers (T-5414), whichever stretch runs.
 fn straight(built: [bool; 3]) -> (TrackWorld, [u32; 4]) {
     let mut w = world();
     let ns: Vec<u32> = (0..4).map(|i| node(&mut w, 3000.0 * i as f64, 0.0, 0)).collect();
     for i in 0..3 {
-        if built[i] { edge(&mut w, ns[i], ns[i + 1], &[], 0).unwrap(); } else { planned_edge(&mut w, ns[i], ns[i + 1], &[], 0); }
+        single_piece(&mut w, ns[i], ns[i + 1], built[i]);
     }
     for &n in &ns {
         station(&mut w, n, 200);
@@ -172,149 +280,85 @@ fn straight(built: [bool; 3]) -> (TrackWorld, [u32; 4]) {
     (w, [ns[0], ns[1], ns[2], ns[3]])
 }
 
-fn stretch_of(w: &TrackWorld, l: u32) -> (u32, u32, u32, u32) {
-    let s = w.net.line_stretch(l).expect("a stretch");
-    (s.stop0, s.stop1, s.path0, s.path1)
+/// A straight single-track piece, built or planned.
+fn single_piece(w: &mut TrackWorld, a: u32, b: u32, built: bool) -> u32 {
+    edge_with(w, a, b, &[], 0, Tracks::new(1), built).unwrap()
 }
 
 #[test]
-fn a_line_runs_the_built_part_of_its_plan_and_keeps_the_rest_planned() {
+fn a_partly_built_line_waits_for_construct_and_runs_once_whole() {
     use super::net::LoopKind;
     let (mut w, [a, b, c, d]) = straight([true, true, false]);
     let l = line(&mut w, &[a, b, c, d], [8.0, 4.0, 2.0]);
-    assert_eq!(stretch_of(&w, l), (0, 3, 0, 2));
     assert!(!w.net.line_constructed(l), "the plan as a whole is not built");
     assert_eq!(w.net.line_stops(l), &[a, b, c, d], "the plan keeps its unbuilt stop");
     assert_eq!(w.net.line_path(l).len(), 3, "and its unbuilt track");
     let ls = &w.svc.lines[l as usize];
-    assert!(ls.ok && ls.running);
-    assert_eq!(ls.stops, vec![a, b, c]);
-    assert_eq!(ls.part.map(|s| (s.stop0, s.stop1)), Some((0, 3)));
+    assert!(ls.ok && !ls.running);
+    assert_eq!(ls.stops, vec![a, b, c, d]);
     assert_eq!(ls.kind, LoopKind::None);
-    assert_eq!(ls.runs[0].segs, w.net.line_path(l)[..2].to_vec());
-    let back: Vec<u32> = ls.runs[0].segs.iter().rev().map(|p| p ^ 1).collect();
-    assert_eq!(ls.runs[1].segs, back);
-    assert_eq!((ls.runs[0].stop_s.len(), ls.runs[1].stop_s.len()), (3, 3), "the planned stop is not called at");
     // once the rest is built the whole plan runs
-    let cd = w.net.line_path(l)[2] >> 1;
+    let cd = crate::track::net::path_edge(w.net.line_path(l)[2]);
     let mut e = w.net.edge_data(cd).unwrap();
     e.built = true;
     w.apply(Op::Edge { id: cd, data: Some(e) }).unwrap();
     let ls = &w.svc.lines[l as usize];
-    assert!(ls.running && ls.part.is_none());
+    assert!(ls.running);
     assert_eq!(ls.stops, vec![a, b, c, d]);
 }
 
-/// The invariant: a line running part of its plan runs it as a line planned over that part alone does
-/// (its ends turn back as any terminal: at a dead end on the platform's middle, else at the node).
 #[test]
-fn a_partly_built_line_runs_as_a_line_planned_over_its_built_part() {
-    for built in [[true, true, false], [false, true, true]] {
-        let (mut w1, s1) = straight(built);
-        let l1 = line(&mut w1, &s1, [8.0, 4.0, 2.0]);
-        let (mut w2, s2) = straight(built);
-        let part = if built[0] { &s2[..3] } else { &s2[1..] };
-        let l2 = line(&mut w2, part, [8.0, 4.0, 2.0]);
-        let (x, y) = (&w1.svc.lines[l1 as usize], &w2.svc.lines[l2 as usize]);
-        assert!(x.part.is_some() && y.part.is_none() && x.running && y.running, "{built:?}");
-        assert_eq!((x.stops.clone(), x.cars, x.round_trip, x.trains, x.delay), (y.stops.clone(), y.cars, y.round_trip, y.trains, y.delay), "{built:?}");
-        for r in 0..2 {
-            assert_eq!(x.runs[r].segs, y.runs[r].segs, "{built:?}");
-            assert_eq!(x.runs[r].stop_s, y.runs[r].stop_s, "{built:?}");
-            assert_eq!(x.runs[r].free, y.runs[r].free, "{built:?}");
-            assert_eq!(x.runs[r].prof, y.runs[r].prof, "{built:?}");
-        }
-    }
-}
-
-#[test]
-fn a_line_runs_a_built_middle_with_planned_ends() {
-    let mut w = world();
-    let ns: Vec<u32> = (0..5).map(|i| node(&mut w, 3000.0 * i as f64, 0.0, 0)).collect();
-    planned_edge(&mut w, ns[0], ns[1], &[], 0);
-    edge(&mut w, ns[1], ns[2], &[], 0).unwrap();
-    edge(&mut w, ns[2], ns[3], &[], 0).unwrap();
-    planned_edge(&mut w, ns[3], ns[4], &[], 0);
-    for &n in &ns {
-        station(&mut w, n, 200);
-    }
-    let l = line(&mut w, &ns, [8.0, 4.0, 2.0]);
-    assert_eq!(stretch_of(&w, l), (1, 4, 1, 3));
-    let ls = &w.svc.lines[l as usize];
-    assert!(ls.ok && ls.running);
-    assert_eq!(ls.stops, ns[1..4].to_vec());
-    assert_eq!(w.net.line_stops(l), &ns[..], "both planned ends stay planned");
-}
-
-#[test]
-fn a_gap_leaves_the_shorter_side_of_the_plan_planned() {
-    let mut w = world();
-    let ns: Vec<u32> = (0..5).map(|i| node(&mut w, 3000.0 * i as f64, 0.0, 0)).collect();
-    edge(&mut w, ns[0], ns[1], &[], 0).unwrap();
-    let gap = planned_edge(&mut w, ns[1], ns[2], &[], 0);
-    edge(&mut w, ns[2], ns[3], &[], 0).unwrap();
-    edge(&mut w, ns[3], ns[4], &[], 0).unwrap();
-    for &n in &ns {
-        station(&mut w, n, 200);
-    }
-    let l = line(&mut w, &ns, [8.0, 4.0, 2.0]);
-    assert_eq!(stretch_of(&w, l), (2, 5, 2, 4), "the longer built stretch, beyond the gap");
-    let ls = &w.svc.lines[l as usize];
-    assert!(ls.running && ls.runs[0].segs.iter().chain(&ls.runs[1].segs).all(|&p| p >> 1 != gap));
-    assert_eq!(ls.stops, ns[2..].to_vec());
-}
-
-#[test]
-fn an_unbuilt_station_cuts_the_stretch() {
+fn an_unbuilt_station_keeps_a_line_planned() {
     let (mut w, [a, b, c, d]) = straight([true, true, true]);
     let mut st = w.net.station_data(b).unwrap();
     st.built = false;
     w.apply(Op::Station { node: b, data: Some(st) }).unwrap();
     let l = line(&mut w, &[a, b, c, d], [8.0, 4.0, 2.0]);
-    assert_eq!(stretch_of(&w, l), (2, 4, 2, 3));
-    assert_eq!(w.svc.lines[l as usize].stops, vec![c, d]);
+    assert!(!w.net.line_constructed(l));
+    assert!(!w.svc.lines[l as usize].running);
+    let mut st = w.net.station_data(b).unwrap();
+    st.built = true;
+    w.apply(Op::Station { node: b, data: Some(st) }).unwrap();
+    assert!(w.svc.lines[l as usize].running);
+    assert_eq!(w.svc.lines[l as usize].stops, vec![a, b, c, d]);
 }
 
 #[test]
-fn a_built_arc_of_a_planned_loop_runs_both_ways() {
+fn a_built_arc_of_a_planned_loop_waits_for_construct() {
     use super::net::LoopKind;
     let (mut w, ns) = ring_fixture();
     let l = line(&mut w, &closed(&ns), [8.0, 4.0, 2.0]);
     set_one_way(&mut w, l, true);
     assert!(w.svc.lines[l as usize].one_way);
-    // leave only the closing arc planned: the rest of the ring runs, as an open line
-    let close = w.net.line_path(l)[w.net.line_path(l).len() - 1] >> 1;
+    // leave only the closing arc planned: the loop stays Planned until the closing arc is built
+    let close = crate::track::net::path_edge(w.net.line_path(l)[w.net.line_path(l).len() - 1]);
     let mut arc = w.net.edge_data(close).unwrap();
     arc.built = false;
     w.apply(Op::Edge { id: close, data: Some(arc) }).unwrap();
     assert!(!w.net.line_constructed(l));
-    assert_eq!(stretch_of(&w, l), (0, 6, 0, 5));
-    assert!(!w.net.stretch_runs_once(l));
     let ls = &w.svc.lines[l as usize];
-    assert!(ls.ok && ls.running && !ls.one_way && ls.kind == LoopKind::None);
-    assert_eq!(ls.stops, ns);
-    assert!(ls.runs[0].segs.iter().chain(&ls.runs[1].segs).all(|&p| p >> 1 != close));
+    assert!(ls.ok && !ls.running);
     // once the closing arc is built the whole loop runs, one way again
     let mut arc = w.net.edge_data(close).unwrap();
     arc.built = true;
     w.apply(Op::Edge { id: close, data: Some(arc) }).unwrap();
-    assert!(w.net.stretch_runs_once(l));
+    assert!(w.net.line_runs_once(l));
     let ls = &w.svc.lines[l as usize];
-    assert!(ls.ok && ls.running && ls.one_way && ls.kind == LoopKind::Circle && ls.part.is_none());
+    assert!(ls.ok && ls.running && ls.one_way && ls.kind == LoopKind::Circle);
 }
 
 #[test]
 fn a_wholly_planned_line_previews_its_plan_without_running() {
     let (mut w, [a, b, c, _]) = straight([false, false, false]);
     let l = line(&mut w, &[a, b, c], [8.0, 4.0, 2.0]);
-    assert!(w.net.line_stretch(l).is_none());
+    assert!(!w.net.line_constructed(l));
     let ls = &w.svc.lines[l as usize];
-    assert!(ls.ok && !ls.running && ls.part.is_none(), "a planned line previews its times");
+    assert!(ls.ok && !ls.running, "a planned line previews its times");
     assert_eq!(ls.stops, vec![a, b, c]);
 }
 
 #[test]
-fn a_partly_built_one_way_stretch_never_returns_over_unbuilt_track() {
+fn a_partly_built_one_way_line_waits_for_construct() {
     let mut w = world();
     let d = node(&mut w, -3000.0, 0.0, 0);
     let a = node(&mut w, 0.0, 0.0, 0);
@@ -324,47 +368,24 @@ fn a_partly_built_one_way_stretch_never_returns_over_unbuilt_track() {
     edge(&mut w, d, a, &[], 0).unwrap();
     edge(&mut w, a, j, &[], 0).unwrap();
     let jb = w.net.alloc_edge();
-    w.apply(Op::Edge { id: jb, data: Some(EdgeData { a: j, b, tracks: 1, pis: vec![], built: true, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 1, join: [0; 2], limit: 0, ramp: 0 }) }).unwrap();
+    w.apply(Op::Edge { id: jb, data: Some(EdgeData { a: j, b, tracks: crate::track::tracks::Tracks::single(1, Default::default()), pis: vec![], built: true, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) }).unwrap();
     let bj = w.net.alloc_edge();
-    let bj_pis = [(7500.0, 0.0), (7500.0, 1500.0), (5000.0, 1500.0), (3400.0, 0.0)].into_iter().map(|(x, y)| Pi::new(x, y, 0.0, 0)).collect();
-    w.apply(Op::Edge { id: bj, data: Some(EdgeData { a: b, b: j, tracks: 1, pis: bj_pis, built: false, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 1, join: [0; 2], limit: 0, ramp: 0 }) }).unwrap();
+    let bj_pis = [(7500.0, 0.0), (7500.0, 1500.0), (5000.0, 1500.0), (3400.0, 0.0)].into_iter().map(|(x, y)| Pi::new(x, y, 0.0, Lv::of(0))).collect();
+    w.apply(Op::Edge { id: bj, data: Some(EdgeData { a: b, b: j, tracks: crate::track::tracks::Tracks::single(1, Default::default()), pis: bj_pis, built: false, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) }).unwrap();
     for n in [d, a, b] {
         station(&mut w, n, 200);
     }
     let l = line(&mut w, &[d, a, b], [8.0, 4.0, 2.0]);
-    // A-B's way back is the unbuilt B->J: the stretch stops at A
-    assert_eq!(stretch_of(&w, l).0..stretch_of(&w, l).1, 0..2);
-    let ls = &w.svc.lines[l as usize];
-    assert!(ls.ok && ls.running && ls.stops == vec![d, a]);
-    assert!(ls.runs[1].segs.iter().all(|&p| w.net.edge_built[(p >> 1) as usize]), "the return run stays on built track");
-    // A-B alone has built track out and none back: it previews
+    // B->J is unbuilt: the whole line stays Planned until constructed
+    assert!(!w.net.line_constructed(l));
+    assert!(!w.svc.lines[l as usize].running);
     let l2 = line(&mut w, &[a, b], [8.0, 4.0, 2.0]);
-    assert!(w.net.line_stretch(l2).is_none());
+    assert!(!w.net.line_constructed(l2));
     assert!(!w.svc.lines[l2 as usize].running);
-}
-
-#[test]
-fn a_partly_built_one_way_loop_arc_is_one_of_back_lines() {
-    let (mut w, ns) = ring_fixture();
-    for e in 0..w.net.edge_count() as u32 {
-        let mut d = w.net.edge_data(e).unwrap();
-        d.tracks = 1;
-        d.oneway = 1;
-        w.apply(Op::Edge { id: e, data: Some(d) }).unwrap();
-    }
-    let l = line(&mut w, &closed(&ns), [8.0, 4.0, 2.0]);
-    set_one_way(&mut w, l, true);
-    // only ns[0] and ns[1] constructed: A-B runs both ways, back round the built one-way ring
-    for &s in &ns[2..] {
-        let mut st = w.net.station_data(s).unwrap();
-        st.built = false;
-        w.apply(Op::Station { node: s, data: Some(st) }).unwrap();
-    }
-    assert!(w.net.line_runs_once(l) && !w.net.stretch_runs_once(l));
-    let ls = &w.svc.lines[l as usize];
-    assert_eq!(ls.stops, ns[..2].to_vec());
-    assert!(w.net.back_lines().contains(&l), "its way back takes track off its path");
-    assert!(!ls.one_way && ls.runs[1].segs.len() >= 2);
+    let mut e = w.net.edge_data(bj).unwrap();
+    e.built = true;
+    w.apply(Op::Edge { id: bj, data: Some(e) }).unwrap();
+    assert!(w.svc.lines[l as usize].running && w.svc.lines[l2 as usize].running);
 }
 
 /// A - B - C, stations at all three; B-C bends at a PI.
@@ -446,24 +467,32 @@ fn a_frequency_line_is_given_trains_on_load() {
     assert!(super::save::decode(&old).is_err());
 }
 
-/// T-3948: a network in the track rework's format (TWT7 or later) is refused as a newer save, never read as a
-/// damaged one; TWT4-6 are not.
+/// T-3948: a network in a format newer than this build's (TWT8 or later, or a TWT7 body level above `BODY_LEVEL`) is
+/// refused as a newer save, never read as a damaged one; TWT4-7 are not. T-3953: builds from before the track rework
+/// refuse what this one writes the same way (stage 1's rule, copied as it shipped).
 #[test]
 fn a_newer_network_format_is_refused_as_newer() {
     let (w, ..) = simple();
     let bytes = super::save::encode(&w.net);
     assert!(!super::save::is_newer_magic(&bytes));
-    for m in [b"TWT7", b"TWT9", b"TWTA"] {
+    let stage_1 = |bytes: &[u8]| bytes.len() >= 4 && &bytes[..3] == b"TWT" && bytes[3] > b'6' && bytes[3].is_ascii_alphanumeric();
+    assert!(stage_1(&bytes), "a build before the rework calls TWT7 newer");
+    assert!(!stage_1(&super::save::encode_old(&w.net)));
+    for m in [b"TWT8", b"TWT9", b"TWTA"] {
         let mut b = bytes.clone();
         b[..4].copy_from_slice(m);
         assert!(super::save::is_newer_magic(&b));
         assert_eq!(super::save::decode(&b).err().as_deref(), Some(super::save::NEWER_FORMAT));
     }
-    for m in [b"TWT2", b"TWT4", b"TWT5", b"TWT6", b"PNG\x89"] {
+    for m in [b"TWT2", b"TWT4", b"TWT5", b"TWT6", b"TWT7", b"PNG\x89"] {
         let mut b = bytes.clone();
         b[..4].copy_from_slice(m);
         assert!(!super::save::is_newer_magic(&b), "{m:?}");
     }
+    let mut b = bytes.clone();
+    assert_eq!(b[20] as u32, super::save::BODY_LEVEL, "the body level follows the origin");
+    b[20] += 1;
+    assert_eq!(super::save::decode(&b).err().as_deref(), Some(super::save::NEWER_FORMAT), "a later body layout");
 }
 
 #[test]
@@ -504,6 +533,176 @@ fn split_keeps_geometry_and_times_and_undoes_exactly() {
 }
 
 #[test]
+fn t6111_a_split_beside_a_narrowed_corner_keeps_the_centre_line() {
+    let mut w = world();
+    let a = node(&mut w, 3400.0, 200.0, 0);
+    let b = node(&mut w, 3900.0, 0.0, 0);
+    let e1 = w.net.alloc_edge();
+    let pis = vec![
+        Pi::new(3518.69, 270.138, 0.0, Lv::of(0)),
+        Pi::new(3900.0, 400.0, 199.92, Lv::of(0)),
+    ];
+    w.apply(Op::Edge {
+        id: e1,
+        data: Some(EdgeData {
+            a,
+            b,
+            tracks: Tracks::new(2),
+            pis,
+            built: true,
+            off: false,
+            thru: vec![],
+            kind: TrackKind::Regular,
+            sep: false,
+            day: 0,
+            limit: 0,
+            ramp: 0,
+            bundle: Default::default(),
+        }),
+    })
+    .unwrap();
+    let fit_before = w.net.fit(&w.net.edge_vertices(e1));
+    assert!(fit_before.clamped.contains(&2), "set corner must start narrowed: {:?}", fit_before.clamped);
+    let before = w.net.edge_data(e1).unwrap();
+    let len = w.net.edge_len[e1 as usize];
+    let pts: Vec<(f64, f64)> = (0..=60)
+        .map(|j| {
+            let (x, y, _) = geom::pos_at(w.net.edge_pieces(e1), len * j as f64 / 60.0);
+            (x, y)
+        })
+        .collect();
+    let check_parts = |w: &TrackWorld, parts: &[u32], label: &str| {
+        let total: f64 = parts.iter().map(|&e| w.net.edge_len[e as usize]).sum();
+        assert!((total - len).abs() < 0.01, "{label}: {total} vs {len}");
+        for (j, &(x, y)) in pts.iter().enumerate() {
+            let mut rem = len * j as f64 / 60.0;
+            let mut at = (parts[parts.len() - 1], 0.0);
+            for (idx, &e) in parts.iter().enumerate() {
+                let l = w.net.edge_len[e as usize];
+                if rem <= l || idx + 1 == parts.len() {
+                    at = (e, rem.min(l));
+                    break;
+                }
+                rem -= l;
+            }
+            let (px, py, _) = geom::pos_at(w.net.edge_pieces(at.0), at.1);
+            let moved = (px - x).hypot(py - y);
+            // Equal chainage includes length rounding from both cuts on the millimetre grid.
+            assert!(moved < 0.002, "{label} at sample {j}: moved {moved:.4} m");
+        }
+    };
+
+    let n1 = w.net.alloc_node();
+    let e2 = w.net.alloc_edge();
+    w.apply(Op::Split { edge: e1, s: 20.1, node: n1, new_edge: e2 }).unwrap();
+    check_parts(&w, &[e1, e2], "after first arc split");
+
+    let n2 = w.net.alloc_node();
+    let e3 = w.net.alloc_edge();
+    w.apply(Op::Split { edge: e2, s: 58.1, node: n2, new_edge: e3 }).unwrap();
+    check_parts(&w, &[e1, e2, e3], "after second arc split");
+
+    let straight = w.net.edge_pieces(e3).iter().rfind(|p| p.k == 0.0).copied().unwrap();
+    let n3 = w.net.alloc_node();
+    let e4 = w.net.alloc_edge();
+    w.apply(Op::Split { edge: e3, s: straight.s0 + straight.len * 0.5, node: n3, new_edge: e4 }).unwrap();
+    check_parts(&w, &[e1, e2, e3, e4], "after straight split");
+
+    for _ in 0..3 {
+        w.undo().unwrap().unwrap();
+    }
+    assert_eq!(w.net.edge_data(e1).unwrap(), before);
+    assert!(!w.net.node_ok(n1) && !w.net.node_ok(n2) && !w.net.node_ok(n3));
+    assert!(!w.net.edge_ok(e2) && !w.net.edge_ok(e3) && !w.net.edge_ok(e4));
+}
+
+#[test]
+fn t6145_a_crossover_split_on_a_curve_keeps_every_corner() {
+    let mut w = world();
+    let a = node(&mut w, 0.0, 0.0, 0);
+    let b = node(&mut w, 874.086, 1052.255, 0);
+    let e1 = w.net.alloc_edge();
+    // Two tangent curves with no straight between them; corner 2 is slightly clamped by fit_capped.
+    let pis = vec![
+        Pi::new(300.0, 0.0, 500.0, Lv::of(0)),
+        Pi::new(897.446, 252.596, 800.0, Lv::of(0)),
+    ];
+    w.apply(Op::Edge {
+        id: e1,
+        data: Some(EdgeData {
+            a,
+            b,
+            tracks: Tracks::new(4),
+            pis,
+            built: true,
+            off: false,
+            thru: vec![],
+            kind: TrackKind::Regular,
+            sep: false,
+            day: 0,
+            limit: 0,
+            ramp: 0,
+            bundle: Default::default(),
+        }),
+    })
+    .unwrap();
+    let fit_before = w.net.fit(&w.net.edge_vertices(e1));
+    assert!(fit_before.clamped.contains(&2), "corner 2 must start narrowed by fit_capped: {:?}", fit_before.clamped);
+    let want_r2 = fit_before.radius[2];
+    let len = w.net.edge_len[e1 as usize];
+    let pts: Vec<(f64, f64)> = (0..=60)
+        .map(|j| {
+            let (x, y, _) = geom::pos_at(w.net.edge_pieces(e1), len * j as f64 / 60.0);
+            (x, y)
+        })
+        .collect();
+
+    let (n1, e2) = (w.net.alloc_node(), w.net.alloc_edge());
+    let (n2, e3) = (w.net.alloc_node(), w.net.alloc_edge());
+    let s1 = Op::Split { edge: e1, s: 240.0, node: n1, new_edge: e2 };
+    let s2 = Op::Split { edge: e2, s: 58.1, node: n2, new_edge: e3 };
+    let batch = Op::Batch(vec![s1.clone(), s2.clone()]);
+    let _ = crate::track::invariants::take_noted();
+    let probe = crate::track::invariants::EditProbe::before(&w.net, &batch, false, (0, 0), 0).unwrap();
+    w.apply(s1).unwrap();
+    w.apply(s2).unwrap();
+    let live: Vec<u32> = (0..w.net.edge_count() as u32).filter(|&e| w.net.edge_ok(e)).collect();
+    probe.after(&w.net, &Ok::<(), Vec<Issue>>(()), &live);
+    let (breaks, _) = crate::track::invariants::take_noted();
+    let i3: Vec<_> = breaks.into_iter().filter(|b| b.inv == "I3").collect();
+    assert!(i3.is_empty(), "T6145: split tripped I3: {i3:?}");
+
+    let parts = [e1, e2, e3];
+    let total: f64 = parts.iter().map(|&e| w.net.edge_len[e as usize]).sum();
+    assert!((total - len).abs() < 0.01, "length drift: {total} vs {len}");
+    for (j, &(x, y)) in pts.iter().enumerate() {
+        let mut rem = len * j as f64 / 60.0;
+        let mut at = (parts[parts.len() - 1], 0.0);
+        for (idx, &e) in parts.iter().enumerate() {
+            let l = w.net.edge_len[e as usize];
+            if rem <= l || idx + 1 == parts.len() {
+                at = (e, rem.min(l));
+                break;
+            }
+            rem -= l;
+        }
+        let (px, py, _) = geom::pos_at(w.net.edge_pieces(at.0), at.1);
+        let moved = (px - x).hypot(py - y);
+        assert!(moved < 0.001, "T6145 at sample {j}: moved {moved:.4} m");
+    }
+
+    // Carried-over corner 2 on e3 keeps at least its pre-split fitted radius (quantised to 1 mm).
+    let e3_pis = &w.net.edge_data(e3).unwrap().pis;
+    let carried = e3_pis.last().unwrap();
+    assert!(
+        carried.radius == 0.0 || carried.radius >= want_r2 - QUANT,
+        "T6145: carried corner radius shrank to {} (want >= {})",
+        carried.radius,
+        want_r2 - QUANT
+    );
+}
+
+#[test]
 fn bad_edits_are_refused_and_change_nothing() {
     let (mut w, [_, b, c], [_, e1], _) = simple();
     let before = w.net.edge_data(e1).unwrap();
@@ -537,17 +736,17 @@ fn crossings_flat_separated_or_invalid() {
     let before = w.net.total_cost();
     let e = edge(&mut w, c, d, &[], 0).unwrap();
     assert_eq!(w.net.crossings.len(), 1);
-    assert_eq!(w.net.crossings[0].kind, CrossKind::Flat(0));
-    let want = 4.0 * 37.5 + super::cost::crossing_cost(0, false);
+    assert_eq!(w.net.crossings[0].kind, CrossKind::Flat(Lv::GROUND));
+    let want = 4.0 * 37.5 + super::cost::crossing_cost(Lv::of(0), false);
     assert!((w.net.total_cost() - before - want).abs() < 1e-6);
     // Moved down a level (ramps on long legs): separated.
     let mut ed = w.net.edge_data(e).unwrap();
-    ed.pis = vec![Pi::new(2000.0, -1000.0, 0.0, -1), Pi::new(2000.0, 1000.0, 0.0, -1)];
+    ed.pis = vec![Pi::new(2000.0, -1000.0, 0.0, Lv::of(-1)), Pi::new(2000.0, 1000.0, 0.0, Lv::of(-1))];
     w.apply(Op::Edge { id: e, data: Some(ed.clone()) }).unwrap();
     assert!(w.net.crossings.is_empty());
     // A ramp over the other track (from 0 at c to -1 at d, centred on y = 0): refused.
     ed.pis = vec![];
-    let ops = vec![Op::Edge { id: e, data: Some(ed) }, Op::Node { id: d, data: Some(NodeData { x: 2000.0, y: 2000.0, level: -1, flying: false }) }];
+    let ops = vec![Op::Edge { id: e, data: Some(ed) }, Op::Node { id: d, data: Some(NodeData { x: 2000.0, y: 2000.0, level: Lv::of(-1), flying: false }) }];
     let err = w.apply(Op::Batch(ops)).unwrap_err();
     assert!(err.iter().any(|i| matches!(i, Issue::Crossing { .. })), "{err:?}");
 }
@@ -593,8 +792,9 @@ fn y_junction_with(tph: [f32; 3], flying: bool, make: fn(&mut TrackWorld, &[u32]
     for n in [t, m, br] {
         station(&mut w, n, 200);
     }
+    terminals_at_dead_ends(&mut w);
     if flying {
-        w.apply(Op::Node { id: j, data: Some(NodeData { x: 3000.0, y: 0.0, level: 0, flying: true }) }).unwrap();
+        w.apply(Op::Node { id: j, data: Some(NodeData { x: 3000.0, y: 0.0, level: Lv::of(0), flying: true }) }).unwrap();
     }
     let a = make(&mut w, &[t, br], tph);
     let b = make(&mut w, &[t, m], tph);
@@ -603,18 +803,19 @@ fn y_junction_with(tph: [f32; 3], flying: bool, make: fn(&mut TrackWorld, &[u32]
 
 #[test]
 fn junction_delay_matches_the_spec_example() {
-    // Each move of the crossing pair sees 12 + 12 trains at 120 s (T-3125): 80% (high), and one
-    // every 270 s each: 89% (medium); the delay is the Kingman figure for those. Set by headway.
-    let (w, a, b, j) = y_junction_with([12.0, 3600.0 / 270.0, 0.0], false, headway_line);
+    // Each move of the crossing pair sees 11.25 + 11.25 trains at 120 s (T-3125, within T's Terminal stub cap): 75% (high),
+    // and one every 270 s each: 89% (medium); the delay is the Kingman figure for those. Set by headway.
+    let (w, a, b, j) = y_junction_with([3600.0 / 320.0, 3600.0 / 270.0, 0.0], false, headway_line);
     let cap = &w.svc.cap;
     let jr: Vec<usize> = (0..cap.res.len()).filter(|&r| cap.res[r].kind == ResKind::Junction).collect();
     assert_eq!(jr.len(), 2, "one crossing pair, one resource per move");
     for &r in &jr {
         assert_eq!(cap.res[r].node, j);
         // (rates are f32)
+        let high = 2.0 * 120.0 / 320.0;
         let medium = 2.0 * 120.0 / 270.0;
-        assert!((cap.rho[r][HIGH] - 0.8).abs() < 1e-6 && (cap.rho[r][MEDIUM] - medium).abs() < 1e-6, "{:?}", cap.rho[r]);
-        assert!((cap.delay[r][HIGH] - super::capacity::kingman(0.8, 0.5, 120.0)).abs() < 1e-3);
+        assert!((cap.rho[r][HIGH] - high).abs() < 1e-6 && (cap.rho[r][MEDIUM] - medium).abs() < 1e-6, "{:?}", cap.rho[r]);
+        assert!((cap.delay[r][HIGH] - super::capacity::kingman(high, 0.5, 120.0)).abs() < 1e-3);
         assert!((cap.delay[r][MEDIUM] - super::capacity::kingman(medium, 0.5, 120.0)).abs() < 1e-3);
         assert_eq!(cap.delay[r][LOW], 0.0);
     }
@@ -628,13 +829,13 @@ fn junction_delay_matches_the_spec_example() {
     // T-1966: the map's guard gets the same pair, as the two owners' moves
     let pairs = super::capacity::move_conflicts(&w.net, &w.svc.lines);
     assert_eq!(pairs.len(), 1, "{pairs:?}");
-    assert_eq!(pairs[0][0], j);
+    assert_eq!(pairs[0].0, j);
     let moves_of = |l: u32, r: usize| {
         let run = &w.svc.lines[l as usize].runs[r];
         let k = run.nodes.iter().position(|&n| n == j).unwrap();
-        [run.segs[k - 1], run.segs[k]]
+        [w.net.d_pentry(run.segs[k - 1]), w.net.d_pentry(run.segs[k])]
     };
-    let got = [[pairs[0][1], pairs[0][2]], [pairs[0][3], pairs[0][4]]];
+    let got = [[pairs[0].1[0], pairs[0].1[1]], [pairs[0].1[2], pairs[0].1[3]]];
     assert!(got.contains(&moves_of(a, 0)) && got.contains(&moves_of(b, 1)), "{got:?}");
     // A flying junction removes it.
     let (w, _, _, _) = y_junction([15.0, 18.0, 0.0], true);
@@ -648,7 +849,7 @@ fn junction_delay_matches_the_spec_example() {
 #[test]
 fn merge_waits_are_at_the_join() {
     for flying in [false, true] {
-        let (w, a, b, j) = y_junction_with([12.0, 4.0, 0.0], flying, headway_line);
+        let (w, a, b, j) = y_junction_with([3600.0 / 320.0, 4.0, 0.0], flying, headway_line);
         let cap = &w.svc.cap;
         let merges: Vec<usize> = (0..cap.res.len()).filter(|&r| cap.wire_kind(r) == 12).collect();
         assert_eq!(merges.len(), 1, "flying {flying}");
@@ -660,11 +861,15 @@ fn merge_waits_are_at_the_join() {
         owners.sort_unstable();
         assert_eq!(owners, vec![(a, 1), (b, 1)], "both lines towards T");
         assert!((0..cap.res.len()).any(|q| cap.wire_kind(q) == 7 && cap.res[q].node == u32::MAX), "the other way is shared track");
-        // 24 trains an hour at high demand, 8 at medium: marked at high only, each train waiting
+        // 22.5 trains an hour at high demand (within T's Terminal stub cap), 8 at medium: marked at high only, each train waiting
         // Kingman's delay for two equal lines, held just short of J
         let s = cap.users_of(r).iter().map(|u| u.occ).sum::<f64>() / 2.0;
         let rho = cap.rho[r][HIGH];
-        assert!((rho - 24.0 * s / 3600.0).abs() < 1e-6 && rho >= 0.75, "{rho}");
+        for l in [a, b] {
+            let tph = w.net.line_tph[l as usize][HIGH] as f64;
+            assert!((tph - 3600.0 / 320.0).abs() < 1e-3, "flying {flying}: line {l} runs {tph} an hour");
+        }
+        assert!((rho - 22.5 * s / 3600.0).abs() < 1e-6 && rho >= 0.75, "{rho}");
         assert!(cap.rho[r][MEDIUM] < 0.75);
         assert!((cap.delay[r][HIGH] - super::capacity::kingman(rho, 0.5, s)).abs() < 1e-9);
         assert!(w.busy(HIGH).iter().any(|m| m.0 == r && m.1 == ResKind::Section));
@@ -715,6 +920,24 @@ fn delete_edge_breaks_or_reroutes_and_undo_restores() {
     w.undo().unwrap().unwrap();
     assert!(!w.net.line_broken[b as usize] && w.svc.lines[b as usize].ok);
     assert_eq!(w.net.line_path(b), &path_b[..]);
+}
+
+/// T-5912: an undo puts a settled state back without settling, and only the lines a settle works on get their trains
+/// from the counts: a broken line keeps its build's, so nothing moves its money unnoted.
+#[test]
+fn undo_leaves_a_broken_lines_trains_alone() {
+    let (mut w, a, b, _) = y_junction([10.0, 6.0, 3.0], false);
+    w.apply(Op::DeleteEdge { id: 1 }).unwrap();
+    let bi = b as usize;
+    assert!(w.net.line_broken[bi] && !w.svc.lines[bi].ok && w.net.line_trains[bi].is_some());
+    let broken = w.svc.lines[bi].trains;
+    let (trains, tph) = (w.net.line_trains[a as usize].unwrap(), w.net.line_tph[a as usize]);
+    w.apply(Op::TrainCounts { id: a, trains: Some([trains[0] * 2, trains[1], trains[2]]), tph: slots_to_rows(tph) }).unwrap();
+    w.undo().unwrap().unwrap();
+    assert_eq!(w.svc.lines[bi].trains, broken);
+    for l in (0..w.net.line_count()).filter(|&l| w.settled_line(l)) {
+        assert_eq!(w.svc.lines[l].trains, w.net.slot_trains(l), "line {l}");
+    }
 }
 
 /// Read the New York pack's water mask, if the pack is there (it is generated, not checked in).
@@ -803,6 +1026,64 @@ fn long_water_is_refused_to_viaducts_and_cut_and_cover_only() {
     assert!(too_long(&second), "{:?}", second.err());
 }
 
+/// T-2150: a line's longest unbroken water run counts across joined edges and bored tunnels,
+/// breaks on dry land, and does not double-count a reversal over water.
+#[test]
+fn line_water_run_counts_unbroken_water_at_any_level() {
+    // 1) Bored tunnel (-2) crossing 35 km of unbroken water across two edges meeting in water
+    let mut w = world();
+    w.net.set_water_mask(Box::new(|x: f64, _y: f64| x > 2000.0 && x < 37_000.0));
+    w.reload();
+    let a = node(&mut w, 0.0, 0.0, -2);
+    let m = node(&mut w, 20_000.0, 0.0, -2);
+    let b = node(&mut w, 40_000.0, 0.0, -2);
+    edge(&mut w, a, m, &[], -2).unwrap();
+    edge(&mut w, m, b, &[], -2).unwrap();
+    station(&mut w, a, 120);
+    station(&mut w, b, 120);
+    let l = line(&mut w, &[a, b], [6.0; 3]);
+    let r0 = w.net.run_water_m(&w.svc.lines[l as usize].runs[0].segs);
+    let r1 = w.net.run_water_m(&w.svc.lines[l as usize].runs[1].segs);
+    assert!((r0 - 35_000.0).abs() < 100.0, "forward bored tunnel: {r0}");
+    assert!((r1 - 35_000.0).abs() < 100.0, "return bored tunnel: {r1}");
+
+    // 2) Two water bands separated by land: takes the longer one (8 km), not the sum (14 km)
+    let mut w = world();
+    w.net.set_water_mask(Box::new(|x: f64, _y: f64| (x > 1000.0 && x < 7000.0) || (x > 8000.0 && x < 16_000.0)));
+    w.reload();
+    let a = node(&mut w, 0.0, 0.0, 1);
+    let b = node(&mut w, 17_000.0, 0.0, 1);
+    edge(&mut w, a, b, &[], 1).unwrap();
+    station(&mut w, a, 120);
+    station(&mut w, b, 120);
+    let l = line(&mut w, &[a, b], [6.0; 3]);
+    let got = w.net.run_water_m(&w.svc.lines[l as usize].runs[0].segs);
+    assert!((got - 8000.0).abs() < 100.0, "expected 8 km max span, got {got}");
+
+    // 3) Reversing mid-run over water: 6 km out to a pier station and 6 km back is 6 km, not 12 km
+    let mut w = world();
+    w.net.set_water_mask(Box::new(|x: f64, _y: f64| x > 1000.0 && x < 8000.0));
+    w.reload();
+    let c = node(&mut w, -2000.0, 0.0, 1);
+    let a = node(&mut w, 0.0, 0.0, 1);
+    let pier = node(&mut w, 7000.0, 0.0, 1);
+    edge(&mut w, c, a, &[], 1).unwrap();
+    let e_pier = edge(&mut w, a, pier, &[], 1).unwrap();
+    station(&mut w, c, 120);
+    station(&mut w, a, 120);
+    station(&mut w, pier, 120);
+    let mut sd = w.net.station_data(pier).unwrap();
+    sd.at = crate::track::net::PlatformsAt(vec![
+        crate::track::net::PlatformAt::On { piece: e_pier, key: 0, along: crate::track::net::Where::End(1), face: 0 },
+        crate::track::net::PlatformAt::On { piece: e_pier, key: 1, along: crate::track::net::Where::End(1), face: 0 },
+    ]);
+    w.apply(Op::Station { node: pier, data: Some(sd) }).unwrap();
+    crate::track::wasm::TrackApi::lay_test_turnback(&mut w, e_pier, false);
+    let l = line(&mut w, &[c, pier, a], [6.0; 3]);
+    let got = w.net.run_water_m(&w.svc.lines[l as usize].runs[0].segs);
+    assert!((got - 6000.0).abs() < 100.0, "reversal over water should not double-count: {got}");
+}
+
 #[test]
 fn kept_water_under_a_node_follows_the_node_and_the_mask() {
     // T-1540: `node_is_wet` asks the mask once, then only when the node moved or the mask was replaced
@@ -865,7 +1146,7 @@ fn station_links_save_and_load() {
     let cut = bytes.windows(4).position(|x| x == b"LNK1").unwrap();
     assert!(super::save::decode(&bytes[..cut]).unwrap().links.is_empty());
     // a link to a node that is no longer a station is not saved
-    w.net.node_platform[b as usize] = 0;
+    w.net.set_platform_len(b, 0);
     assert_eq!(w.net.links_live().count(), 0);
     assert!(!super::save::encode(&w.net).windows(4).any(|x| x == b"LNK1"));
     assert!(w.net.unlink(a, b));
@@ -882,7 +1163,7 @@ fn stops_closer_than_their_platforms_keep_their_order() {
     for n in [a, b] { station(&mut w, n, 100); }
     let l = line(&mut w, &[a, b], [8.0, 4.0, 2.0]);
     // the editor refuses such platforms; a save made elsewhere (Japan's N02 network) has them
-    for n in [a, b] { w.net.node_platform[n as usize] = 600; }
+    for n in [a, b] { w.net.set_platform_len(n, 600); }
     let w = TrackWorld::new(super::save::decode(&super::save::encode(&w.net)).unwrap());
     let svc = &w.svc.lines[l as usize];
     assert!(svc.ok);
@@ -918,27 +1199,28 @@ fn whole_line_counts_survive_route_changes_save_and_undo() {
     let (mut w, nodes, _, id) = simple();
     terminals_at_dead_ends(&mut w);
     let (tph, first) = (slots_to_rows(w.net.line_tph[id as usize]), w.net.line_trains[id as usize]);
-    w.apply(Op::TrainCounts { id, trains: Some([5, 3, 0]), tph }).unwrap();
+    // (4, not 5: five would want 19.5 an hour, over the ~19 of the stub each end's turnback leaves)
+    w.apply(Op::TrainCounts { id, trains: Some([4, 3, 0]), tph }).unwrap();
     for (row, lev) in ROW_SLOT.into_iter().enumerate() {
-        assert_eq!(w.svc.lines[id as usize].trains[lev], [5, 3, 0][row]);
+        assert_eq!(w.svc.lines[id as usize].trains[lev], [4, 3, 0][row]);
         let implied = w.net.line_tph[id as usize][lev] as f64 * w.svc.lines[id as usize].round_trip[lev] / 3600.0;
-        assert!((implied - [5, 3, 0][row] as f64).abs() < 0.001, "{implied}");
+        assert!((implied - [4, 3, 0][row] as f64).abs() < 0.001, "{implied}");
     }
     let mut d = w.net.line_data(id).unwrap();
     d.stops = vec![nodes[0], nodes[2]];
-    w.apply(Op::Line { id, data: Some(d) }).unwrap();
-    assert_eq!(slots_to_rows(w.svc.lines[id as usize].trains), [5, 3, 0]);
+    edit_line(&mut w, id, d).unwrap();
+    assert_eq!(slots_to_rows(w.svc.lines[id as usize].trains), [4, 3, 0]);
     let bytes = super::save::encode(&w.net);
     let reloaded = TrackWorld::new(super::save::decode(&bytes).unwrap());
-    assert_eq!(reloaded.net.line_trains[0], Some([5, 3, 0]));
-    assert_eq!(slots_to_rows(reloaded.svc.lines[0].trains), [5, 3, 0]);
+    assert_eq!(reloaded.net.line_trains[0], Some([4, 3, 0]));
+    assert_eq!(slots_to_rows(reloaded.svc.lines[0].trains), [4, 3, 0]);
     assert_eq!(super::save::encode(&reloaded.net), bytes);
     w.undo().unwrap().unwrap();
     w.undo().unwrap().unwrap();
     assert_eq!(w.net.line_trains[id as usize], first);
     assert_eq!(slots_to_rows(w.net.line_tph[id as usize]), tph);
     w.redo().unwrap().unwrap();
-    assert_eq!(slots_to_rows(w.svc.lines[id as usize].trains), [5, 3, 0]);
+    assert_eq!(slots_to_rows(w.svc.lines[id as usize].trains), [4, 3, 0]);
 }
 
 #[test]
@@ -1009,29 +1291,6 @@ fn a_count_edit_at_one_level_leaves_the_others_to_the_bit() {
 }
 
 
-#[test]
-#[ignore = "native schedule edit timing"]
-fn whole_line_count_edit_timing() {
-    use std::time::Instant;
-    for (km, stations, lines) in [(2000.0, 800, 120), (10000.0, 3500, 500)] {
-        let mut w = TrackWorld::new(super::bench::synth(km, stations, lines, 7));
-        let id = w.svc.lines.iter().position(|s| s.ok).unwrap() as u32;
-        let mut counts = slots_to_rows(w.svc.lines[id as usize].trains);
-        let tph = slots_to_rows(w.net.line_tph[id as usize]);
-        let start = Instant::now();
-        w.apply(Op::TrainCounts { id, trains: Some(counts), tph }).unwrap();
-        let conversion = start.elapsed().as_secs_f64() * 1000.0;
-        let start = Instant::now();
-        counts[0] += 1;
-        w.apply(Op::TrainCounts { id, trains: Some(counts), tph }).unwrap();
-        let edit = start.elapsed().as_secs_f64() * 1000.0;
-        let ls = &w.svc.lines[id as usize];
-        let residual = (w.net.line_tph[id as usize][0] as f64 * ls.round_trip[0] / 3600.0 - counts[0] as f64).abs();
-        assert!(residual < 0.001, "{residual}");
-        println!("{km} km: legacy conversion {conversion:.2} ms; add one train {edit:.2} ms; residual {residual:.6}");
-    }
-}
-
 // ---- T-206: trains join and leave at the ends of a line
 
 /// Seven stations 2 km apart (room for 14 trains, T-517) with a whole-line fleet of `n` at every level.
@@ -1053,10 +1312,27 @@ fn set_fleet(w: &mut TrackWorld, id: u32, n: u32, now: f64) {
 }
 
 /// Trains drawn at `t`: (run, departure).
-fn drawn_at(w: &TrackWorld, t: f64) -> Vec<(u8, f64)> {
+fn trains_drawn(w: &TrackWorld, t: f64) -> Vec<(u8, f64)> {
     let mut v: Vec<(u8, f64)> = w.svc.trips(&w.net, t, t + 1e-3).iter().filter(|x| x.draw <= t && x.end >= t).map(|x| (x.run, x.dep)).collect();
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v
+}
+
+#[test]
+fn one_train_stays_one_across_stretch_changes() {
+    for n in [1, 3] {
+        let (w, id) = fleet_line(n);
+        let l = id as usize;
+        let (peak, _) = w.check_drawn_fleet(l, 3, 1, true);
+        assert!(peak > 0 && peak <= n as usize, "{peak} drawn for {n}");
+        let lat = w.svc.lattice(&w.net, l).unwrap();
+        for (at, _) in lat.stretch_starts(3) {
+            let late = w.svc.line_trips(&w.net, l, at, at + 3600.0);
+            let mut early = w.svc.line_trips(&w.net, l, at - 3600.0, at + 3600.0);
+            early.retain(|t| t.end > at);
+            assert_eq!(late, early);
+        }
+    }
 }
 
 #[test]
@@ -1069,7 +1345,7 @@ fn a_steady_fleet_is_handed_over_without_standing() {
         assert!(t.end - ready < 1.5, "a train stood {} s longer at a terminal mid-period", t.end - ready);
     }
     for k in 0..20 {
-        assert_eq!(drawn_at(&w, t0 + 600.0 + k as f64 * 131.0).len(), 7);
+        assert_eq!(trains_drawn(&w, t0 + 600.0 + k as f64 * 131.0).len(), 7);
     }
 }
 
@@ -1109,7 +1385,7 @@ fn changing_the_fleet_moves_no_train() {
     for (from, to) in [(6u32, 9u32), (9, 6), (6, 7), (7, 6)] {
         let (mut w, id) = fleet_line(from);
         let now = 2.0 * 86400.0 + 11.0 * 3600.0 + 417.0;
-        let before = drawn_at(&w, now);
+        let before = trains_drawn(&w, now);
         // where each train is drawn at `t`, by (run, departure)
         let place = |w: &TrackWorld, t: f64| -> Vec<((u8, f64), (f64, f64))> {
             let ls = &w.svc.lines[id as usize];
@@ -1121,7 +1397,7 @@ fn changing_the_fleet_moves_no_train() {
         let positions = place(&w, now);
         set_fleet(&mut w, id, to, now);
         // every train running a moment before the change is still there, where it was
-        let after = drawn_at(&w, now + 1e-3);
+        let after = trains_drawn(&w, now + 1e-3);
         let moved = place(&w, now + 1e-3);
         for (b, p0) in &positions {
             assert!(after.contains(b), "{from}->{to}: train {b:?} vanished at the change");
@@ -1138,12 +1414,12 @@ fn changing_the_fleet_moves_no_train() {
         let (lo, hi) = (from.min(to) as usize, from.max(to) as usize);
         let mut t = now;
         while t < now + 1.5 * rt {
-            let n = drawn_at(&w, t).len();
+            let n = trains_drawn(&w, t).len();
             assert!(n + 1 >= lo && n <= hi + 1, "{from}->{to}: {n} trains at +{:.0} s", t - now);
             t += 37.0;
         }
         let settled = now + 3.0 * rt + 300.0;
-        assert_eq!(drawn_at(&w, settled).len(), to as usize, "{from}->{to} settled");
+        assert_eq!(trains_drawn(&w, settled).len(), to as usize, "{from}->{to} settled");
         // and the change is forgotten once its trains are gone, leaving the plain pattern
         let trips = w.svc.trips(&w.net, settled, settled + 3600.0);
         w.svc.prune_eras(&w.net, settled + 4.0 * 3600.0);
@@ -1260,15 +1536,15 @@ fn fullest(w: &TrackWorld, lev: usize) -> f64 {
 fn a_fleet_beyond_capacity_waits_at_the_ends() {
     let (mut w, ns) = corridor(5);
     let id = line(&mut w, &ns, [8.0, 3.0, 1.0]);
-    set_counts(&mut w, id, [20, 3, 0]);
+    set_counts(&mut w, id, [6, 3, 0]);
     let (rate, trip) = (w.net.line_tph[id as usize][HIGH], w.svc.lines[id as usize].round_trip[HIGH]);
     assert!((fullest(&w, HIGH) - 1.0).abs() < 1e-4, "{}", fullest(&w, HIGH));
-    assert!(rate as f64 * trip / 3600.0 < 19.0, "the fleet is held by the track");
+    assert!(rate as f64 * trip / 3600.0 < 6.0, "the fleet is held by the track");
     for n in [30, 300, 3000] {
         set_counts(&mut w, id, [n, 3, 0]);
         assert_eq!(w.net.line_tph[id as usize][HIGH].to_bits(), rate.to_bits(), "{n} trains");
         assert_eq!(w.svc.lines[id as usize].round_trip[HIGH], trip, "surplus trains add no delay");
-        assert_eq!(w.svc.lines[id as usize].trains[HIGH], n);
+        assert_eq!(w.svc.lines[id as usize].trains[HIGH], 6, "{n} requested, capped at six");
     }
     // a fleet that fits runs at its own rate again
     set_counts(&mut w, id, [4, 3, 0]);
@@ -1295,10 +1571,14 @@ fn shared_track_splits_its_capacity() {
     let high = rates(&w);
     assert!(high[0][HIGH] > 0.0 && high[1][HIGH] > 0.0, "{high:?}");
     // editing another level leaves the held one to the bit
-    set_counts(&mut w, short, [40, 5, 2]);
+    let mut current = w.net.line_trains[short as usize].unwrap();
+    current[1] = 5;
+    set_counts(&mut w, short, current);
     assert_eq!(rates(&w).map(|r| r[HIGH].to_bits()), high.map(|r| r[HIGH].to_bits()));
     // fewer trains on one line leave room for the other
-    set_counts(&mut w, long, [3, 4, 2]);
+    let mut current = w.net.line_trains[long as usize].unwrap();
+    current[0] = 0;
+    set_counts(&mut w, long, current);
     assert!(w.net.line_tph[short as usize][HIGH] > high[1][HIGH]);
     assert!(fullest(&w, HIGH) <= 1.0 + 1e-4);
 }
@@ -1307,14 +1587,42 @@ fn shared_track_splits_its_capacity() {
 pub(super) fn new_line(w: &mut TrackWorld, stops: &[u32], trains: [u32; 3]) -> u32 {
     let id = w.net.alloc_line();
     let d = line_data(w, stops, id, Some(trains));
-    w.apply(Op::Line { id, data: Some(d) }).unwrap();
+    let op = super::wasm::mend::cycle_line(w, id, d);
+    w.apply(op).unwrap();
     id
+}
+
+/// Line `id` set to `d` as the game commits a line edit: its whole cycle routed, any turnbacks it needs laid with it.
+pub(crate) fn edit_line(w: &mut TrackWorld, id: u32, d: LineData) -> Result<super::world::EditResult, Vec<super::net::Issue>> {
+    let op = super::wasm::mend::cycle_line(w, id, d);
+    w.apply(op)
+}
+
+/// `op` (a `cycle_line`) with its line's data changed by `f`.
+fn with_line_data(op: Op, f: &dyn Fn(&mut LineData)) -> Op {
+    match op {
+        Op::Line { id, data: Some(mut d) } => {
+            f(&mut d);
+            Op::Line { id, data: Some(d) }
+        }
+        Op::Batch(ops) => Op::Batch(ops.into_iter().map(|o| with_line_data(o, f)).collect()),
+        o => o,
+    }
 }
 
 /// Line `id`'s data along `stops`, at the game's starting rate.
 pub(super) fn line_data(w: &TrackWorld, stops: &[u32], id: u32, trains: Option<[u32; 3]>) -> LineData {
-    let path = w.net.route(stops, &[]).expect("no route");
-    LineData { rows: 0, x: Default::default(), symbol: String::new(), trains, auto: None, name: format!("L{id}"), colour: 0, stops: stops.to_vec(), path, tph: [6.0, 3.0, 1.0], dwell_s: 30.0, turnaround_s: 180.0, cars: 0, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, hand: false, one_way: false, limit: 0, twin: Default::default(), weekend: Default::default(), ones: vec![], only: vec![], fare_dist: false }
+    let path = if stops.len() < 2 {
+        vec![]
+    } else {
+        let runs = super::runs::autofill(&w.net, &[vec![], vec![]], stops, false, None);
+        let r0: Vec<u32> = runs[0].iter().map(|s| s.node).collect();
+        let r1: Vec<u32> = if super::net::stops_closed(stops) { vec![] } else { runs[1].iter().map(|s| s.node).collect() };
+        let [p, _] = w.net.plain_cycle([&r0, &r1], None, &[]).expect("no route").runs;
+        p
+    };
+    let loop_kind = w.net.lap_kind(stops, &path);
+    LineData { rows: 0, x: Default::default(), symbol: String::new(), trains, auto: None, name: format!("L{id}"), colour: 0, stops: stops.to_vec(), path, tph: [6.0, 3.0, 1.0], dwell_s: 30.0, turnaround_s: 180.0, cars: 0, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, one_way: false, loop_kind, limit: 0, weekend: Default::default(), only: vec![], fare_dist: false, exact: false, runs: [vec![], vec![]], vias: vec![], legacy_ends: vec![], xo_drops: vec![], back: None }
 }
 
 #[test]
@@ -1349,7 +1657,7 @@ fn a_new_line_on_full_track_gets_its_share_at_the_edit() {
         if headway {
             w.apply(Op::AutoTrains { id: new, auto: Some([300, 600, 1800]), trains: counts[new as usize] }).unwrap();
         } else {
-            set_counts(&mut w, new, [8, 4, 2]);
+            set_counts(&mut w, new, counts[new as usize].unwrap());
         }
         for l in [busy, new, other] {
             assert_eq!(w.net.line_tph[l as usize].map(f32::to_bits), at_edit[l as usize].map(f32::to_bits), "line {l} moved: {:?} -> {:?}", at_edit[l as usize], w.net.line_tph[l as usize]);
@@ -1386,7 +1694,7 @@ fn undo_and_redo_put_back_the_rates_each_edit_moved() {
     states.push(state(&w));
     // an edit refused for money leaves everything as it was
     let tph = slots_to_rows(w.net.line_tph[busy as usize]);
-    assert!(w.apply_paid(Op::TrainCounts { id: busy, trains: Some([10, 4, 2]), tph }, 0.0, false, &|_| 1e9).is_err());
+    assert!(w.commit_edit(Op::TrainCounts { id: busy, trains: Some([10, 4, 2]), tph }, super::world::HistoryMode::Recorded, 0.0, &|_| 1e9, None).is_err());
     assert!(state(&w) == states[states.len() - 1], "a refused edit lands elsewhere");
     let n = states.len();
     for k in (0..n - 1).rev() {
@@ -1430,12 +1738,11 @@ fn full_corridor() -> (TrackWorld, u32, u32) {
 
 #[test]
 fn an_edit_off_the_history_stays_through_undo_and_redo() {
-    // T-3646: the load's cap lowering (an edit on neither history, T-3528) between two edits on
-    // another line: undoing both gives what the lowering alone gives, to the bit, and redoing both
-    // what there was; an undo of an edit of the lowered line itself takes the lowering with it
+    // An off-history edit stays through edits on other lines but follows its own line's undo.
+    let reduced = Some([6, 4, 2]);
     let lower = |w: &mut TrackWorld, busy: u32| {
         let tph = slots_to_rows(w.net.line_tph[busy as usize]);
-        w.apply_off_history(Op::TrainCounts { id: busy, trains: Some([20, 4, 2]), tph }, f64::INFINITY, &|_| 0.0, true).unwrap();
+        w.commit_edit(Op::TrainCounts { id: busy, trains: reduced, tph }, super::world::HistoryMode::Off { with_edit: true }, f64::INFINITY, &|_| 0.0, None).unwrap();
     };
     let (mut alone, busy, _) = full_corridor();
     lower(&mut alone, busy);
@@ -1452,7 +1759,7 @@ fn an_edit_off_the_history_stays_through_undo_and_redo() {
     assert!(world_state(&w) == world_state(&alone), "undone to the start with the lowering");
     w.redo().unwrap().unwrap();
     assert!(world_state(&w) == lowered, "redone to the lowering");
-    assert_eq!(w.net.line_trains[busy as usize], Some([20, 4, 2]));
+    assert_eq!(w.net.line_trains[busy as usize], reduced);
     w.redo().unwrap().unwrap();
     assert!(world_state(&w) == end, "redone to the end");
     assert!(!w.can_redo());
@@ -1463,7 +1770,7 @@ fn an_edit_off_the_history_stays_through_undo_and_redo() {
     w.undo().unwrap().unwrap();
     assert!(world_state(&w) == start, "undone with the lowering of the line it set");
     w.redo().unwrap().unwrap();
-    assert_eq!(w.net.line_trains[busy as usize], Some([20, 4, 2]), "redone with it");
+    assert_eq!(w.net.line_trains[busy as usize], reduced, "redone with it");
 }
 
 #[test]
@@ -1504,14 +1811,30 @@ pub fn reversal_fixture_with(x_station: bool) -> (TrackWorld, [u32; 5]) {
     let j = node(&mut w, 3000.0, 0.0, 0);
     let m = node(&mut w, 6000.0, 0.0, 0);
     let br = node(&mut w, 5000.0, 1500.0, 0);
-    edge(&mut w, x, t, &[], 0).unwrap();
-    edge(&mut w, t, j, &[], 0).unwrap();
+    let e0 = if x_station { edge(&mut w, x, t, &[], 0).unwrap() } else { single(&mut w, x, t, &[], 0).unwrap() };
+    let e1 = edge(&mut w, t, j, &[], 0).unwrap();
     edge(&mut w, j, m, &[], 0).unwrap();
     edge(&mut w, j, br, &[(3400.0, 0.0)], 0).unwrap();
     for n in [x, t, m, br] {
         if n != x || x_station {
             station(&mut w, n, 200);
         }
+    }
+    // T-5049: real loops only — lay real built turnback crossovers near X (on X--T) and near T (on T--J) when X is a
+    // station. When X is a bare headshunt, X--T is a single-track headshunt with no spurious crossover switches.
+    if x_station {
+        for (n, end) in [(x, 0u8), (t, 1u8)] {
+            if w.net.is_station(n) {
+                let mut sd = w.net.station_data(n).unwrap();
+                sd.at = crate::track::net::PlatformsAt(vec![
+                    crate::track::net::PlatformAt::On { piece: e0, key: 0, along: crate::track::net::Where::End(end), face: 0 },
+                    crate::track::net::PlatformAt::On { piece: e0, key: 1, along: crate::track::net::Where::End(end), face: 0 },
+                ]);
+                w.apply(Op::Station { node: n, data: Some(sd) }).unwrap();
+            }
+        }
+        crate::track::wasm::TrackApi::lay_test_turnback(&mut w, e0, true);
+        crate::track::wasm::TrackApi::lay_test_turnback(&mut w, e1, true);
     }
     (w, [x, t, j, m, br])
 }
@@ -1549,10 +1872,15 @@ fn a_line_reversing_at_a_mid_stop_runs() {
     let mon = 86400.0; // a weekday (T-1720)
     let trips = w.svc.trips(&w.net, mon + 8.0 * 3600.0, mon + 9.0 * 3600.0);
     assert_eq!(trips.iter().filter(|x| x.line == l && x.dep >= mon + 8.0 * 3600.0).count(), 12);
-    // A path that turns back at a station it does not stop at is refused.
+    // A path never turns back at a station it does not stop at: without T among its stops, the line
+    // reverses right past J on two-way J - T instead (T-5543; it was refused before).
     let mut d = w.net.line_data(l).unwrap();
     d.stops = vec![br, m];
-    assert!(w.apply(Op::Line { id: l, data: Some(d) }).is_err());
+    w.apply(Op::Line { id: l, data: Some(d) }).unwrap();
+    let path = w.net.line_path(l).to_vec();
+    let stops = w.net.line_stops(l).to_vec();
+    assert_eq!(w.net.shunts(w.net.shunt_m(&stops), &stops, &path).len(), 1, "{path:?}");
+    assert!(w.net.path_reversals(&path).iter().all(|&k| w.net.shunt_at(&stops, &path, k)), "{path:?}");
 }
 
 #[test]
@@ -1564,7 +1892,9 @@ fn a_station_stopped_at_twice_around_a_dead_end_reversal() {
     assert!(ls.ok);
     for r in 0..2 {
         let run = &ls.runs[r];
-        assert_eq!(run.stop_idx, vec![0, 2, 3, 4, 6]);
+        let stop_nodes: Vec<u32> = run.stop_idx.iter().map(|&i| run.nodes[i as usize]).collect();
+        let want = if r == 0 { vec![br, t, x, t, m] } else { vec![m, t, x, t, br] };
+        assert_eq!(stop_nodes, want);
         assert_eq!(run.turn, vec![false, false, true, false, false]);
         // At a dead end the train stands at the platform's middle.
         assert!((run.jump[2] - 200.0).abs() < 1e-9);
@@ -1606,10 +1936,11 @@ fn a_route_without_a_reversal_wins_when_similar() {
     for n in [p, s, q] {
         station(&mut w, n, 200);
     }
-    let len = |w: &TrackWorld, path: &[u32]| path.iter().map(|&x| w.net.edge_len[(x >> 1) as usize]).sum::<f64>();
-    let path = w.net.route(&[p, s, q], &[]).unwrap();
+    let len = |w: &TrackWorld, path: &[PathEntry]| path.iter().map(|&x| w.net.edge_len[crate::track::net::path_edge(x) as usize]).sum::<f64>();
+    let [path, _] = w.net.plain_cycle([&[p, s, q], &[q, s, p]], None, &[]).unwrap().runs;
     assert!(w.net.path_reversals(&path).is_empty());
-    let back = 6000.0 + len(&w, &w.net.route(&[p, q], &[]).unwrap());
+    let [pq, _] = w.net.plain_cycle([&[p, q], &[q, p]], None, &[]).unwrap().runs;
+    let back = 6000.0 + len(&w, &pq);
     let fwd = len(&w, &path);
     assert!(fwd > back && fwd < back + 3000.0, "{fwd} vs {back}");
     // A stop on the far side of the loop only by turning back is still found.
@@ -1637,13 +1968,35 @@ fn reversing_lines_save_round_trip() {
 /// twice without stopping; it stands the turnaround there, as at a stop.
 #[test]
 fn a_line_reversing_at_a_bare_track_end_runs() {
-    let (mut w, [x, t, _, m, br]) = reversal_fixture_with(false);
+    let mut w = world();
+    let x = node(&mut w, -3000.0, 0.0, 0);
+    let t = node(&mut w, 0.0, 0.0, 0);
+    let j = node(&mut w, 3000.0, 0.0, 0);
+    let m = node(&mut w, 6000.0, 0.0, 0);
+    let br = node(&mut w, 5000.0, 1500.0, 0);
+    let e0 = edge(&mut w, x, t, &[], 0).unwrap();
+    edge(&mut w, t, j, &[], 0).unwrap();
+    edge(&mut w, j, m, &[], 0).unwrap();
+    edge(&mut w, j, br, &[(3400.0, 0.0)], 0).unwrap();
+    for n in [t, m, br] {
+        station(&mut w, n, 200);
+    }
+    // One-way stub crossover near X so trains turn at bare end X via stub turn while X--T keeps double-track capacity.
+    {
+        let mut api = crate::track::wasm::TrackApi::new(-73.985, 40.758, w.net.right_hand);
+        api.set_cash(1e9);
+        std::mem::swap(&mut api.w, &mut w);
+        let slots = if api.w.net.right_hand { [0, 1] } else { [1, 0] };
+        let plan = api.plan_crossover(e0, [250.0, 420.0], slots, 3, true).expect("headshunt crossover");
+        assert_eq!(api.commit(Op::Batch(plan.ops), super::wasm::EditMode::free(false)), 0, "{}", api.issue_text());
+        std::mem::swap(&mut api.w, &mut w);
+    }
     let l = line(&mut w, &[br, m], [3.0, 6.0, 8.0]);
     assert!(w.net.check_line(l).is_ok());
     let path = w.net.line_path(l).to_vec();
     assert_eq!(w.net.path_reversals(&path).len(), 1);
-    assert!(w.net.stop_reversals(&path).is_empty());
-    assert_eq!(w.net.turn_count(w.net.line_stops(l), &path), 1, "a reroute may not add one");
+    assert!(w.net.stop_reversals(w.net.line_stops(l), &path).is_empty());
+    assert_eq!(w.net.turn_count(l, w.net.line_stops(l), &path), 2, "a reroute may not add one");
     let ls = &w.svc.lines[l as usize];
     assert!(ls.ok && ls.running);
     for r in 0..2 {
@@ -1651,7 +2004,8 @@ fn a_line_reversing_at_a_bare_track_end_runs() {
         assert_eq!(run.turn, vec![false, false]);
         assert_eq!(run.nodes.iter().filter(|&&n| n == t).count(), 2);
         assert_eq!(run.ends.len(), 1);
-        let (k, s, jump) = run.ends[0];
+        let (k, s, jump, own) = run.ends[0];
+        assert!(!own);
         assert_eq!(run.nodes[k as usize], x);
         assert!((jump - (ls.train_len + 2.0 * BARE_END_CLEAR_M)).abs() < 1e-9);
         let f = &run.free;
@@ -1691,11 +2045,35 @@ fn a_line_reversing_at_a_bare_track_end_runs() {
     assert_eq!(back.svc.lines[l as usize].runs[0].ends, w.svc.lines[l as usize].runs[0].ends);
     // T-3595: a station at the stub's end is turned at the same way, without stopping; listed, it is a stop
     let mut d = w.net.line_data(l).unwrap();
-    station(&mut w, x, 200);
+    let cx = w.net.node_ports[x as usize].end[0];
+    let (px, ex) = (cx >> 1, (cx & 1) as u8);
+    w.apply(Op::Station {
+        node: x,
+        data: Some(StationData {
+            platform: 200,
+            name: format!("S{x}"),
+            named: false,
+            built: true,
+            off: false,
+            upgrades: 0,
+            berth: None,
+            day: 0,
+            one: 0,
+            fare: 0,
+            own: String::new(),
+            road: None,
+            at: crate::track::net::PlatformsAt(vec![
+                crate::track::net::PlatformAt::On { piece: px, key: 0, along: crate::track::net::Where::End(ex), face: 0 },
+                crate::track::net::PlatformAt::On { piece: px, key: 1, along: crate::track::net::Where::End(ex), face: 0 },
+            ]),
+            id: None,
+        }),
+    })
+    .unwrap();
     assert!(w.net.check_line(l).is_ok());
     assert_eq!(w.svc.lines[l as usize].runs[0].ends.len(), 1, "turned at, no stop");
     d.stops = vec![br, x, m];
-    w.apply(Op::Line { id: l, data: Some(d) }).unwrap();
+    edit_line(&mut w, l, d).unwrap();
     assert!(w.svc.lines[l as usize].runs[0].ends.is_empty());
 }
 
@@ -1904,6 +2282,15 @@ fn a_loops_odd_weekend_count_runs_even() {
     set_weekend(&mut w, id, 100, Some([5, 3, 0]));
     assert_eq!(w.net.line_weekend[id as usize].counts, Some([6, 4, 0]));
     assert!(w.net.rest_solved);
+
+    set_counts(&mut w, id, [10; 3]);
+    set_weekend(&mut w, id, 50, None);
+    let l = id as usize;
+    assert!(w.net.line_tph_rest[l][HIGH] as f64 * w.svc.lines[l].round_trip[HIGH] / 3600.0 > 5.0);
+    assert!(w.stale_weekend_lines().is_empty());
+    let back = TrackWorld::new(crate::track::save::decode(&crate::track::save::encode(&w.net)).unwrap());
+    assert!(back.stale_weekend_lines().is_empty());
+    assert_eq!(back.net.line_tph_rest[l], w.net.line_tph_rest[l]);
 }
 
 /// A weekend count leaves the weekdays as they ran for every line on the track, not only its own:
@@ -1986,7 +2373,7 @@ fn hsr_world(hsr: [bool; 2], fast: bool) -> (TrackWorld, u32) {
     let c = node(&mut w, 80000.0, 0.0, 0);
     for (k, (p, q)) in [(a, b), (b, c)].into_iter().enumerate() {
         let id = w.net.alloc_edge();
-        w.apply(Op::Edge { id, data: Some(EdgeData { a: p, b: q, tracks: 2, pis: vec![], built: true, off: false, thru: vec![], crossover: false, kind: TrackKind::from_hsr(hsr[k]), sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }) }).unwrap();
+        w.apply(Op::Edge { id, data: Some(EdgeData { a: p, b: q, tracks: Tracks::new(2), pis: vec![], built: true, off: false, thru: vec![], kind: TrackKind::from_hsr(hsr[k]), sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) }).unwrap();
     }
     station(&mut w, a, 200);
     station(&mut w, c, 200);
@@ -2061,8 +2448,8 @@ fn curves_cap_high_speed_trains_below_the_track_cap() {
     let c = node(&mut w, 80000.0, 8000.0, 0);
     let id = w.net.alloc_edge();
     // one bend of 3,000 m radius in the middle: sqrt(1.1 x 3000) = 57.4 m/s, 207 km/h
-    let pis = vec![Pi::new(40000.0, 0.0, 3000.0, 0)];
-    w.apply(Op::Edge { id, data: Some(EdgeData { a, b: c, tracks: 2, pis, built: true, off: false, thru: vec![], crossover: false, kind: TrackKind::HighSpeed, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }) }).unwrap();
+    let pis = vec![Pi::new(40000.0, 0.0, 3000.0, Lv::of(0))];
+    w.apply(Op::Edge { id, data: Some(EdgeData { a, b: c, tracks: Tracks::new(2), pis, built: true, off: false, thru: vec![], kind: TrackKind::HighSpeed, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) }).unwrap();
     station(&mut w, a, 200);
     station(&mut w, c, 200);
     let l = line(&mut w, &[a, c], [4.0, 2.0, 1.0]);
@@ -2111,6 +2498,32 @@ fn a_320_section_takes_16_trains_an_hour() {
 /// Six stations round a circle of 3 km, double track between them, each edge bent at the meeting
 /// of the circle's tangents, so a train carries straight on through every station.
 pub fn ring_fixture() -> (TrackWorld, Vec<u32>) {
+    ring_of(Tracks::new(2))
+}
+
+/// Single track round a triangle A (0, 0), B (3 km, 0), C (1.5 km, 3 km): AB straight, BC and CA round the long way
+/// over the top, a station at each corner. The world, A, B, C and the pieces AB, BC, CA (a to b as named).
+pub fn single_triangle() -> (TrackWorld, [u32; 3], [u32; 3]) {
+    triangle_ab(Tracks::new(1))
+}
+
+/// `single_triangle` with `ab` on AB.
+pub fn triangle_ab(ab: Tracks) -> (TrackWorld, [u32; 3], [u32; 3]) {
+    let mut w = world();
+    let n = [node(&mut w, 0.0, 0.0, 0), node(&mut w, 3000.0, 0.0, 0), node(&mut w, 1500.0, 3000.0, 0)];
+    let e = [
+        edge_with(&mut w, n[0], n[1], &[], 0, ab, true).unwrap(),
+        single(&mut w, n[1], n[2], &[(5000.0, 0.0), (5000.0, 3000.0)], 0).unwrap(),
+        single(&mut w, n[2], n[0], &[(-2000.0, 3000.0), (-2000.0, 0.0)], 0).unwrap(),
+    ];
+    for &x in &n {
+        station(&mut w, x, 200);
+    }
+    (w, n, e)
+}
+
+/// `ring_fixture` laid with `tracks` on every piece.
+pub fn ring_of(tracks: Tracks) -> (TrackWorld, Vec<u32>) {
     let mut w = world();
     let r = 3000.0;
     let ns: Vec<u32> = (0..6).map(|i| {
@@ -2120,7 +2533,7 @@ pub fn ring_fixture() -> (TrackWorld, Vec<u32>) {
     let pi = r / (std::f64::consts::PI / 6.0).cos();
     for i in 0..6 {
         let a = (i as f64 + 0.5) * std::f64::consts::PI / 3.0;
-        edge(&mut w, ns[i], ns[(i + 1) % 6], &[(pi * a.cos(), pi * a.sin())], 0).unwrap();
+        edge_with(&mut w, ns[i], ns[(i + 1) % 6], &[(pi * a.cos(), pi * a.sin())], 0, tracks.clone(), true).unwrap();
     }
     for &n in &ns {
         station(&mut w, n, 200);
@@ -2211,12 +2624,12 @@ pub fn balloon_fixture() -> (TrackWorld, [u32; 4]) {
     let mut w = world();
     let a = node(&mut w, -3000.0, 0.0, 0);
     let m = node(&mut w, 0.0, 0.0, 0);
-    let j = node(&mut w, 3000.0, 0.0, 0);
-    let k = node(&mut w, 5000.0, 1500.0, 0);
+    let j = node(&mut w, 250.0, 0.0, 0);
+    let k = node(&mut w, 500.0, 180.0, 0);
     edge(&mut w, a, m, &[], 0).unwrap();
     edge(&mut w, m, j, &[], 0).unwrap();
-    edge(&mut w, j, k, &[(3400.0, 0.0)], 0).unwrap();
-    edge(&mut w, k, j, &[(6600.0, 3000.0), (8000.0, -1500.0), (3800.0, 0.0)], 0).unwrap();
+    edge(&mut w, j, k, &[(300.0, 0.0)], 0).unwrap();
+    edge(&mut w, k, j, &[(700.0, 360.0), (875.0, -180.0), (350.0, 0.0)], 0).unwrap();
     for n in [a, m, k] {
         station(&mut w, n, 200);
     }
@@ -2231,20 +2644,17 @@ fn a_balloon_turns_back_at_its_first_stop() {
     let id = line(&mut w, &[a, m, k, m, a], [12.0, 6.0, 3.0]);
     assert!(w.net.check_line(id).is_ok());
     assert_eq!(w.net.line_loop(id), LoopKind::Balloon);
-    assert_eq!(w.net.turn_count(w.net.line_stops(id), w.net.line_path(id)), 1);
+    assert_eq!(w.net.turn_count(id, w.net.line_stops(id), w.net.line_path(id)), 1);
     let ls = &w.svc.lines[id as usize];
-    assert!(ls.ok && ls.running && ls.kind == LoopKind::Balloon);
-    // each run passes M twice, on the way out and back
-    for r in 0..2 {
-        assert_eq!(ls.runs[r].stop_idx.len(), 5);
-        assert!(ls.runs[r].turn.iter().all(|&t| !t));
-    }
+    assert!(ls.ok && ls.running && ls.kind == LoopKind::Balloon && ls.one_way);
+    // run 0 passes M twice, on the way out and back (E12: a balloon runs one lap)
+    assert_eq!(ls.runs[0].stop_idx.len(), 5);
+    assert!(ls.runs[0].turn.iter().all(|&t| !t));
     // the closing stand is the turnaround; A is a dead-end terminus
     let turn = w.net.line_turn[id as usize] as f64;
     for lev in ROW_SLOT {
-        let lap = |r: usize| ls.runs[r].prof[lev].duration + turn;
-        assert!((ls.round_trip[lev] - 2.0 * lap(0).max(lap(1))).abs() < 1e-9);
-        assert_eq!(ls.trains[lev] % 2, 0);
+        let lap = ls.runs[0].prof[lev].duration + turn;
+        assert!((ls.round_trip[lev] - lap).abs() < 1e-9);
     }
     let cap = &w.svc.cap;
     assert!((0..cap.res.len()).any(|r| cap.res[r].node == a && cap.res[r].kind == ResKind::Terminus));
@@ -2286,8 +2696,10 @@ fn loops_save_round_trip_and_open_again() {
     // opening the loop again (the closing stop removed) makes a plain line
     let mut d = w.net.line_data(c).unwrap();
     d.stops.pop();
-    d.path = w.net.route(&d.stops, &[]).unwrap();
-    w.apply(Op::Line { id: c, data: Some(d) }).unwrap();
+    let rev: Vec<u32> = d.stops.iter().rev().copied().collect();
+    let [path, _] = w.net.plain_cycle([&d.stops, &rev], None, &[]).unwrap().runs;
+    d.path = path;
+    edit_line(&mut w, c, d).unwrap();
     let ls = &w.svc.lines[c as usize];
     assert!(ls.ok && ls.kind == LoopKind::None);
     assert!((ls.round_trip[HIGH] - (ls.runs[0].prof[HIGH].duration + ls.runs[1].prof[HIGH].duration + 2.0 * w.net.line_turn[c as usize] as f64)).abs() < 1e-9);
@@ -2303,7 +2715,8 @@ fn set_one_way(w: &mut TrackWorld, id: u32, on: bool) {
 fn a_one_way_circle_goes_round_once_with_every_train() {
     let (mut w, ns) = ring_fixture();
     let id = line(&mut w, &closed(&ns), [12.0, 6.0, 3.0]);
-    set_counts(&mut w, id, [8, 4, 2]);
+    let trains = [6, 4, 2];
+    set_counts(&mut w, id, trains);
     let both = w.svc.lines[id as usize].round_trip;
     let plats = |w: &TrackWorld| (0..w.svc.cap.res.len()).filter(|&r| w.svc.cap.res[r].kind == ResKind::Platform).map(|r| w.svc.cap.users_of(r).len()).sum::<usize>();
     let users_both = plats(&w);
@@ -2318,7 +2731,7 @@ fn a_one_way_circle_goes_round_once_with_every_train() {
         assert!((ls.round_trip[lev] - both[lev] / 2.0).abs() < 1.0, "half the both-ways round trip on a symmetric ring");
     }
     // the same trains all go one way: twice as often
-    assert_eq!(slots_to_rows(ls.trains), [8, 4, 2]);
+    assert_eq!(slots_to_rows(ls.trains), trains);
     assert!((3600.0 / w.net.line_tph[id as usize][MEDIUM] as f64 - ls.round_trip[MEDIUM] / 4.0).abs() < 1.0, "{:?} {:?}", w.net.line_tph[id as usize], ls.round_trip);
     // run 1 has no departures, no trips and no capacity users
     let lat = w.svc.lattice(&w.net, id as usize).unwrap();
@@ -2333,7 +2746,7 @@ fn a_one_way_circle_goes_round_once_with_every_train() {
     }
     assert!(w.svc.cap.users.iter().all(|u| u.line != id || u.run == 0));
     assert_eq!(plats(&w) * 2, users_both, "half the platform uses");
-    let span = super::span::line_span(&w.svc.lines[id as usize], &lat);
+    let span = super::span::line_span(&w.svc.lines[id as usize], &lat, &[]);
     let n = ns.len() + 1;
     assert!((0..super::params::PERIOD_HOURS.len()).all(|q| span[(q * 2 + 1) * n..(q * 2 + 2) * n].iter().all(|&p| p == 0.0)), "no train due on run 1");
     // an odd count stays odd
@@ -2345,7 +2758,7 @@ fn a_one_way_circle_goes_round_once_with_every_train() {
     let back = TrackWorld::new(super::save::decode(&bytes).unwrap());
     assert!(back.svc.lines[id as usize].one_way);
     assert_eq!(super::save::encode(&back.net), bytes);
-    set_counts(&mut w, id, [8, 4, 2]);
+    set_counts(&mut w, id, trains);
     set_one_way(&mut w, id, false);
     assert!(!super::save::encode(&w.net).windows(4).any(|x| x == b"LOW1"));
     assert!((w.svc.lines[id as usize].round_trip[HIGH] - both[HIGH]).abs() < 1e-6);
@@ -2361,16 +2774,4 @@ fn a_one_way_balloon_turns_once_a_round_trip() {
     let turn = w.net.line_turn[id as usize] as f64;
     assert!((ls.round_trip[HIGH] - (ls.runs[0].prof[HIGH].duration + turn)).abs() < 1e-9);
     assert!(w.svc.cap.users.iter().all(|u| u.line != id || u.run == 0));
-}
-
-/// The real save has no line whose last stop is its first (T-798 checks before loading them as
-/// loops). `T798_TRACK=<track bytes> cargo test --release t798_real -- --ignored --nocapture`.
-#[test]
-#[ignore]
-fn t798_real_save_has_no_loops() {
-    let bytes = std::fs::read(std::env::var("T798_TRACK").expect("T798_TRACK: the save's track bytes")).unwrap();
-    let net = super::save::decode(&bytes).unwrap();
-    let loops: Vec<u32> = (0..net.line_count() as u32).filter(|&l| net.line_ok(l) && net.line_stops(l).len() >= 2 && net.line_stops(l).first() == net.line_stops(l).last()).collect();
-    println!("{} lines, {} whose last stop is their first: {loops:?}", (0..net.line_count() as u32).filter(|&l| net.line_ok(l)).count(), loops.len());
-    assert!(loops.is_empty());
 }

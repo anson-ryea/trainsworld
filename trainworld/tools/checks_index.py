@@ -1,31 +1,29 @@
 """Writes trainworld/checks/INDEX.md: one line per file in checks/ (and its lib/, fixtures/, ceiling/), sorted by name.
 Columns: name | kind | smoke | runs since SINCE | last commit | what it proves (header comment's first sentence).
 Runs come from a scan of the Claude transcripts for `node|python ... checks/<file>` commands (about 20 s).
-    python trainworld/tools/checks_index.py [since YYYY-MM-DD]      (default 2026-11-01)
+    python trainworld/tools/checks_index.py [since YYYY-MM-DD]      (default 30 days ago)
+It also prints the files not run since then that nothing names: no smoke, no doc, code or other check mentions them
+(notes, ARCHIVE and DECISIONS are history and don't count). Those are the ones to delete (git history keeps them).
 Known-broken checks are marked in BROKEN below; edit it when one is fixed or newly found."""
 import os, re, sys, json, glob, subprocess, collections
-from datetime import datetime
+from datetime import datetime, timedelta
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+import claude2  # maps root; the list of Claude config folders
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TW = os.path.dirname(HERE)
 CH = os.path.join(TW, 'checks')
 REPO = os.path.dirname(TW)
-SINCE = sys.argv[1] if len(sys.argv) > 1 else '2026-11-01'
+SINCE = sys.argv[1] if len(sys.argv) > 1 else (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d')
 
 # file -> why it fails or cannot finish (do not list a check that merely needs a game running)
-BROKEN = {
-    't2626-profit-estimate.mjs': 'too slow: did not finish in 280 s on 3 cores (2026-11-18)',
-    't1201-fare-rows.mjs': 'Money tab selector fixed 2026-11-18, still fails 8 of 11 lines: the fare rows moved (now Base fare, two stretches, Transfer fare, country scale) and its row indices and buttons are stale',
-    't2289-diagram-intercity.mjs': 'jpn fails at HEAD; tests the old unsheeted layout (T-3697)',
-    't2407-blocks.mjs': 'fails its movement and distance lines; old unsheeted layout (T-3697)',
-    't2162-diagram-names.mjs': 'fails its time limits on nyc and tyo, tyo misses one interchange name (T-3697)',
-}
-# retired checks (moved to checks/old/): name -> why, written at the end of INDEX.md
-RETIRED = {
-    't3137-lanes-parity.mjs (+ t3137-parity-digest.json)': 'T-3904: compared the lanes model with a frozen pre-lanes baseline (master a5d6a81a, 2026-11-11) to prove the refactor changed nothing. 13 sections now differ (capacity rows have 5 lanes where the baseline has 3, guard pairs, junction inspectors, lines figures), from later sim work on purpose, so it can only be rebaselined into a snapshot that fails on every sim change. Its job was the stage gate; t3137-single-join, t3137-way-switch and t3297-mirror keep guarding the behaviour. The lanes_parity bin stays (t3297-mirror uses it)',
+BROKEN = {}
+# kept although nothing names it by file name and nobody ran it lately: file -> why
+KEEP = {
+    'ceiling/': "Anita's two ceiling tests, the demand targets (notes/T-636.md); rerun after a sim rule change",
 }
 # helpers a check imports, or data a check reads: not checks themselves
-HELPERS = {'t2407-draw.py', 't1177-data.mjs', 't1966-layout.mjs', 'lib.mjs', 'static-serve.mjs', 'token_usage.py'}
+HELPERS = {'diagram-game.mjs', 'diagram-saves.mjs', 'lib.mjs', 'static-serve.mjs', 't1177-data.mjs', 'token_usage.py'}
 FIRST_LINE = {}  # file -> text, for files with no header comment
 
 def kind_of(rel):
@@ -69,14 +67,11 @@ def summary(txt):
 files = []
 for root, dirs, fs in os.walk(CH):
     rel_root = os.path.relpath(root, CH).replace('\\', '/')
-    if rel_root == 'old' or rel_root.startswith(('old/', '__pycache__')):
-        dirs[:] = []; continue
-    dirs[:] = [d for d in dirs if d not in ('old', '__pycache__')]
+    dirs[:] = [d for d in dirs if d != '__pycache__']
     for f in fs:
         if f == 'INDEX.md' or f.endswith('.pyc'): continue
         files.append(f if rel_root == '.' else rel_root + '/' + f)
 files.sort(key=str.lower)
-n_old = len(os.listdir(os.path.join(CH, 'old'))) if os.path.isdir(os.path.join(CH, 'old')) else 0
 
 smoke_src = open(os.path.join(CH, 'smoke.mjs'), encoding='utf-8').read() if os.path.exists(os.path.join(CH, 'smoke.mjs')) else ''
 in_smoke = {f for f in files if re.search(r'[\'"/\\]' + re.escape(os.path.basename(f)) + r'[\'"]', smoke_src)}
@@ -93,8 +88,7 @@ for ln in log.splitlines():
 RUN = re.compile(r'(?:node|python(?:\.exe)?|\.cmd)[^\n"]{0,80}?checks[/\\]{1,2}([\w.-]+\.(?:mjs|py|cmd))')
 cut = datetime.fromisoformat(SINCE).timestamp()
 runs = collections.Counter()
-root = os.path.expanduser(r'~\.claude\projects')
-for p in glob.glob(os.path.join(root, '*maps*', '**', '*.jsonl'), recursive=True):
+for p in [q for root in claude2.project_dirs() for q in glob.glob(os.path.join(root, '*maps*', '**', '*.jsonl'), recursive=True)]:
     if os.path.getmtime(p) < cut: continue
     with open(p, encoding='utf-8', errors='replace') as fh:
         for line in fh:
@@ -120,10 +114,33 @@ head = f"""# checks/ index
 Generated by `python trainworld/tools/checks_index.py` (about 20 s); do not edit by hand. Grep this before writing a scratch script.
 Columns: name | kind | smoke | runs since {SINCE} (transcript scan) | last commit | what it proves (header comment's first sentence).
 Kinds: check (proves a task's fix), tool (standing script), helper (imported by checks), fixture (data), lib (shared code).
-BROKEN means it fails or cannot finish as it stands. `old/` holds {n_old} retired checks and is not listed.
+BROKEN means it fails or cannot finish as it stands. Retired checks are deleted, not kept (git history has them).
 Generated {datetime.now():%Y-%m-%d}; {len(rows)} files; {sum(1 for f in files if f in in_smoke)} in smoke.
 Edit speed is timed by `tools/edit_bench.mjs` (T-4139: ghost trail, track, station, stop click, Construct, delete, undo, on the Asia and NYC saves), not by a check here.
 
 """
-open(os.path.join(CH, 'INDEX.md'), 'w', encoding='utf-8', newline='\n').write(head + '\n'.join(rows) + '\n' + ('\nRetired (in old/):\n' + '\n'.join(f'- {k}: {v}' for k, v in RETIRED.items()) + '\n' if RETIRED else ''))
+open(os.path.join(CH, 'INDEX.md'), 'w', encoding='utf-8', newline='\n').write(head + '\n'.join(rows) + '\n')
 print(len(rows), 'files,', sum(runs.values()), 'runs counted ->', os.path.join(CH, 'INDEX.md'))
+
+# stale: not run since SINCE, not in smoke, and no file that stays names it (a stale file naming another doesn't count)
+SKIP_DIRS = {'node_modules', 'target', 'data', 'notes', 'research', 'changelog', 'archive', '__pycache__', '.git', 'dist'}
+SKIP_FILES = {'ARCHIVE.md', 'ARCHIVE-to-2026-10-19.md', 'DECISIONS.md', 'TASKS.md', 'LINES.md', 'INDEX.md', 'checks_index.py', 'handoff.md'}
+TEXT_EXT = ('.md', '.py', '.mjs', '.ts', '.tsx', '.rs', '.toml', '.json', '.cmd', '.ps1', '.yml', '.txt')
+corpus = {}
+for base in (TW, os.path.join(REPO, '.claude')):
+    for root, dirs, fs in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for f in fs:
+            fp = os.path.join(root, f)
+            if f in SKIP_FILES or not f.endswith(TEXT_EXT) or os.path.getsize(fp) > 1_000_000: continue
+            corpus[os.path.relpath(fp, REPO).replace('\\', '/')] = open(fp, encoding='utf-8', errors='replace').read()
+cand = {f for f in files if runs.get(os.path.basename(f), 0) == 0 and f not in in_smoke
+        and not any(f.startswith(k) for k in KEEP)}
+named_by = {f: [r for r, t in corpus.items() if os.path.basename(f) in t and r != 'trainworld/checks/' + f] for f in cand}
+stale = set(cand)
+while True:
+    keep = {f for f in stale if any(r[len('trainworld/checks/'):] not in stale for r in named_by[f])}
+    if not keep: break
+    stale -= keep
+print(f'{len(stale)} files not run since {SINCE} that nothing names (delete them):')
+for f in sorted(stale, key=str.lower): print('  ' + f)

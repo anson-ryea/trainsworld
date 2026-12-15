@@ -4,28 +4,34 @@
 // the model did.
 
 import { live } from "../map/live";
-import type { NetworkBuffers, Strokes } from "../map/network";
+import type { NetworkBuffers, Strokes } from "../map/networkTypes";
 import { drawnEdgesOf, type RawStations } from "../map/lineAhead";
 import { PLATFORM_POINTS } from "../map/stationGeometry";
 import type { EdgeLook, EditOp } from "../workers/protocol";
+import { tracksLook } from "../workers/protocolState";
 import { ahead, shown, type Show } from "./pending";
 import { blueprintTotalNow, lineQuoteNow } from "./quotes";
 import { LIMIT_MIN } from "./pieceLimit";
 import { TRACK_SPECS } from "./trackKinds";
-import { planStopsOf, type TrackEdge, type WorldView } from "./types";
+import type { TrackEdge, WorldView } from "./types";
 import { linesByNum, stationsById, world } from "./world";
+import { WHOLE_PIECE } from "../workers/protocolEdits";
+
+/** T-4608: an edit's pieces named whole: a piece with a part named is cut by the edit, and the part is not its row */
+const wholeOf = (op: { edges: number[]; parts?: number[] }) => (op.parts ? op.edges.filter((_, k) => (op.parts![k] ?? WHOLE_PIECE) === WHOLE_PIECE) : op.edges);
 
 /** the station buffers' blueprint flag (map/network.ts flags a station: 2 blueprint) */
 const ST_BLUEPRINT = 2;
 
-/** an edit's track type (`edgesKind`, `rebuild`: 1 regular, 2 high speed, 3 tram) as the track model numbers it */
+/** an edit's track type (`edgesKind`: 1 regular, 2 high speed, 3 tram) as the track model numbers it */
 const KIND_OF_OP = { 1: 0, 2: 1, 3: 3 } as const;
 /** the track model's number for an edge's type */
 const kindOf = (e: TrackEdge): 0 | 1 | 2 | 3 | 4 => (e.hsr ? 1 : ((e.kind ?? 0) as 0 | 2 | 3 | 4));
 
 /** `kmh` as the piece keeps it (the sim's `piece_limit`): none at or over its top speed, never under the floor */
 function keptLimit(e: TrackEdge, kmh: number): number {
-  const top = e.kind ? TRACK_SPECS[e.kind === 4 ? "busway" : e.kind === 2 ? "streetTram" : "tram"].vCapKmh : e.hsr ? 320 : 160;
+  // a street tram piece keeps a limit up to tram track's cap, as it may run raised (the sim's `piece_limit`, T-4438)
+  const top = e.kind ? TRACK_SPECS[e.kind === 4 ? "busway" : "tram"].vCapKmh : e.hsr ? 320 : 160;
   return kmh <= 0 || kmh >= top ? 0 : Math.max(LIMIT_MIN, kmh);
 }
 
@@ -51,7 +57,7 @@ function restyledStations(n: NetworkBuffers, ids: Iterable<number>, flag: (f: nu
   return out;
 }
 
-/** blueprint pieces a construct would build: not built, not switched off, a crossover's partner with it */
+/** blueprint pieces a construct would build: not built, not switched off */
 function toBuild(w: WorldView, edges: Iterable<number> | null, stations: Iterable<number> | null) {
   const byId = new Map(w.edges.map((e) => [e.id, e]));
   const es = new Set<number>(), ss = new Set<number>();
@@ -59,7 +65,6 @@ function toBuild(w: WorldView, edges: Iterable<number> | null, stations: Iterabl
     const e = byId.get(id);
     if (!e || e.built || e.off) continue;
     es.add(id);
-    if (e.crossover && e.partner !== undefined) es.add(e.partner);
   }
   const byNum = new Map(w.save.stations.map((s) => [s.num, s]));
   for (const num of stations ?? w.save.stations.map((s) => s.num)) { const s = byNum.get(num); if (s && !s.built && !s.off) ss.add(num); }
@@ -91,7 +96,7 @@ export function pieceGuess(op: EditOp): Show | null {
       if (!l || !n || w.lineStats[l.id]?.bus) return null;
       // (its trains are bought once it runs: a quote with trains to buy is not what Construct charges alone)
       const q = lineQuoteNow(op.line, w.version);
-      const stops = new Set(planStopsOf(l)), byStation = stationsById(w);
+      const stops = new Set(l.stops), byStation = stationsById(w);
       return constructShow(w, drawnEdgesOf(n, op.line), [...stops].map((s) => byStation.get(s)?.num).filter((x): x is number => x !== undefined), q && !q.trains ? q.build : undefined);
     }
     case "blueprintOff": {
@@ -103,35 +108,22 @@ export function pieceGuess(op: EditOp): Show | null {
     }
     case "edgesKind": {
       const b = byId(), kind = KIND_OF_OP[op.kind], edges = new Map<number, EdgeLook>();
-      for (const id of op.edges) { const e = b.get(id); if (e && !e.built && !e.crossover && e.tracks === 2 && e.kind !== 4 && kindOf(e) !== kind) edges.set(id, { kind }); }
-      return edges.size ? { edges } : null;
-    }
-    case "rebuild": {
-      const b = byId(), edges = new Map<number, EdgeLook>();
-      for (const id of op.edges) {
-        const e = b.get(id);
-        if (!e || !e.built || e.crossover) continue;
-        const look: EdgeLook = {};
-        if (op.level !== null) look.level = [op.level, op.level];
-        if (op.kind) look.kind = KIND_OF_OP[op.kind];
-        if (op.tracks) look.tracks = op.tracks;
-        if (Object.keys(look).length) edges.set(id, look);
-      }
+      for (const id of op.edges) { const e = b.get(id); if (e && !e.built && e.tracks >= 1 && e.kind !== 4 && kindOf(e) !== kind) edges.set(id, { kind }); }
       return edges.size ? { edges } : null;
     }
     case "edgesLevel": {
       const b = byId(), edges = new Map<number, { level: [number, number] }>();
-      for (const id of op.edges) { const e = b.get(id); if (e && !e.built && !e.crossover) edges.set(id, { level: [op.level, op.level] }); }
+      for (const id of op.edges) { const e = b.get(id); if (e && !e.built) edges.set(id, { level: [op.level, op.level] }); }
       return edges.size ? { edges } : null;
     }
     case "edgesTracks": {
-      const b = byId(), edges = new Map<number, { tracks: 1 | 2 }>();
-      for (const id of op.edges) { const e = b.get(id); if (e && !e.built && !e.crossover) edges.set(id, { tracks: op.tracks }); }
+      const b = byId(), edges = new Map<number, { tracks: number }>();
+      for (const id of op.edges) { const e = b.get(id), tracks = e && tracksLook(e.tracks, op.tracks); if (e && !e.built && tracks !== undefined) edges.set(id, { tracks }); }
       return edges.size ? { edges } : null;
     }
     case "removePieces": {
       const b = byId(), hide = new Set<number>();
-      for (const id of op.edges) { const e = b.get(id); if (!e) continue; hide.add(id); if (e.crossover && e.partner !== undefined) hide.add(e.partner); }
+      for (const id of wholeOf(op)) { const e = b.get(id); if (!e) continue; hide.add(id); }
       return hide.size || op.stations.length ? { hideEdges: hide, hideStations: op.stations } : null;
     }
     case "pieceLimit": {
@@ -145,7 +137,7 @@ export function pieceGuess(op: EditOp): Show | null {
       edges.forEach((id, k) => {
         fields.set("edge:" + id, { oneWay: dirs[k] === 1 || dirs[k] === 2 ? dirs[k] : undefined });
         const e = b.get(id);
-        if (e && e.tracks === 1 && !e.crossover) looks.set(id, { oneWay: dirs[k], ends: [e.a, e.b] });
+        if (e && e.tracks === 1) looks.set(id, { oneWay: dirs[k], ends: [e.a, e.b] });
       });
       return { fields, ...(looks.size ? { edges: looks } : {}) };
     }

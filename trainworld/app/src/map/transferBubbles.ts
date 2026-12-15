@@ -8,7 +8,9 @@
 
 import { QUEUE_STRIDE, type BoardHour } from "../game/boarding";
 import { compileOptional, PROJECT_GLSL, PROJECT_UNIFORMS, setCamera, uniforms, type LocalCamera } from "./gl";
-import type { NetworkBuffers } from "./network";
+import type { NetworkBuffers } from "./networkTypes";
+import { pxPerUnitAt } from "./geo";
+import type { GameTimeLayer } from "./rendererParts";
 
 /** Floats per bubble: from x, y, to x, y; set off, arrival (s from the hour's epoch), riders, line. */
 const STRIDE = 8;
@@ -57,8 +59,10 @@ void main() {
   o = vec4(c * a, a);
 }`;
 
-export class TransferBubbles {
+export class TransferBubbles implements GameTimeLayer {
   private gl!: WebGL2RenderingContext;
+  /** the hour's fastest bubble, local units per game second */
+  private fastest = 0;
   private prog: WebGLProgram | null = null;
   private u: Record<string, WebGLUniformLocation | null> = {};
   private vao: WebGLVertexArrayObject | null = null;
@@ -67,13 +71,18 @@ export class TransferBubbles {
   private count = 0;
   /** the bubbles as built, STRIDE floats each, for the hover */
   private data = new Float32Array(0);
-  private src: { board: BoardHour | null; net: NetworkBuffers | null } = { board: null, net: null };
+  private src: { board: BoardHour | null; net: NetworkBuffers | null; hid: Uint8Array | null } = { board: null, net: null, hid: null };
+  /** T-4153: station indices in `src.net` that participate in at least one drawn bubble, and whether `src.board` had any
+   * pulse skipped because its from or to station was missing or hidden (in which case an added or unhidden station could
+   * restore a bubble) */
+  private usedIdx = new Set<number>();
+  private hadMissing = false;
   /** ms the last build took (`?debug=1`) */
   buildMs = 0;
 
   init(gl: WebGL2RenderingContext) {
     this.gl = gl;
-    this.prog = compileOptional(gl, VS, FS, "transfer bubbles");
+    this.prog = compileOptional(gl, VS, FS, "transfer bubbles"); // i18n-ignore: diagnostics, not shown to players
     if (!this.prog) return;
     this.u = uniforms(gl, this.prog, [...PROJECT_UNIFORMS, "u_viewport", "u_time", "u_r", "u_fill", "u_rim", "u_rim_px"]);
     this.vao = gl.createVertexArray();
@@ -94,14 +103,55 @@ export class TransferBubbles {
   }
 
   /** The bubbles of `board`'s hour on `net` (each station's platform middle to the other's), when
-   * either changed. `station[q]` is queue q's station in the station buffer (-1 for none). */
-  sync(board: BoardHour | null, net: NetworkBuffers | null, station: Int32Array | null) {
-    if (board === this.src.board && net === this.src.net) return;
-    this.src = { board, net };
+   * either changed. `station[q]` is queue q's station in the station buffer (-1 for none); `hid`, per station in it,
+   * 1 for one the player hid (T-4400: no walk to or from it; a new array each time what is hidden changes). */
+  sync(board: BoardHour | null, net: NetworkBuffers | null, station: Int32Array | null, hid: Uint8Array | null = null) {
+    if (board === this.src.board && net === this.src.net && hid === this.src.hid) return;
+    // T-4460 / T-4153: a patched network keeps the bubbles when every station that has one is unchanged in position and
+    // hidden state, and no pulse of this hour was missing or hidden before (a station placed or an unrelated one removed)
+    const was = this.src.net, sp = net?.patch?.stations;
+    if (board === this.src.board && net && was && sp && was.serial !== undefined && net.patch!.base === was.serial) {
+      const sameHid = hid === this.src.hid || (!!hid && !!this.src.hid && hid.length === this.src.hid.length && hid.every((v, i) => v === this.src.hid![i]));
+      if (sp.runs === null && !sp.changed.length && sameHid) {
+        this.src = { board, net, hid };
+        return;
+      }
+      if (!this.hadMissing) {
+        if (sp.runs === null) {
+          let ok = true;
+          for (const c of sp.changed) if (this.usedIdx.has(c)) { ok = false; break; }
+          if (ok && hid) for (const u of this.usedIdx) if (hid[u]) { ok = false; break; }
+          if (ok) {
+            this.src = { board, net, hid };
+            return;
+          }
+        } else {
+          const runs = sp.runs, nextUsed = new Set<number>();
+          let ok = true;
+          for (const u of this.usedIdx) {
+            let mapped = -1;
+            for (let k = 0; k < runs.length; k += 3) {
+              const from = runs[k + 1], cnt = runs[k + 2];
+              if (u >= from && u < from + cnt) { mapped = runs[k] + (u - from); break; }
+            }
+            if (mapped < 0 || hid?.[mapped]) { ok = false; break; }
+            nextUsed.add(mapped);
+          }
+          if (ok) {
+            this.usedIdx = nextUsed;
+            this.src = { board, net, hid };
+            return;
+          }
+        }
+      }
+    }
+    this.src = { board, net, hid };
+    this.usedIdx.clear();
+    this.hadMissing = false;
     const t0 = performance.now();
     // T-1207: written straight into typed arrays, sized by a first pass over the pulses (a growing
     // number array and its copies took 40-47 ms at 4x CPU throttling each game hour)
-    let count = 0, data = new Float32Array(0), path = new Float32Array(4), when = new Float32Array(4);
+    let count = 0, fastest = 0, data = new Float32Array(0), path = new Float32Array(4), when = new Float32Array(4);
     if (board && net && station && board.pulseFrom.length === board.pulses.length) {
       const index = new Map<number, number>();
       net.stationIds.forEach((id, i) => index.set(Number(id), i));
@@ -112,14 +162,20 @@ export class TransferBubbles {
       const fromOf = new Int32Array(P.length / 2).fill(-1);
       for (let q = 0; q < board.queueCount; q++) {
         const to = station[q];
-        if (to < 0) continue;
         const base = q * QUEUE_STRIDE, first = Q[base + 10], end = first + Q[base + 11];
+        if (to < 0 || hid?.[to]) {
+          if (!this.hadMissing) for (let p = first; p < end; p++) if (F[p * 2 + 1] >= MIN_WALK_S && P[p * 2 + 1] >= 1) { this.hadMissing = true; break; }
+          continue;
+        }
         for (let p = first; p < end; p++) {
           const walk = F[p * 2 + 1];
           if (!(walk >= MIN_WALK_S) || !(P[p * 2 + 1] >= 1)) continue;
           const from = index.get(F[p * 2]);
-          if (from === undefined || from === to) continue;
+          if (from === undefined || hid?.[from]) { this.hadMissing = true; continue; }
+          if (from === to) continue;
           fromOf[p] = from;
+          this.usedIdx.add(from);
+          this.usedIdx.add(to);
           count++;
         }
       }
@@ -143,12 +199,14 @@ export class TransferBubbles {
           data[o + 5] = when[k + 1] = P[p * 2];
           data[o + 6] = when[k + 2] = P[p * 2 + 1];
           data[o + 7] = when[k + 3] = Q[base + 1];
+          fastest = Math.max(fastest, Math.hypot(path[k + 2] - path[k], path[k + 3] - path[k + 1]) / walk);
           i++;
         }
       }
     }
     this.data = data;
     this.count = count;
+    this.fastest = fastest;
     const gl = this.gl;
     if (gl && this.pathBuf && this.whenBuf) {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.pathBuf);
@@ -185,6 +243,10 @@ export class TransferBubbles {
     this.last = { m: Array.from(lc.m), t, r, w: vp[0], h: vp[1] };
   }
   private last: { m: number[]; t: number; r: number; w: number; h: number } | null = null;
+
+  stillWaitMs(zoom: number, speed: number): number {
+    return this.last ? (1000 * 0.5) / (this.fastest * speed * pxPerUnitAt(zoom)) : Infinity;
+  }
 
   /** Not drawn this frame: nothing to hover. */
   hide() {

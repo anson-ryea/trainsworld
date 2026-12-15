@@ -3,7 +3,8 @@
 A least-cost path on a world lattice of 1/60 degree cells, as the world water mask: each cell's speed
 from GRIP4 road density and GEDTM30 slope, open water at a swimmer's 6 km/h (bridges the mask misses)
 or by ferry where OSM maps a car ferry (T-2424; a base plus per km, the market's `FERRY` rule),
-Wikidata's fixed links burnt in as land. Per pair of places on one landmass within MAX_KM, two ratios
+Wikidata's fixed links burnt in as land, and Natural Earth's open sea burnt in as water where the OSM
+coast has land (T-3532: the Plata's upper estuary was land, so Buenos Aires to Montevideo drove across it). Per pair of places on one landmass within MAX_KM, two ratios
 to the market's rule (drive minutes and road km) and the ferry's km, written for the market to read;
 a pair with no entry keeps the rule. T-2424: every place is searched from, and each search is read
 also at the partner places' market zones, so each zone has its own detour towards each partner over
@@ -14,9 +15,11 @@ Sources (put them in data/raw/):
       CC BY 4.0; https://dataportaal.pbl.nl/data/GRIP4/GRIP4_density_tp1.zip, _tp2, _total, unzipped)
   gedtm30/gedtm_rf_m_240m_v1.2.tif  as zone_terrain.py
   world_field/wikidata_links.json   as world_field.py (T-375)
-  market_drives/car_ferries.tsv   OSM's car ferries (route=ferry with motor_vehicle or motorcar yes),
-      fetched from QLever's OSM planet on the first build ((c) OpenStreetMap contributors, ODbL); the
-      work folder's car_ferries.npy is made from it once
+  market_drives/car_ferries.tsv   OSM's ferries (every route=ferry with its access tags; `carries_cars` picks
+      the car ferries), fetched from QLever's OSM planet on the first build ((c) OpenStreetMap contributors, ODbL), and
+  market_drives/car_ferries_extra.json   the ferries in EXTRA_WAYS, from Overpass; the work folder's
+      car_ferries.npy is made from both whenever either is newer
+  data/ne_10m_lakes/ne_10m_ocean.shp  Natural Earth's 1:10m ocean (public domain)
   and data/terrain/world.water      pipeline/world_water.py (T-1285); data/packs/<id>.market.json the zones
 
     market_drives.py slope [--work DIR] [--jobs 4]
@@ -25,7 +28,7 @@ Sources (put them in data/raw/):
         the table. Each place's paths are cached in the work folder by its id and centre, so a rerun
         after new places routes from the new ones alone (minutes); `slope` runs first if not cached.
 
-Defaults: rows app/src/game/market-rows.json, work data/work/market_drives, out
+Defaults: rows app/src/game/market-rows.json, work data/built/market_drives, out
 data/packs/market-drives.bin, grip data/raw/grip4.
 
 Out (little-endian): `TWD1`, u32 n, n x (u8 len, id bytes) the places' zone ids, u16 count[n] the
@@ -54,6 +57,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 TW = HERE.parent
 sys.path.insert(0, str(HERE))
+import shared_lock  # noqa: E402
 
 PER = 60
 H, W = 180 * PER, 360 * PER
@@ -76,7 +80,10 @@ FERRY_PER_KM = (60.0 / FERRY_KMH + FERRY_USD_KM * 3.0 / 2.0) / SCALE
 # place's, as the size allows); zones nearer the partner's centre than ZONE_MIN_KM keep the centres'
 ZONE_Q_MIN, ZONE_MIN_KM, ZONE_WATER_KM = 3, 5.0, 5.0
 ZONE_MAX_KM = 400.0  # place pairs farther apart keep the centres' (most entries, little effect)
-RECIPE = (f"v9 {SPEED_HW} {SPEED_PRI} {SPEED_ROAD} {SPEED_NONE} {SPEED_SWIM} osm ferry {FERRY_MIN} {FERRY_KMH} {FERRY_USD} {FERRY_USD_KM} "
+SEA_OPEN = 3  # Natural Earth water the OSM coast lacks counts only where it is this many cells across (a coast's generalising is narrower)
+SEA_SOUTH = -60.0  # no places south of here (the ice shelves differ most)
+WATER_FILE = "water_burnt_sea.npy"
+RECIPE = (f"v10 sea {SEA_OPEN} {SPEED_HW} {SPEED_PRI} {SPEED_ROAD} {SPEED_NONE} {SPEED_SWIM} osm ferry {FERRY_MIN} {FERRY_KMH} {FERRY_USD} {FERRY_USD_KM} "
           f"max {MAX_KM} zones {ZONE_Q_MIN} {ZONE_MIN_KM} {ZONE_WATER_KM} {ZONE_MAX_KM}")
 TILE = 5  # source tiles, degrees
 MARGIN_KM = 250.0  # a window's reach beyond its places' box
@@ -86,19 +93,32 @@ HOKKAIDO_LAT = 41.4
 WATER_SRC = TW / "data" / "terrain" / "world.water"
 LINKS_SRC = TW / "data" / "raw" / "world_field" / "wikidata_links.json"
 DEM_SRC = TW / "data" / "raw" / "gedtm30" / "gedtm_rf_m_240m_v1.2.tif"
-# OSM's car ferries, ways and route relations, from QLever's OSM planet (seconds; Overpass timed
+# OSM's ferries, ways and route relations, from QLever's OSM planet (seconds; Overpass timed
 # out on world and 30 degree queries, 2026-11-04)
 FERRIES_SRC = TW / "data" / "raw" / "market_drives" / "car_ferries.tsv"
-FERRIES_URL = "https://qlever.cs.uni-freiburg.de/api/osm-planet"
+FERRIES_URL = "https://qlever.dev/api/osm-planet"
 FERRIES_Q = """PREFIX osmkey: <https://www.openstreetmap.org/wiki/Key:>
 PREFIX geo: <http://www.opengis.net/ont/geosparql#>
-SELECT ?osm ?mv ?mc ?geometry WHERE {
+SELECT ?osm ?mc ?mv ?vh ?acc ?geometry WHERE {
   ?osm osmkey:route "ferry" .
-  OPTIONAL { ?osm osmkey:motor_vehicle ?mv }
   OPTIONAL { ?osm osmkey:motorcar ?mc }
-  FILTER (?mv IN ("yes", "designated", "permissive") || ?mc IN ("yes", "designated", "permissive"))
+  OPTIONAL { ?osm osmkey:motor_vehicle ?mv }
+  OPTIONAL { ?osm osmkey:vehicle ?vh }
+  OPTIONAL { ?osm osmkey:access ?acc }
   ?osm geo:hasGeometry/geo:asWKT ?geometry .
 }"""
+FERRIES_HEAD = "?osm\t?mc\t?mv\t?vh\t?acc\t?geometry"  # a cached file with another header is from an older query
+# T-2426: a ferry with no car tag carries cars from this length on. Of the OSM ferries tagged either
+# way, the share open to cars rises with length: 27% under 20 km, 39% at 20-50, 59% at 50-100, 79% at
+# 100-300. Long untagged ones are mostly roll-on ferries (Dalian - Yantai, Marseille - Skikda,
+# Niigata - Akita); the passenger boats among them mostly cost more than the road round (notes/T-2426.md)
+UNTAGGED_CAR_FERRY_KM = 50.0
+ACCESS_YES = ("yes", "designated", "permissive", "destination", "customers")
+# QLever's planet is a snapshot, so a ferry tagged since is missing from it: the OSM ways listed here
+# are fetched from Overpass as they are now. Drop an id once QLever's list holds it (T-4710's
+# Yawatahama - Usuki ways, 412851835 and 1580480203, were dropped 2026-12-06).
+EXTRA_WAYS = ()
+FERRIES_EXTRA = TW / "data" / "raw" / "market_drives" / "car_ferries_extra.json"
 
 
 def log(*a):
@@ -153,6 +173,31 @@ def read_water():
     return out
 
 
+def burn_sea(water):
+    """Natural Earth's ocean where the OSM coast has land and the difference is SEA_OPEN cells across
+    (the Plata above Montevideo, the Amazon's mouth, Lagoa dos Patos): water in the lattice, drawn as
+    world_water does it (a cell is water at half or more). A narrower difference is two coasts drawn
+    apart, and burning it would cut a coast road. Returns the cells added."""
+    import pyogrio
+    import world_water as ww
+    from scipy.ndimage import binary_opening
+    from shapely import simplify
+    from geom import clip
+    ocean = pyogrio.read_dataframe(ww.OCEAN, columns=[])
+    geoms = list(simplify(ocean.geometry.values, 0.5 / (PER * ww.SUB)))
+    T = ww.TILE
+    ne = np.zeros_like(water)
+    for s in range(int(SEA_SOUTH), 90, T):
+        for w in range(-180, 180, T):
+            part = [g for g in (clip(g, w - 1, s - 1, w + T + 1, s + T + 1) for g in geoms) if not g.is_empty]
+            share = ww.draw_tile(w, s, PER, part)
+            r0, c0 = (s + 90) * PER, (w + 180) * PER
+            ne[r0:r0 + T * PER, c0:c0 + T * PER] = (share >= ww.SUB * ww.SUB // 2)[::-1]
+    add = binary_opening(ne & ~water, np.ones((SEA_OPEN, SEA_OPEN), bool))
+    water |= add
+    return int(add.sum())
+
+
 def burn_links(water):
     """Every Wikidata fixed link 0.3-80 km long turns the water within half its length plus 1 km of
     its coordinate into land."""
@@ -182,39 +227,85 @@ def burn_links(water):
     return n
 
 
-def ferry_lines():
-    """OSM's car ferries as lon/lat polylines (`route=ferry`, `motor_vehicle` or `motorcar` yes,
-    designated or permissive): the ways, and the lines of route relations,
-    fetched from QLever once into FERRIES_SRC (TSV: id, motor_vehicle, motorcar, WKT)."""
-    if not FERRIES_SRC.exists():
-        import requests
-        ua = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-requests)", "Accept": "text/tab-separated-values"}
-        r = requests.post(FERRIES_URL, data={"query": FERRIES_Q}, headers=ua, timeout=900)
+def fetch_ferries():
+    """FERRIES_SRC from QLever (TSV: id, motorcar, motor_vehicle, vehicle, access, WKT) and FERRIES_EXTRA
+    from Overpass, each when missing or from another query."""
+    import requests
+    import overpass
+    ua = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-requests)"}
+    if not FERRIES_SRC.exists() or FERRIES_SRC.open(encoding="utf-8").readline().rstrip("\n") != FERRIES_HEAD:
+        for attempt in range(3):  # a gateway error (502, 504) is the server's, and passes
+            r = requests.post(FERRIES_URL, data={"query": FERRIES_Q}, headers={**ua, "Accept": "text/tab-separated-values"}, timeout=900)
+            if r.status_code < 500 or attempt == 2:
+                break
+            log(f"car ferries: QLever said {r.status_code}; again in 30 s")
+            time.sleep(30)
         r.raise_for_status()
-        FERRIES_SRC.parent.mkdir(parents=True, exist_ok=True)
-        tmp = FERRIES_SRC.with_suffix(".tmp")
-        tmp.write_text(r.text, encoding="utf-8")
-        os.replace(tmp, FERRIES_SRC)
+        shared_lock.write_atomic(FERRIES_SRC, r.content)  # UTF-8; r.text would guess Latin-1 from the bare content type
+    ids = list(EXTRA_WAYS)
+    if not FERRIES_EXTRA.exists() or json.loads(FERRIES_EXTRA.read_text(encoding="utf-8"))["ids"] != ids:
+        q = "[out:json][timeout:120];way(id:" + ",".join(map(str, ids)) + ");out geom;"
+        lines = [[[p["lon"], p["lat"]] for p in e["geometry"]] for e in overpass.query("car ferry ways", q)["elements"]] if ids else []
+        if len(lines) != len(ids):
+            raise RuntimeError(f"Overpass returned {len(lines)} of the {len(ids)} extra car ferry ways")
+        shared_lock.write_atomic(FERRIES_EXTRA, json.dumps({"ids": ids, "lines": lines}))
+
+
+def carries_cars(motorcar, motor_vehicle, vehicle, access, km):
+    """Whether an OSM ferry carries cars (T-2426). The most specific of motorcar, motor_vehicle and
+    vehicle that is set decides; with none set, a ferry of UNTAGGED_CAR_FERRY_KM or more does, unless
+    its access says otherwise (no, private: rail and freight ferries). `km`: all its lines together.
+    Tags are '' where unset."""
+    for v in (motorcar, motor_vehicle, vehicle):
+        if v:
+            return v in ACCESS_YES
+    return km >= UNTAGGED_CAR_FERRY_KM and (not access or access in ACCESS_YES)
+
+
+def line_km(coords):
+    p = np.radians(np.asarray(coords, float))
+    if len(p) < 2:
+        return 0.0
+    h = (np.sin(np.diff(p[:, 1]) / 2) ** 2
+         + np.cos(p[:-1, 1]) * np.cos(p[1:, 1]) * np.sin(np.diff(p[:, 0]) / 2) ** 2)
+    return float((2 * R_KM * np.arcsin(np.minimum(1.0, np.sqrt(h)))).sum())
+
+
+def wkt_lines(g):
+    """The lon/lat polylines of a WKT geometry: its lines, and a closed way's ring (QLever gives a closed
+    way as a polygon); points add none."""
     from shapely import wkt
-    out = []
+    out, stack = [], [wkt.loads(g)]
+    while stack:
+        x = stack.pop()
+        if x.geom_type == "LineString":
+            out.append(list(x.coords))
+        elif x.geom_type == "Polygon":
+            out.append(list(x.exterior.coords))
+        elif hasattr(x, "geoms"):
+            stack += list(x.geoms)
+    return out
+
+
+def ferry_lines():
+    """OSM's car ferries (`carries_cars`) as lon/lat polylines: the ways, the lines of route relations,
+    and the EXTRA_WAYS."""
+    out = [[tuple(p) for p in ln] for ln in json.loads(FERRIES_EXTRA.read_text(encoding="utf-8"))["lines"]]
+    unq = lambda v: v[1:v.rindex('"')] if v.startswith('"') else v
     for ln in FERRIES_SRC.read_text(encoding="utf-8").splitlines()[1:]:
-        g = ln.split("\t")[3]
-        g = wkt.loads(g[1:g.rindex('"')])
-        stack = [g]
-        while stack:
-            x = stack.pop()
-            if x.geom_type == "LineString":
-                out.append(list(x.coords))
-            elif hasattr(x, "geoms"):
-                stack += list(x.geoms)
+        f = ln.split("\t")
+        lines = wkt_lines(unq(f[5]))
+        if carries_cars(*map(unq, f[1:5]), sum(line_km(x) for x in lines)):
+            out += lines
     return out
 
 
 def ferry_cells(work: Path):
     """The lattice cells (flat indices, ascending) under OSM's car ferries, cached in the work folder
-    (delete car_ferries.npy, and FERRIES_SRC to fetch them again)."""
+    (made again when FERRIES_SRC or FERRIES_EXTRA is newer; delete them to fetch the ferries again)."""
     path = work / "car_ferries.npy"
-    if path.exists():
+    fetch_ferries()
+    if path.exists() and path.stat().st_mtime >= max(p.stat().st_mtime for p in (FERRIES_SRC, FERRIES_EXTRA) if p.exists()):
         return path
     cells = []
     lines = ferry_lines()
@@ -230,7 +321,11 @@ def ferry_cells(work: Path):
             ok = (r >= 0) & (r < H)
             cells.append(r[ok] * W + c[ok])
     out = np.unique(np.concatenate(cells)) if cells else np.zeros(0, np.int64)
-    np.save(path, out)
+    with shared_lock.staged(path) as part:
+        with open(part, "wb") as f:
+            np.save(f, out)
+            f.flush()
+            os.fsync(f.fileno())
     log(f"car ferries: {len(lines)} lines over {len(out)} cells")
     return path
 
@@ -301,19 +396,22 @@ def make_slope(work: Path, jobs: int):
                 todo.append((bc, br, sb))
     del water
     log(f"slope: {len(todo)} blocks of {sb} degrees on {jobs} cores")
-    tmp = work / "slope60.tmp.npy"
-    out = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.uint8, shape=(H, W))
-    done = 0
-    with ProcessPoolExecutor(jobs) as ex:
-        for f in as_completed([ex.submit(slope_block, t) for t in todo]):
-            bc, br, a = f.result()
-            out[br * sb * PER:(br + 1) * sb * PER, bc * sb * PER:(bc + 1) * sb * PER] = a
-            done += 1
-            if done % 50 == 0:
-                log(f"slope: {done}/{len(todo)}")
-    out.flush()
-    del out
-    os.replace(tmp, path)
+    with shared_lock.staged(path, suffix=".npy") as tmp:
+        out = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.uint8, shape=(H, W))
+        try:
+            done = 0
+            with ProcessPoolExecutor(jobs) as ex:
+                for f in as_completed([ex.submit(slope_block, t) for t in todo]):
+                    bc, br, a = f.result()
+                    out[br * sb * PER:(br + 1) * sb * PER, bc * sb * PER:(bc + 1) * sb * PER] = a
+                    done += 1
+                    if done % 50 == 0:
+                        log(f"slope: {done}/{len(todo)}")
+            out.flush()
+        finally:
+            if getattr(out, "_mmap", None) is not None:
+                out._mmap.close()
+            del out
     return path
 
 
@@ -407,7 +505,7 @@ _G = {}
 
 def _layers(work):
     if not _G:
-        _G["water"] = np.load(work / "water_burnt.npy", mmap_mode="r")
+        _G["water"] = np.load(work / WATER_FILE, mmap_mode="r")
         _G["slope"] = np.load(work / "slope60.npy", mmap_mode="r")
         g = np.load(work / "grip4.npz")
         _G["grip"] = (g["tp1"], g["tp2"], g["total"])
@@ -605,7 +703,12 @@ def zone_centres(rows, work: Path, packs: Path, jobs: int):
     """{place: (lon list, lat list, hash)} of each place's market zones, cached by file in the work
     folder (zones.json)."""
     cpath = work / "zones.json"
-    old = json.loads(cpath.read_text(encoding="utf-8")) if cpath.exists() else {}
+    old = {}
+    if cpath.exists():
+        try:
+            old = json.loads(cpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            log(f"zones: ignoring unreadable {cpath.name} ({e})")
     out, todo = {}, []
     for k in rows:
         f = packs / f"{k}.market.json"
@@ -622,9 +725,7 @@ def zone_centres(rows, work: Path, packs: Path, jobs: int):
         with ProcessPoolExecutor(jobs) as ex:
             for k, z in ex.map(read_zones, todo, chunksize=16):
                 out[k] = z
-        tmp = cpath.with_suffix(".tmp")
-        tmp.write_text(json.dumps(out), encoding="utf-8")
-        os.replace(tmp, cpath)
+        shared_lock.write_atomic(cpath, json.dumps(out))
     bad = [k for k in out if len(out[k]["lon"]) != rows[k].get("zones", len(out[k]["lon"]))]
     if bad:
         log(f"zones: {len(bad)} packs whose zones differ from their row, no zone detours: {' '.join(sorted(bad)[:20])}")
@@ -641,37 +742,56 @@ def build(a):
     import hashlib
     recipe = RECIPE + " ferries " + hashlib.md5(ferry_cells(work).read_bytes()).hexdigest()[:10]
     zones = zone_centres(rows, work, Path(a.packs), a.jobs)
-    if not (work / "water_burnt.npy").exists():
+    if not (work / WATER_FILE).exists():
         water = read_water()
+        log(f"water: {burn_sea(water)} sea cells burnt in")
         n = burn_links(water)
-        np.save(work / "water_burnt.npy", water)
+        with shared_lock.staged(work / WATER_FILE) as part:
+            with open(part, "wb") as f:
+                np.save(f, water)
+                f.flush()
+                os.fsync(f.fileno())
+        (work / "water_burnt.npy").unlink(missing_ok=True)
         log(f"water: {n} fixed links burnt in")
     if not (work / "grip4.npz").exists():
         hw, pri, tot = read_grip(Path(a.grip))
-        np.savez(work / "grip4.npz", tp1=hw, tp2=pri, total=tot)
+        with shared_lock.staged(work / "grip4.npz") as part:
+            with open(part, "wb") as f:
+                np.savez(f, tp1=hw, tp2=pri, total=tot)
+                f.flush()
+                os.fsync(f.fileno())
     tg = targets_of(rows)
     npairs = sum(len(v) for v in tg.values()) // 2
     log(f"{npairs} place pairs within {MAX_KM:.0f} km on one landmass")
     # cached paths: each source's by its centre and the recipe
     cdir = work / "sources"
     cdir.mkdir(exist_ok=True)
-    cache = {}
+    cache, old = {}, 0
     for k, r in rows.items():
         f = cdir / f"{k}.json"
         if f.exists():
-            c = json.loads(f.read_text(encoding="utf-8"))
-            if c.get("recipe") == recipe and abs(c["lon"] - r["lon"]) < 1e-7 and abs(c["lat"] - r["lat"]) < 1e-7:
-                cache[k] = c["res"]
+            try:
+                c = json.loads(f.read_text(encoding="utf-8"))
+                old += c.get("recipe") != recipe
+                if c.get("recipe") == recipe and abs(c["lon"] - r["lon"]) < 1e-7 and abs(c["lat"] - r["lat"]) < 1e-7:
+                    cache[k] = c["res"]
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                log(f"drives cache: ignoring unreadable {f.name} ({e})")
+    # a new recipe re-searches every place, hours; inside a run's step (a join, its time limit an hour) that spent the
+    # hour and wrote nothing, every join, until the full build ran
+    if old and os.environ.get("TW_STEP_LOG"):
+        raise SystemExit(f"{old} places' searches are of an older recipe: the old table stays (a missing place takes the "
+                         f"drive rule) until a full build (market_drives.py build, its own queue job) routes them all")
     # T-2424: every place is searched from (its search gives its partners' zones' detours towards
     # it), again when a partner within ZONE_MAX_KM is new or its zones moved (a farther one's pair
     # comes from its own search)
-    zh = lambda t: zones[t][2] if t in zones else ""
+    zh = {k: z[2] for k, z in zones.items()}
     near_ = lambda k, t: gc_km((rows[k]["lon"], rows[k]["lat"]), (rows[t]["lon"], rows[t]["lat"])) <= ZONE_MAX_KM
 
     def stale(k, t):
         if t not in cache[k]:
             return near_(k, t) or (k not in cache.get(t, {}) and t not in run_new)
-        return cache[k][t] is not None and cache[k][t][4] != zh(t) and near_(k, t)
+        return cache[k][t] is not None and cache[k][t][4] != zh.get(t, "") and near_(k, t)
     run_new = {k for k, ts in tg.items() if ts and k not in cache}
     run = {k for k, ts in tg.items() if ts and (k not in cache or any(stale(k, t) for t in ts))}
     log(f"{len(cache)} places cached, {len(run)} to route")
@@ -695,21 +815,25 @@ def build(a):
                 out, key, ns, shape, secs = f.result()
                 for sid, res in out.items():
                     r = rows[sid]
-                    (cdir / f"{sid}.json").write_text(json.dumps({"recipe": recipe, "lon": r["lon"], "lat": r["lat"], "res": res}), encoding="utf-8")
+                    shared_lock.write_atomic(
+                        cdir / f"{sid}.json",
+                        json.dumps({"recipe": recipe, "lon": r["lon"], "lat": r["lat"], "res": res}),
+                    )
                     cache[sid] = res
                 done += ns
                 log(f"tile {key}: {ns} places, window {shape[0]}x{shape[1]}, {secs} s ({done}/{len(run)})")
-    write_table(rows, tg, cache, Path(a.out), max(a.zone_q, ZONE_Q_MIN))
+    write_table(rows, tg, cache, zh, Path(a.out), max(a.zone_q, ZONE_Q_MIN))
 
 
-def write_table(rows, tg, cache, out: Path, zone_q=ZONE_Q_MIN):
+def write_table(rows, tg, cache, zh, out: Path, zone_q=ZONE_Q_MIN):
+    """zh: each place's current zone hash (zone_centres'; absent for a place without usable zones)."""
     ids = sorted(rows, key=lambda k: rows[k]["place"])
     pos = {k: i for i, k in enumerate(ids)}
     per = [[] for _ in ids]
     ferries = []
     groups = []
     q = lambda r: int(max(-127, min(127, round(64 * math.log(r)))))
-    stats = {"pairs": 0, "missing": 0, "ferry": 0, "zones": 0}
+    stats = {"pairs": 0, "missing": 0, "ferry": 0, "zones": 0, "old zones": 0}
     for k in ids:
         for t in tg[k]:
             if pos[t] <= pos[k]:
@@ -720,7 +844,15 @@ def write_table(rows, tg, cache, out: Path, zone_q=ZONE_Q_MIN):
                 continue
             # each place's zones towards the other, from the other's search
             for src, z in ((t, k), (k, t)):
-                zq = [e for e in (cache.get(src, {}).get(z) or [None] * 6)[5] or [] if max(abs(e[1]), abs(e[2])) >= zone_q]
+                e = cache.get(src, {}).get(z)
+                if not e or not e[5]:
+                    continue
+                # the detours index z's zones as they were at the search (hash e[4]); stale() re-searches only
+                # pairs within ZONE_MAX_KM, so a farther pair can keep an older zoning's indices
+                if e[4] != zh.get(z, ""):
+                    stats["old zones"] += 1
+                    continue
+                zq = [d for d in e[5] if max(abs(d[1]), abs(d[2])) >= zone_q]
                 if zq:
                     groups.append((pos[z], pos[src], zq))
                     stats["zones"] += len(zq)
@@ -761,19 +893,17 @@ def write_table(rows, tg, cache, out: Path, zone_q=ZONE_Q_MIN):
         buf += struct.pack("<HHH", a, o, len(zq))
         for zk, qt, qk in zq:
             buf += struct.pack("<Hbb", zk, qt, qk)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".tmp")
-    tmp.write_bytes(bytes(buf))
-    os.replace(tmp, out)
+    shared_lock.write_atomic(out, buf)
     log(f"wrote {out}: {stats['pairs']} pairs ({stats['ferry']} with a ferry, {stats['missing']} unrouted), "
-        f"{stats['zones']} zone detours in {len(groups)} groups ({stats.get('dense', 0)} dense), {len(buf) / 1e6:.2f} MB")
+        f"{stats['zones']} zone detours in {len(groups)} groups ({stats.get('dense', 0)} dense; {stats['old zones']} "
+        f"searches' detours skipped, of a place's older zones), {len(buf) / 1e6:.2f} MB")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["slope", "build"])
     ap.add_argument("--rows", default=str(TW / "app" / "src" / "game" / "market-rows.json"))
-    ap.add_argument("--work", default=str(TW / "data" / "work" / "market_drives"))
+    ap.add_argument("--work", default=str(TW / "data" / "built" / "market_drives"))
     ap.add_argument("--out", default=str(TW / "data" / "packs" / "market-drives.bin"))
     ap.add_argument("--grip", default=str(TW / "data" / "raw" / "grip4"))
     ap.add_argument("--packs", default=str(TW / "data" / "packs"))

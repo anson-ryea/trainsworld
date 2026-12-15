@@ -24,9 +24,10 @@
 //    turned into journeys at the network's journeys-per-boarding (against an entries or linked row),
 //    over the km of track those lines use (shared track once, parallel edges within ~30 m once).
 //    Real: the metro row's weekday over its length_km.
+import { existsSync } from 'node:fs';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MAPS, ARTIFACTS, launchChrome, importSave, demandFinal, startVite } from './lib.mjs';
+import { GAME_NAVIGATION, MAPS, ARTIFACTS, launchChrome, importSave, demandFinal, startVite } from './lib.mjs';
 
 const UNLINKED_PER_ENTRY = 1.5;
 const BAND = [0.5, 2];
@@ -96,7 +97,8 @@ const hav = (lng1, lat1, lng2, lat2) => {
 
 /** [lng, lat, entries] of every S12 station line that has a FY2019 count (entries = the count halved) */
 async function readS12() {
-  const d = JSON.parse(await readFile(join(MAPS, S12_FILE), 'utf8'));
+  // an agent tree holds only trainworld/, so the riders data is read from the main tree (two folders up from .tw-trees/<tree>)
+  const d = JSON.parse(await readFile(join(existsSync(join(MAPS, S12_FILE)) ? MAPS : join(MAPS, '../..'), S12_FILE), 'utf8'));
   const out = [];
   for (const f of d.features) {
     const v = f.properties[S12_FIELD];
@@ -162,7 +164,7 @@ async function readGame(base, id, log, opt = {}) {
     page.on('console', (m) => { if (m.type() === 'error' && !/favicon|openfreemap|AJAXError|^\w{1,3}$/.test(m.text())) errors.push(m.text().slice(0, 200)); });
     // the weekday: the shown day is the average day unless told (smoke does the same)
     await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', display: { dayShown: 'weekday' }, v: 2 })); } catch { /* none */ } });
-    await page.goto(pageUrl(base));
+    await page.goto(pageUrl(base), GAME_NAVIGATION);
     await page.waitForFunction(() => window.tw?.world?.value && window.twDemand?.client, undefined, { timeout: 180000 });
     await importSave(page, await readFile(join(MAPS, opt.save ?? `trainworld/data/packs/real/${id}.save`)));
     await page.waitForFunction(() => window.tw.client.lastLoad?.from === 'file' && window.tw.world.value.save.lines.length > 0, undefined, { timeout: 900000 });

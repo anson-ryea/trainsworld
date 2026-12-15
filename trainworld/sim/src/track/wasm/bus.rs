@@ -20,6 +20,12 @@ pub fn bus_road_speeds() -> Vec<f64> {
     bus::road_speeds().to_vec()
 }
 
+/// A busway's speed, km/h, in the densest town and in open country (`streets::busway_range_kmh`), for the track view.
+#[wasm_bindgen]
+pub fn busway_speeds() -> Vec<f64> {
+    crate::track::streets::busway_range_kmh().to_vec()
+}
+
 #[wasm_bindgen]
 impl TrackApi {
     /// Add a planned bus line over a route (x, y, kind per point in the network frame), its buses
@@ -33,7 +39,7 @@ impl TrackApi {
         }
         let mut data = LineData {
             name, symbol: String::new(), colour, stops: vec![], path: vec![], tph: [0.0; 3], trains: Some([0; 3]), auto: Some([high, medium, low]),
-            dwell_s, turnaround_s, cars: 1, fast: false, bus: Some(BusRoute::new(pts, kinds, false)), ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, hand: false, one_way: true, limit: 0, twin: Default::default(), weekend: Default::default(), ones: vec![], only: vec![], rows: 0, x: Default::default(), fare_dist: false,
+            dwell_s, turnaround_s, cars: 1, fast: false, bus: Some(BusRoute::new(pts, kinds, false)), ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, one_way: true, loop_kind: crate::track::net::LoopKind::None, limit: 0, weekend: Default::default(), only: vec![], rows: 0, x: Default::default(), fare_dist: false, exact: false, runs: [vec![], vec![]], vias: vec![], legacy_ends: vec![], xo_drops: vec![], back: None,
         };
         // T-3767: in a game of four or five rows its high headway runs at midday and in the afternoon too
         data.x = crate::track::net::Extra::of_high(&data);
@@ -48,10 +54,13 @@ impl TrackApi {
         if !bus::route_ok(&self.w.net, &pts, &kinds) {
             return self.refuse(Issue::LinePath { line: id });
         }
-        let (built, spacing, brt, brt_bp, hand, kept, exact) = (r.built, r.spacing, r.brt, r.brt_bp, r.hand.take(), std::mem::take(&mut r.hand_kept), std::mem::take(&mut r.exact));
+        let (built, spacing, brt, brt_bp, size, hand, kept, exact, only) = (r.built, r.spacing, r.brt, r.brt_bp, r.size, r.hand.take(), std::mem::take(&mut r.hand_kept), std::mem::take(&mut r.exact), std::mem::take(&mut r.only));
+        // T-4380: a start taken out stays out while the route still starts where it did
+        let first_off = r.first_off && r.points.first() == pts.first();
         *r = BusRoute::new(pts, kinds, built);
+        r.first_off = first_off;
         r.spacing = spacing;
-        (r.brt, r.brt_bp) = (brt, brt_bp);
+        (r.brt, r.brt_bp, r.size) = (brt, brt_bp, size);
         // T-2891: stops the new route still passes go onto it; the rest are gone with the old road
         let net = &self.w.net;
         let poly = bus::Poly::new(net, &r.points, &r.kinds);
@@ -63,7 +72,9 @@ impl TrackApi {
         r.hand_kept = kept.iter().filter_map(onto).collect();
         // T-4069: a pinned stop stays pinned if the stop it was moves onto the new route
         r.exact = exact.iter().filter_map(onto).collect();
-        if built { self.run_charged(Op::Line { id, data: Some(d) }) } else { self.run(Op::Line { id, data: Some(d) }) }
+        // T-4333: street-stop boarding/disembarking restrictions follow their stop onto the new route
+        r.only = only.into_iter().filter_map(|(p, k)| onto(&p).map(|q| (q, k))).collect();
+        if built { self.commit(Op::Line { id, data: Some(d) }, EditMode::charged()) } else { self.run(Op::Line { id, data: Some(d) }) }
     }
     /// Set how far apart a bus line's stops are, m (T-2885); 0 leaves them to place themselves. Free,
     /// on a constructed line too, and one undo step like any edit of a line.
@@ -97,8 +108,23 @@ impl TrackApi {
             self.run(Op::Line { id, data: Some(d) })
         } else {
             r.brt = false;
-            self.run_free(Op::Line { id, data: Some(d) }, false)
+            self.commit(Op::Line { id, data: Some(d) }, EditMode::free(false))
         }
+    }
+    /// T-5565: a bus line's bus size (`bus::BusSize`: 0 Standard, 1 Articulated), one undoable edit. Buses it needs
+    /// beyond the spare ones of that size are bought; its old buses stay as spares.
+    pub fn set_bus_size(&mut self, id: u32, size: u8) -> u32 {
+        let Some(mut d) = self.w.net.line_data(id) else { return self.refuse(Issue::NoSuchLine { line: id }) };
+        let (Some(r), Some(s)) = (d.bus.as_mut(), bus::BusSize::from_code(size as u64)) else { return self.refuse(Issue::LineSchedule { line: id }) };
+        if r.size == s {
+            return 0;
+        }
+        r.size = s;
+        self.run(Op::Line { id, data: Some(d) })
+    }
+    /// T-5565: a bus line's bus size (`bus::BusSize` code); 0 (Standard) for any other line.
+    pub fn bus_size(&self, line: u32) -> u8 {
+        self.w.net.line_bus.get(line as usize).and_then(|b| b.as_ref()).filter(|_| self.w.net.line_ok(line)).map_or(bus::BusSize::Standard, |r| r.size).code()
     }
     /// T-3944: whether a constructed bus line's BRT lanes are in the blueprint, not yet built.
     pub fn bus_brt_bp(&self, line: u32) -> bool {
@@ -138,6 +164,10 @@ impl TrackApi {
         r.hand = Some(std::mem::take(&mut r.hand_kept));
         self.run(Op::Line { id, data: Some(d) })
     }
+    /// T-4380: whether the player took out a by-hand bus line's first stop.
+    pub fn bus_first_off(&self, line: u32) -> bool {
+        self.w.net.line_bus.get(line as usize).and_then(|b| b.as_ref()).is_some_and(|r| r.hand.is_some() && r.first_off)
+    }
     /// Whether the player places a bus line's stops (T-2891).
     pub fn bus_hand(&self, line: u32) -> bool {
         self.w.net.line_bus.get(line as usize).and_then(|b| b.as_ref()).is_some_and(|r| r.hand.is_some())
@@ -170,7 +200,22 @@ impl TrackApi {
                 let (mx, my) = poly.at_road(0.5 * poly.road_len());
                 hand.push([quant(mx), quant(my)]);
             }
-            let (px, py) = poly.at_road(poly.project(net, x, y).0);
+            let s_at = poly.project(net, x, y).0;
+            // T-4380: a click on the route's start puts its stop back (or on its station, where the start's was one), unless
+            // the click is on another station's place
+            if r.first_off && !exact && !closed {
+                let back = BusRoute { first_off: false, ..r.clone() };
+                let first = bus::plan_route(net, id, &back, back.built).stops.first().cloned();
+                let at_station = plan.reach.iter().copied().find(|&n| {
+                    let (nx, ny) = (net.node_x[n as usize], net.node_y[n as usize]);
+                    (poly.project(net, nx, ny).0 - s_at).abs() < 1.0
+                });
+                if first.is_some_and(|f| (f.s - s_at).abs() <= bus::HAND_GAP_M && (at_station.is_none() || at_station == f.station)) {
+                    r.first_off = false;
+                    return self.run(Op::Line { id, data: Some(d) });
+                }
+            }
+            let (px, py) = poly.at_road(s_at);
             hand.push([quant(px), quant(py)]);
             // T-4069: Ctrl+click puts the stop where it is, not on a station near it
             if exact { r.exact.push([quant(px), quant(py)]) }
@@ -178,21 +223,39 @@ impl TrackApi {
             let n = plan.stops.len();
             let far = |k: usize| (plan.stops[k].x - x).hypot(plan.stops[k].y - y);
             let Some(k) = (0..n).min_by(|&a, &b| far(a).total_cmp(&far(b))) else { return 0 };
-            if k == 0 || k + 1 == n {
+            // T-4380: the start is a stop like another unless it is the route's (a loop's closing stop stays); two stops stay
+            if k + 1 == n || (k == 0 && !r.first_off && closed) || n < 3 {
                 return 0;
             }
+            let take_start = k == 0 && !r.first_off;
+            let keeps_two = r.first_off || take_start;
             // every point that made this stop goes, or a stop two points landed on would stay
             let nearest = |s: f64| (0..n).min_by(|&a, &b| (plan.stops[a].s - s).abs().total_cmp(&(plan.stops[b].s - s).abs()));
             hand.retain(|p| bus::on_route_at(&poly, net, p[0], p[1]).into_iter().all(|s| nearest(s) != Some(k)));
-            if closed && hand.is_empty() {
+            // a line with its start out keeps a stop of its own placing (`hand_stops` would put the start back)
+            if (closed || keeps_two) && hand.is_empty() {
                 return 0;
+            }
+            if take_start {
+                r.first_off = true;
+            }
+            // T-4333: drop any boarding/disembarking mark on the removed stop so re-adding a stop here starts clean
+            let gone = &plan.stops[k];
+            if let Some(n) = gone.station {
+                d.only.retain(|x| x.0 != n);
+            } else {
+                r.only.retain(|&(pt, _)| !bus::matches_street_stop(net, pt, gone));
             }
         }
         r.exact.retain(|p| hand.contains(p));
         r.hand = Some(hand);
+        let next = bus::plan_route(net, id, r, r.built);
+        if !on && r.first_off && !next.first_off {
+            return 0;
+        }
         // T-3123: compared stop by stop, as a loop's first placed stop takes the place of its stop at half its length
         let same = |a: &bus::Plan, b: &bus::Plan| a.stops.len() == b.stops.len() && a.stops.iter().zip(&b.stops).all(|(p, q)| p.s == q.s && p.station == q.station);
-        if same(&bus::plan_route(net, id, r, r.built), &plan) {
+        if same(&next, &plan) {
             return 0;
         }
         self.run(Op::Line { id, data: Some(d) })
@@ -265,11 +328,22 @@ impl TrackApi {
         let ok = bus::route_ok(net, &pts, &kinds);
         let poly = bus::Poly::new(net, &pts, &kinds);
         let road = if pts.len() >= 2 { poly.road_len() } else { 0.0 };
-        let rule = net.line_bus.get(line as usize).and_then(|b| b.as_ref()).map_or(bus::StopRule::Auto, |r| r.rule());
+        let route = net.line_bus.get(line as usize).and_then(|b| b.as_ref());
+        let rule = route.map_or(bus::StopRule::Auto, |r| r.rule());
         let plan = bus::plan_by(net, line, &pts, &kinds, false, rule);
         // T-3907: a BRT line's route pays its lanes in town too; T-3378: not where another BRT line has them
         let town = if net.is_brt(line) { net.brt_new_m(line, &pts, &kinds) } else { 0.0 };
-        let mut out = vec![road, road / 1000.0 * BUS_ROUTE_COST_PER_KM + town / 1000.0 * BRT_COST_PER_KM, (ok && plan.stops.len() >= 2) as u8 as f64, plan.stops.len() as f64];
+        let ways = net.busways();
+        let mut cost = road / 1000.0 * BUS_ROUTE_COST_PER_KM + town / 1000.0 * BRT_COST_PER_KM;
+        // A built route pays for extra road on redraw. The busway waits for Construct.
+        if !route.is_some_and(|r| r.built) {
+            for e in bus::route_busways(net, &ways, &pts, &kinds) {
+                if !net.edge_built[e as usize] {
+                    cost += net.edge_cost[e as usize];
+                }
+            }
+        }
+        let mut out = vec![road, cost, (ok && plan.stops.len() >= 2) as u8 as f64, plan.stops.len() as f64];
         for s in &plan.stops {
             out.extend([s.x, s.y, s.kind as f64]);
         }
@@ -279,7 +353,7 @@ impl TrackApi {
             out.extend([x, y]);
         }
         // then the stretches at one speed (`Pace::speed_runs`): count, then start m, end m, km/h, 1 on a trunk road
-        let runs = if pts.len() >= 2 { bus::Pace::along(net, &pts, &poly.road, &kinds, road).brt(net.is_brt(line)).speed_runs(road) } else { vec![] };
+        let runs = if pts.len() >= 2 { bus::Pace::along_with(net, &ways, &pts, &poly.road, &kinds, road).brt(net.is_brt(line)).speed_runs(road) } else { vec![] };
         out.push(runs.len() as f64);
         for (a, b, kmh, trunk) in runs {
             out.extend([a, b, kmh, trunk as u8 as f64]);
@@ -290,18 +364,30 @@ impl TrackApi {
     /// T-3378: add a blueprint BRT station at (x, y), on no track, its platform along a road running on `heading`
     /// (plane radians; the app found the road). 0 when added; `last_brt_station` is then its node.
     pub fn add_brt_station(&mut self, x: f64, y: f64, heading: f64, name: String) -> u32 {
+        let (r, node) = self.road_station(x, y, BRT_STATION_PLATFORM, name, Some(heading as f32 as f64), None, false);
+        self.last_brt_station = if r == 0 { node } else { u32::MAX };
+        r
+    }
+    /// Whether `add_brt_station` with these arguments would succeed, tried and rolled back (T-4989: the ghost); 0 when it
+    /// would, otherwise `issue_kinds()` says why.
+    pub fn preview_brt_station(&mut self, x: f64, y: f64, heading: f64) -> u32 {
+        self.road_station(x, y, BRT_STATION_PLATFORM, String::new(), Some(heading as f32 as f64), None, true).0
+    }
+
+    /// T-4989: a station on no track (a BRT station beside a road, a port on a shore): one node and its station data,
+    /// one undoable edit, or with `dry` tried and rolled back; the node, kept when it was added. The click and its ghost
+    /// both come here, so they agree on every check.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn road_station(&mut self, x: f64, y: f64, platform: u16, name: String, road: Option<f64>, berth: Option<[f64; 2]>, dry: bool) -> (u32, u32) {
         let node = self.w.net.alloc_node();
         let fare = self.neighbour_fare(x, y);
-        let st = StationData { platform: BRT_STATION_PLATFORM, name, named: false, built: false, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare, own: String::new(), road: Some(heading as f32 as f64) };
-        let op = Op::Batch(vec![Op::Node { id: node, data: Some(NodeData { x: quant(x), y: quant(y), level: 0, flying: false }) }, Op::Station { node, data: Some(st) }]);
-        let r = self.run(op);
-        if r == 0 {
-            self.last_brt_station = node;
-        } else {
+        let st = StationData { platform, name, named: false, built: false, off: false, upgrades: 0, berth, day: 0, one: 0, fare, own: String::new(), road, at: Default::default(), id: None };
+        let op = Op::Batch(vec![Op::Node { id: node, data: Some(NodeData { x: quant(x), y: quant(y), level: Lv::GROUND, flying: false }) }, Op::Station { node, data: Some(st) }]);
+        let r = if dry { self.attempt(op, true) } else { self.run(op) };
+        if r != 0 || dry {
             self.w.net.release_node(node);
-            self.last_brt_station = u32::MAX;
         }
-        r
+        (r, node)
     }
     /// The node of the BRT station the last `add_brt_station` added (`u32::MAX` if it was refused).
     pub fn last_brt_station(&self) -> u32 {

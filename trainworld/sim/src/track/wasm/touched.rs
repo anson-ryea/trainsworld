@@ -5,6 +5,9 @@
 use super::*;
 use crate::track::world::Dirty;
 
+#[cfg(test)]
+mod track_changes_tests;
+
 /// T-4299: a stamp's hash, a word at a time (rustc's FxHasher step). Only the lines a settle noted are stamped, and a
 /// line's phase tables reach 276,000 floats on her Asia save: SipHash, a call a float, took most of a state's model time.
 /// A real change moves many words of a line's row, so two rows that differ hash alike only by chance (one in 2^64).
@@ -87,35 +90,32 @@ impl Touched {
 }
 
 impl TrackApi {
-    /// T-4113: a line's stamp: everything the clock worker reads of its row and phase tables, through the same
-    /// calls (workers/stateRows.ts `heavy`, its own calls, `line_phases`), so equal stamps are equal rows.
+    /// T-4113: a line's stamp: everything the clock worker reads of its row, phase tables and drawn rows
+    /// (workers/stateRows.ts `heavy`, its own calls, `line_phases`, `line_polylines_of` — the worker's kept rows), so equal stamps are equal rows.
     fn line_stamp(&self, l: u32, most: &mut super::lines::Limits) -> u64 {
         let mut h = StampHash::default();
         macro_rules! s { ($($e:expr),* $(,)?) => { $( $e.stamp(&mut h); )* }; }
-        s!(self.line_part(l), self.line_run_stops(l), self.line_run_path(l), self.line_stops(l), self.line_path(l), self.line_name(l), self.line_symbol(l),
+        s!(self.line_stops(l), self.line_path(l), self.line_vias(l), self.line_name(l), self.line_symbol(l),
             self.line_group(l), self.line_group_name(l), self.line_group_symbol(l), self.line_group_colour(l));
         let outer = self.line_group_outer(l);
         for k in 0..outer.len() as u32 {
             s!(self.line_group_outer_name(l, k), self.line_group_outer_symbol(l, k), self.line_group_outer_colour(l, k));
         }
-        s!(outer, self.back_stamp(l), self.line_back_stops(l), self.stop_times(l, 0, 0), self.stop_times(l, 0, 1), self.stop_times(l, 0, 2),
-            self.line_stop_s(l, 0), self.line_stop_s(l, 1), self.line_stretch_speeds(l), self.passed_stations(l), self.line_reversals(l),
-            self.line_end_turns(l), self.line_stop_ways(l), self.line_one_stops(l), self.line_stop_only(l), self.line_hand(l), self.line_auto(l),
+        s!(outer, self.back_stamp(l), self.line_back_stops(l), self.line_exact_asymmetric(l), self.line_back_run_stops(l), self.stop_times(l, 0, 0), self.stop_times(l, 0, 1), self.stop_times(l, 0, 2),
+            self.line_stop_s(l, 0), self.line_stop_s(l, 1), self.line_stretch_speeds(l), self.line_water_m(l), self.passed_stations(l), self.line_reversals(l),
+            self.line_end_turns(l), self.line_stop_ways(l), self.line_stop_runs(l), self.line_one_stops(l), self.line_stop_only(l), self.line_exact(l), self.line_visits(l), self.line_auto(l),
             self.line_fast(l), self.line_tram(l), self.line_loop(l), self.line_one_way(l), self.line_one_way_by_track(l), self.line_limit(l),
             self.line_fare_dist(l), self.line_weekend_in(l, most), self.line_tph_rest(l), self.line_shift(l), self.line_period_count(l), self.line_periods_own(l),
             self.line_tph_by_period(l), self.line_hours(l), self.line_hours_own(l), self.line_row_headways(l), self.line_rows(l), self.line_row_trains(l),
-            self.line_row_weekend_in(l, most), self.line_pairs(l), self.line_twin_of(l));
+            self.line_row_weekend_in(l, most), self.line_polylines_of(&[l]));
         self.stamp_phases(l, &mut h);
         h.0
     }
 
-    /// T-4299: what `line_back_path` is made from, as the service ran it: the return run's path and whether it runs one way.
-    /// `line_back_path` routes the way back again on every call (1.4 ms over the 9 lines a station noted on her Asia save);
-    /// the service built run 1 from that same route (`build_run`) and builds it again whenever it could move. A line the
-    /// service does not run takes `line_back_path` itself (its way back is still routed from the plan).
+    /// The return rows follow the trains still drawn, even when the edited route has a new way back.
     fn back_stamp(&self, l: u32) -> Vec<u32> {
-        match self.w.svc.lines.get(l as usize).filter(|x| x.ok && !x.is_bus()) {
-            Some(ls) => std::iter::once(ls.one_way as u32).chain(ls.runs[1].segs.iter().copied()).collect(),
+        match self.svc_geom(l).filter(|x| !x.is_bus()) {
+            Some(ls) => std::iter::once(ls.one_way as u32).chain(ls.runs[1].segs.iter().map(|x| x.raw())).collect(),
             None => self.line_back_path(l),
         }
     }
@@ -123,7 +123,7 @@ impl TrackApi {
     /// T-4299: `line_phases` into the stamp as it reads them (f32), from the profiles in place: the copy was most of a
     /// long line's stamp (276,000 floats on her Asia save)
     fn stamp_phases(&self, l: u32, h: &mut StampHash) {
-        let Some(ls) = self.w.svc.lines.get(l as usize).filter(|x| x.ok) else { return h.add(0) };
+        let Some(ls) = self.svc_geom(l) else { return h.add(0) };
         let mut one = |p: &crate::track::profile::Profile| {
             h.add(p.phases.len() as u64);
             for x in &p.phases {
@@ -141,6 +141,14 @@ impl TrackApi {
                 }
             }
         }
+    }
+
+    /// T-4291: the stamp of `line_phases(l)` alone, the words `line_stamp` takes of them: equal stamps, equal tables
+    pub(super) fn phase_stamp(&self, l: u32) -> f64 {
+        let mut h = StampHash::default();
+        self.stamp_phases(l, &mut h);
+        // (53 bits, which an f64 holds exactly)
+        (h.0 >> 11) as f64
     }
 
     /// T-4113: of the lines the model noted (`svc.take_changed`), those whose stamp moved since the last take (a bus
@@ -227,14 +235,15 @@ impl TrackApi {
         }
     }
 
-    /// T-4113: the edges and nodes the edits applied since the last call added, removed or changed, as
+    /// T-4113: the edges and nodes the edits applied since the last call added, removed or changed, plus anchors near
+    /// touched pieces so stations whose platform runs across a joint onto a changed piece are re-read (T-5770), as
     /// `[edge count, edges..., nodes...]` ascending within each part, or `[u32::MAX]` for everything (a new or
-    /// loaded world). What changes on a record without an edit touching it (a line's run moving its one-way
-    /// arrows, a station's platform line) is the caller's to find.
+    /// loaded world). What changes on a record without an edit touching it (a line's run moving its one-way arrows)
+    /// is the caller's to find.
     pub fn take_touched(&mut self) -> Vec<u32> {
         self.drain_priced();
         let t = std::mem::replace(&mut self.touched, Touched { edges: vec![], nodes: vec![], all: false });
-        Self::touched_list(t.edges, t.nodes, t.all)
+        self.touched_list(t.edges, t.nodes, t.all)
     }
 
     /// T-4149: the lines whose runs lie anywhere new on the track since the last call, ascending, or `[u32::MAX]` for every
@@ -254,8 +263,15 @@ impl TrackApi {
         spans.into_iter().flat_map(|(l, r, s)| [l as f64, r as f64, s.lo, s.hi, s.drift, len(l, r)]).collect()
     }
 
-    /// T-4299: the edges and nodes whose list flags (the sets the rows read: an edge's off, high speed, crossover and
-    /// partner, way, joins, limit and ramp; a station's off, named, unbound, one track, one platform, fare zone, upgrades
+    /// Pieces whose track records may have changed, ascending, or [u32::MAX] for all.
+    pub fn take_track_changes(&mut self) -> Vec<u32> {
+        match self.w.net.track_changes.replace(Default::default()) {
+            None => vec![u32::MAX],
+            Some(ids) => ids.into_iter().collect(),
+        }
+    }
+
+    /// T-4299: the edges and nodes whose list flags (the sets the rows read: an edge's off, high speed, way, joins, limit and ramp; a station's off, named, unbound, one track, one platform, fare zone, upgrades
     /// and their upkeep) moved since the last call, as `[edge count, edges..., nodes...]` ascending, or `[u32::MAX]` for
     /// every one: the rows patch their sets by these (`edge_flags_of`, `node_flags_of`) instead of reading every list.
     pub fn take_flag_changes(&mut self) -> Vec<u32> {
@@ -263,7 +279,7 @@ impl TrackApi {
         self.kept.take_flags()
     }
 
-    /// T-4299: per live edge among `ids`, 9 numbers: id, off, high speed, crossover, its partner (`u32::MAX` none), way,
+    /// T-4299: per live edge among `ids`, 7 numbers: id, off, high speed, way,
     /// joins, limit, ramp (`kept::edge_flags`).
     pub fn edge_flags_of(&self, ids: &[u32]) -> Vec<u32> {
         ids.iter().filter(|&&e| self.w.net.edge_ok(e)).flat_map(|&e| std::iter::once(e).chain(super::kept::edge_flags(&self.w.net, e))).collect()
@@ -281,15 +297,23 @@ impl TrackApi {
     /// patched right after an edit (workers/clockPatch.ts), while the next state still reads them.
     pub fn peek_touched(&self) -> Vec<u32> {
         let t = &self.touched;
-        Self::touched_list(t.edges.clone(), t.nodes.clone(), t.all)
+        self.touched_list(t.edges.clone(), t.nodes.clone(), t.all)
     }
 }
 
 impl TrackApi {
-    fn touched_list(mut e: Vec<u32>, mut n: Vec<u32>, all: bool) -> Vec<u32> {
+    fn touched_list(&self, mut e: Vec<u32>, mut n: Vec<u32>, all: bool) -> Vec<u32> {
         if all {
             return vec![u32::MAX];
         }
+        let net = &self.w.net;
+        let mut scope = e.clone();
+        for &v in &n {
+            if net.node_ok(v) {
+                scope.extend(net.node_ports[v as usize].ends().iter().map(|&c| c >> 1));
+            }
+        }
+        n.extend(net.anchors_near(&scope));
         for v in [&mut e, &mut n] {
             v.sort_unstable();
             v.dedup();

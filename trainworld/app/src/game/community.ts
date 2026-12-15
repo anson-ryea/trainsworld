@@ -2,7 +2,7 @@
 // game's schematic as drawing data; anyone can browse them, and signed-in players can like and report. Everything waits
 // for `/noritetsu/config` to say `trainworldCommunity`: with the server's flag off nothing here is called or shown.
 
-// T-3115: a share has a link (`?share=<id>`, `shareLink`) that opens the game on it in Community, and, while its
+// T-3115: a share has a link (`shareLink`; it ends in `?share=<id>` when opened) that opens the game on it in Community, and, while its
 // player leaves "Let others open a copy" ticked (the default), its save goes up too so anyone can open a copy as a
 // game of their own (game/sharedSave.ts checks it both ways).
 
@@ -15,10 +15,25 @@ import { copyFromShare, CopyRefused, forShare, MAX_SHARED_SAVE } from "./sharedS
 import { t, tDate } from "../i18n";
 import { accountList } from "./accountGames";
 import { playedText } from "./gameTime";
+import { BETA_BUILD } from "./trackBuild";
 
 /** T-3132: Random, Biggest (`top`, by points) and Most liked; T-3652: Newest, shown only when the server says it has it */
 export type ShareView = "random" | "newest" | "top" | "liked" | "bookmarked";
 export type ReportReason = "offensive" | "fake-score" | "other";
+
+export interface ShareLineageNode {
+  share: string;
+  name: string;
+  flag?: string;
+  title?: string;
+  live: boolean;
+}
+export interface ShareLineage {
+  root: ShareLineageNode;
+  parent?: ShareLineageNode;
+  depth: number;
+  copies?: number;
+}
 
 export interface ShareRow {
   id: string; rev: number; name: string; city: string; points: number; lines: number; stations: number; day: number; likes: number; at: number;
@@ -27,6 +42,9 @@ export interface ShareRow {
   /** T-3269: the sharer's flag, none while their name is hidden */
   flag?: string;
   sandbox?: boolean; copied?: boolean; copy?: boolean; liked?: boolean; mine?: boolean; rank?: number; game?: string; hidden?: unknown;
+  /** T-3413: server-issued hop signature for copyFromShare and server-resolved attribution (Stage 2) */
+  sig?: string;
+  lineage?: ShareLineage;
 }
 export interface ShareList { view: string; city: string; seed: string; count: number; rows: ShareRow[]; left?: number; perDay?: number }
 
@@ -44,8 +62,9 @@ export const sharePhase = signal<"" | "drawing" | "sending">("");
 
 // A server in preview (SHONEI_COMMUNITY=preview) says `trainworldCommunityPreview` instead, and Community shows only
 // on a page opened with `?community` in its address; the server takes writes from its tester accounts alone.
+// T-5243: beta builds disable Community and sharing so beta saves/drawings stay out of live Community.
 const FLAG = /[?&]community(?:[=&]|$)/.test(location.search);
-const available = (c: typeof accountConfig.value) => c?.trainworldCommunity === true || (FLAG && c?.trainworldCommunityPreview === true);
+const available = (c: typeof accountConfig.value) => !BETA_BUILD && (c?.trainworldCommunity === true || (FLAG && c?.trainworldCommunityPreview === true));
 export const communityOn = () => accountState.value === "on" && available(accountConfig.value);
 const on = () => accountState.peek() === "on" && available(accountConfig.peek());
 const communityLive = on;
@@ -93,9 +112,13 @@ effect(() => {
   fetchShare(id).then((r) => { if (viewedShare.peek()?.id === id) viewedRow.value = r; }, () => { viewedRow.value = null; });
 });
 
-/** A share's link: this page's address and the share, and in preview the flag that shows Community. */
+/** A share's link, and in preview the flag that shows Community. On anita.garden it is its own path, `s/<id>` beside the
+ * game's page, which the link-preview Worker answers with the share's tags and a redirect to `?share=<id>` (T-3738,
+ * tools/sharepreview); anywhere else no Worker is there, so the link is the game's address with `?share=<id>`. */
 export function shareLink(id: string): string {
-  return `${location.origin}${location.pathname}?share=${id}${accountConfig.peek()?.trainworldCommunity === true ? "" : "&community"}`;
+  const flag = accountConfig.peek()?.trainworldCommunity === true ? "" : "community";
+  if (location.hostname === "anita.garden") return `${location.origin}${location.pathname.replace(/[^/]*$/, "")}s/${id}${flag && `?${flag}`}`;
+  return `${location.origin}${location.pathname}?share=${id}${flag && `&${flag}`}`;
 }
 
 /** One share's card, for a link; an Error to show when it is not there (hidden, banned or gone answer alike). */
@@ -129,8 +152,14 @@ export async function calculateViewTrips(): Promise<string> {
 export async function openSharedView(row: ShareRow, name: string): Promise<string | null> {
   let bytes: Uint8Array;
   try {
-    const gz = await fetchBytes(`trainworld/community/${encodeURIComponent(row.id)}/${row.rev}/save`, MAX_SHARED_SAVE);
-    bytes = await copyFromShare(gz, row.id);
+    const gz = await fetchBytes(`trainworld/community/${encodeURIComponent(row.id)}/${row.rev}/save`, MAX_SHARED_SAVE); // i18n-ignore: URL or file path
+    bytes = await copyFromShare(gz, {
+      share: row.id,
+      rev: row.rev,
+      ...(row.name ? { by: row.name.slice(0, 40) } : {}),
+      ...(row.title ? { title: row.title.slice(0, 40) } : {}),
+      ...(row.sig ? { sig: row.sig } : {}),
+    });
   } catch (e) {
     if (e instanceof CopyRefused) return e.why === "version" ? t("community.errCopyVersion") : t("community.errCopyBad");
     const err = e as ApiError;
@@ -290,7 +319,7 @@ export async function fetchShares(view: ShareView, city: string, seed: string, s
   const q = new URLSearchParams({ view, city, seed });
   if (offset) q.set("offset", String(offset));
   if (search) q.set("q", search.slice(0, SEARCH_MAX));
-  const j = await api<ShareList>("GET", `trainworld/community/list?${q}`);
+  const j = await api<ShareList>("GET", `trainworld/community/list?${q}`); // i18n-ignore: URL or file path
   return { ...j, rows: j.rows ?? [] };
 }
 
@@ -315,7 +344,7 @@ export async function setBookmarked(id: string, on: boolean): Promise<void> {
   setBookmarks(on ? [id, ...rest] : rest);
   if (!session.peek()) { writeKey(MERGED_KEY, ""); return; }
   if (!serverBookmarks || !communityLive()) return;
-  try { await api(on ? "PUT" : "DELETE", `trainworld/community/${encodeURIComponent(id)}/bookmark`); }
+  try { await api(on ? "PUT" : "DELETE", `trainworld/community/${encodeURIComponent(id)}/bookmark`); } // i18n-ignore: URL or file path
   catch (e) { if (noBookmarkRoute(e)) serverBookmarks = false; }
 }
 
@@ -330,7 +359,7 @@ async function syncBookmarks(acct: string) {
     if (merged) { setBookmarks(there); return; }
     const here = bookmarks.peek(), gone = new Set<string>();
     for (const id of here.filter((x) => !there.includes(x)).reverse()) {
-      try { await api("PUT", `trainworld/community/${encodeURIComponent(id)}/bookmark`); }
+      try { await api("PUT", `trainworld/community/${encodeURIComponent(id)}/bookmark`); } // i18n-ignore: URL or file path
       catch (e) {
         if (e instanceof ApiError && e.code === "no-share") gone.add(id);
         else throw e;
@@ -375,7 +404,7 @@ function pumpDrawings() {
     const job = waiting.shift()!;
     if (job.refs <= 0) { pending.delete(job.key); job.reject(new Error("not wanted")); continue; } // i18n-ignore: never shown
     drawingsActive++;
-    api<SharedDrawing>("GET", `trainworld/community/${encodeURIComponent(job.row.id)}/${job.row.rev}`, undefined, { auth: false }).then(decodeShared).then(
+    api<SharedDrawing>("GET", `trainworld/community/${encodeURIComponent(job.row.id)}/${job.row.rev}`, undefined, { auth: false }).then(decodeShared).then( // i18n-ignore: URL or file path
       (s) => { pending.delete(job.key); job.resolve(s); },
       (e) => {
         const status = e instanceof ApiError ? e.status : -1;
@@ -409,11 +438,11 @@ export function releaseDrawing(row: { id: string; rev: number }) {
 }
 
 export async function setLiked(id: string, liked: boolean): Promise<{ liked: boolean; likes: number }> {
-  try { return await api(liked ? "PUT" : "DELETE", `trainworld/community/${encodeURIComponent(id)}/like`); }
+  try { return await api(liked ? "PUT" : "DELETE", `trainworld/community/${encodeURIComponent(id)}/like`); } // i18n-ignore: URL or file path
   catch (e) { throw plain(e, "like"); }
 }
 
 export async function reportShare(id: string, reason: ReportReason): Promise<void> {
-  try { await api("POST", `trainworld/community/${encodeURIComponent(id)}/report`, { reason }); }
+  try { await api("POST", `trainworld/community/${encodeURIComponent(id)}/report`, { reason }); } // i18n-ignore: URL or file path
   catch (e) { throw plain(e, "report"); }
 }

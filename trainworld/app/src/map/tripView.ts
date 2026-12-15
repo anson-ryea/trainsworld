@@ -12,25 +12,27 @@ import { escapeHtml } from "./hoverHtml";
 import { computed, effect } from "@preact/signals";
 import type { Map as MlMap, MapMouseEvent } from "maplibre-gl";
 import { clock } from "../game/clock";
-import { CITIES } from "../game/cities";
-import { lngLatToPack, packToLngLat } from "../game/coords";
-import { cityCells, demandView, flows, intercitySelection, viewFinal, viewUpdating } from "../game/demand";
+import { activeCity, CITIES } from "../game/cities";
+import { groundScale, lngLatToPack, packToLngLat } from "../game/coords";
+import { askZoneNear, cityCells, demandView, flows, intercitySelection, viewFinal, viewUpdating } from "../game/demand";
 import { dealFlows } from "../game/farChunks";
-import { distance, minutesText } from "../game/format";
+import { distance, minutesText, roughDistance } from "../game/format";
 import { loadMarketRows, rowsAnswer, stationNear } from "../game/marketRule";
+import { pairKindsNow, shownMarket } from "../game/corridorFigures";
 import { NET_INK } from "../game/palette";
 import { shadeColours } from "../game/shades";
 import { periodAt } from "../game/periods";
 import type { PurposeFilter, PurposeKey } from "../game/purposes";
-import { askMarketTrip, askTrip, averageTrips, busiestPeriod, countsTrain, mergeMarketPeriods, type MarketEnd, kindsOf, openRoute, routeLabel, stationName, stationPoint, tripKey, tripMix, tripOpenedFrom, tripPeriod, tripView, type MarketPeriod, type Trip, type TripLeg, type TripPeriod, type TripPlaces, type TripRoute, type TripShown } from "../game/trip";
+import { askMarketTrip, askTrip, averageTrips, workedOut, busiestPeriod, countsTrain, mergeMarketPeriods, marketKinds, type MarketEnd, kindsOf, openRoute, routeLabel, stationName, stationPoint, tripKey, tripMix, tripOpenedFrom, tripPeriod, tripView, type MarketPeriod, type Trip, type TripLeg, type TripPeriod, type TripPlaces, type TripRoute, type TripShown } from "../game/trip";
 import { purposeFilter, selection, shownDay } from "../game/ui";
-import { metresBetween } from "../game/walks";
+import { metresBetween } from "../game/frame";
 import { stationNames, stopsById, world } from "../game/world";
-import { placeAt } from "../game/zones";
+import { placeAt, zoneAt } from "../game/zones";
+import { heldLegs } from "./cellLegs";
 import { addFinder } from "./demandHover";
 import { toLngLat, toLocal, unitPerPxAt } from "./geo";
 import { fitSparse } from "./gl";
-import type { NetworkBuffers } from "./network";
+import type { NetworkBuffers } from "./networkTypes";
 import type { Overlay } from "./overlay";
 import { pick } from "./pick";
 
@@ -42,8 +44,30 @@ export const shownPeriod = computed(() => tripPeriod.value ?? tripView.value?.bu
 const HIT_PX = 6;
 /** T-979: how long after an empty answer on a final result the trip is asked again, ms. */
 const RETRY_MS = 3000;
+const RETRIES = 3;
 /** Opacity of the land-coloured veil over the map under a trip's routes. */
 const VEIL = 0.6;
+/** Ground-metre radius of one H3 res 9 cell (~174 m circumradius): clicks farther than this landed in an empty gap. */
+const CELL_HIT_M = 200;
+/** Ground-metre radius within which a click on a zero-demand cell or empty gap snaps to the nearest non-zero-demand cell. */
+const SNAP_RADIUS_M = 1000;
+
+/** Snap a non-station click in the viewed zone to the nearest non-zero-demand cell within
+ * `SNAP_RADIUS_M` when the clicked spot has no non-zero-demand cell within `CELL_HIT_M`; clicks in
+ * other zones, on a populated cell, or with no populated cell in range stay at the clicked point. */
+function snapToDemandCell(pt: [number, number], lng: number, lat: number, scale: number): [number, number] {
+  const L = heldLegs();
+  if (!L || zoneAt(lng, lat) !== activeCity.peek()) return pt;
+  const [px, py] = pt;
+  let near = -1, nearD2 = (CELL_HIT_M * scale) ** 2;
+  let best = -1, bestD2 = (SNAP_RADIUS_M * scale) ** 2;
+  for (let c = 0; c < L.legs.length; c++) {
+    const d2 = (L.xy[2 * c] - px) ** 2 + (L.xy[2 * c + 1] - py) ** 2;
+    if (d2 < nearD2) (nearD2 = d2), (near = c);
+    if (L.legs[c] > 0 && d2 < bestD2) (bestD2 = d2), (best = c);
+  }
+  return best >= 0 && best !== near ? [L.xy[2 * best], L.xy[2 * best + 1]] : pt;
+}
 
 interface Drawn {
   /** screen-independent polylines in local units (map/geo.ts), with what the hover says; a ride
@@ -206,11 +230,13 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
   const redraw = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); }); };
 
   // ---- asking: when the trip, the purpose filter or the demand result (and its day) changes ----
-  let asked = "";
+  let asked = "", askedMarket = shownMarket.peek();
   effect(() => {
     const sel = selection.value;
     const dv = demandView.value;
     const filter = purposeFilter.value;
+    // what `exploreMarket` falls back on; a new one can land apart from the view
+    const market = shownMarket.value;
     if (sel?.kind !== "trip") {
       if (marks) { marks = null; drawn = null; straight = null; redraw(); }
       tripView.value = null;
@@ -228,8 +254,9 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
     }
     const key = tripKey(sel.from, sel.to);
     const ask = `${key}|${dv?.version}|${dv?.round}|${shownDay.value}|${filter}`;
-    if (ask === asked) return;
+    if (ask === asked && market === askedMarket) return;
     asked = ask;
+    askedMarket = market;
     // keep the last answer for the same points drawn while the next is on its way
     const last = tripView.peek();
     const same = last?.key === key;
@@ -238,20 +265,22 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
     if (!same) { drawn = null; straight = null; redraw(); }
     const opened = tripOpenedFrom.peek();
     const to = sel.to;
-    const run = (again: boolean) => explore(sel.from, to, filter, opened?.trip === sel ? opened.places : null, sel.far, sel.near).then((shown) => {
-      if (asked !== ask) return;
+    const current = () => asked === ask && askedMarket === market;
+    const run = (retries: number) => explore(sel.from, to, filter, opened?.trip === sel ? opened.places : null, sel.far, sel.near).then((shown) => {
+      if (!current()) return;
       if (shown) tripView.value = { key, ...shown, asking: false };
       // null: the workers moved on and the next result asks again. T-979: on a final result none
       // comes, so it is asked once more (a pack the trip needs may have been opening), then the
       // explorer says there is no answer
       else if (!(viewFinal.peek() && !viewUpdating.peek())) tripView.value = { ...tripView.peek()!, asking: true };
-      else if (!again) setTimeout(() => { if (asked === ask) run(true); }, RETRY_MS);
+      // (T-4063: a few times, a zone reopening at another level can take longer than one wait)
+      else if (retries < RETRIES) setTimeout(() => { if (current()) run(retries + 1); }, RETRY_MS);
       else tripView.value = { ...tripView.peek()!, asking: false, failed: true };
     }, (err) => {
       console.error("trip explorer:", err);
-      if (asked === ask) tripView.value = { ...tripView.peek()!, asking: false, failed: true };
+      if (current()) tripView.value = { ...tripView.peek()!, asking: false, failed: true };
     });
-    run(false);
+    run(0);
   });
   // ---- drawing: the shown period's routes ----
   // the network the rides were drawn along: a new one (it can land after `world`) redraws them
@@ -272,7 +301,13 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
     if (answered && marks?.to && !drawn?.parts.length) {
       const anyRoute = v.trip ? v.trip.periods.some((p) => p?.routes.length && (p.railOffered || countsTrain(v.mix))) : (v.market?.periods ?? []).some((p) => p?.routes.length);
       const d = metresBetween(...packToLngLat(marks.from[0], marks.from[1]), ...packToLngLat(marks.to[0], marks.to[1]));
-      straight = [tr(anyRoute ? "tripView.noRoutePeriod" : "tripView.noRoute"), tr("tripView.straight", { distance: distance(d) })];
+      // T-4752: with the car's road km (the shown period's, else another's; none where no car goes) beside it.
+      // T-4753: a market answer averaged over whole places (or a place and an area) knows no road between these two
+      // points, so it gives none: Ise - Hamamatsu read 127 km as the places' mean, 178 km as its two 6 km areas'
+      const mk = v.market;
+      const areas = !!mk && !mk.fromRows && !mk.fars && mk.far.gid >= 0 && (!mk.near || mk.near.gid >= 0);
+      const km = (v.trip ? [t0, ...v.trip.periods].map((p) => (p && !p.apart ? p.driveRoadKm : NaN)) : areas ? [mt, ...(mk?.periods ?? [])].map((p) => p?.roadKm ?? NaN) : []).find((x) => x > 0);
+      straight = [tr(anyRoute ? "tripView.noRoutePeriod" : "tripView.noRoute"), km ? tr("tripView.straightRoad", { distance: distance(d), road: roughDistance(1000 * km) }) : tr("tripView.straight", { distance: distance(d) })];
     } else straight = null;
     redraw();
   };
@@ -320,12 +355,12 @@ export function startTripView(map: MlMap, overlay: Overlay): TripTool {
     },
     clickAt(x, y) {
       // a click on a station picks the station (T-221): the end is at its position (game/trip.ts
-      // stationPoint says why), else the point clicked
+      // stationPoint says why), else the point clicked (snapped off zero-demand cells)
       const hit = pick(overlay, x, y, false);
       const station = hit?.kind === "station" ? hit.station : undefined;
       const ll = map.unproject([x, y]);
       const p = lngLatToPack(ll.lng, ll.lat);
-      const at: [number, number] = (station && stationPoint(station)) || [p.x, p.y];
+      const at: [number, number] = (station && stationPoint(station)) || snapToDemandCell([p.x, p.y], ll.lng, ll.lat, groundScale(p.y));
       const sel = selection.peek();
       selection.value = sel?.kind === "trip" && !sel.to
         ? { kind: "trip", from: sel.from, to: at, fromStation: sel.fromStation, toStation: station }
@@ -441,13 +476,27 @@ export async function riderTrip(from: [number, number], to: [number, number], ke
 /** T-866: the longer trips between a selection's cells and a far place or 6 km zone, every period,
  * as the regional market chooses them; the period shown first is the one with most of them. */
 async function exploreMarket(end: "home" | "work", cells: Uint32Array, fars: MarketEnd[], near?: MarketEnd): Promise<Omit<TripShown, "key" | "asking"> | null> {
-  // T-1148: whole places where no train is in play (no station near one end of every pair): the
-  // market rows answer at once, with no worker
-  const stations = world.peek()?.save.stations ?? [];
-  const bare = near && near.gid < 0 && fars.every((f) => f.gid < 0) ? [near, ...fars].map((e) => e.place).filter((p) => !stationNear(p, stations)) : [];
+  // T-1148: whole places where no train is in play (no stop near one end of every pair)
+  const w = world.peek();
+  // every stop the player can build counts, bus stops too (they are not in the save's stations)
+  const stations = w ? [...stopsById(w).values()] : [];
+  const whole = !!near && near.gid < 0 && fars.every((f) => f.gid < 0);
+  const bare = whole ? [near, ...fars].map((e) => e.place).filter((p) => !stationNear(p, stations)) : [];
   const noRail = near && (bare.includes(near.place) || fars.every((f) => bare.includes(f.place)));
-  const rows = noRail && (await loadMarketRows()) ? fars.map((f) => rowsAnswer(near, f, shownDay.peek())) : null;
-  const asked = rows && rows.every((r) => r) ? rows : await Promise.all(fars.map((f) => askMarketTrip(end, cells, f.place, f.gid, near)));
+  // T-4720: the workers first, and between two whole places where they worked nothing out (`workedOut`) the map's
+  // figures, as the zone pair's hover takes them, so the two show one count
+  let asked: ((MarketPeriod | null)[] | null)[] = await Promise.all(fars.map((f) => askMarketTrip(end, cells, f.place, f.gid, near)));
+  let fromRows = false;
+  // no answer at all can be passing (workers moved on, a pack opening): with stations the caller asks again
+  const fallsBack = (a: (MarketPeriod | null)[] | null) => !workedOut(a) && (a !== null || noRail);
+  if (whole && asked.some(fallsBack) && (await loadMarketRows())) {
+    asked = await Promise.all(asked.map(async (a, i) => {
+      if (!fallsBack(a)) return a;
+      const rows = rowsAnswer(near, fars[i], shownDay.peek(), await pairKindsNow(near.place, fars[i].place));
+      fromRows ||= !!rows;
+      return rows ?? a;
+    }));
+  }
   if (asked.some((a) => !a)) return null;
   const all = asked as (MarketPeriod | null)[][];
   // T-885: a group of far ends as one
@@ -455,9 +504,9 @@ async function exploreMarket(end: "home" | "work", cells: Uint32Array, fars: Mar
   const periods = all.length === 1 ? all[0] : all[0].map((_, q) => mergeMarketPeriods(all.map((a) => a[q]), routeLabel(names))); // i18n-ignore
   let busiest: number | null = null;
   // T-880: every kind of trip between the two ends counts
-  const n = (p: MarketPeriod) => p.trips + p.commute.legs + p.everyday.legs;
+  const n = (p: MarketPeriod) => marketKinds([p]).total;
   periods.forEach((p, q) => { if (p && n(p) > 0 && (busiest === null || n(p) > n(periods[busiest]!))) busiest = q; });
-  return { trip: null, mix: null, purpose: "longer", busiest, market: { far: fars[0], periods, end, ...(fars.length > 1 ? { fars } : {}), ...(near ? { near } : {}), ...(asked === rows ? { unbuilt: bare } : {}) } };
+  return { trip: null, mix: null, purpose: "longer", busiest, market: { far: fars[0], periods, end, ...(fars.length > 1 ? { fars } : {}), ...(near ? { near } : {}), ...(noRail ? { unbuilt: bare } : {}), ...(fromRows ? { fromRows } : {}) } };
 }
 
 /** How far a trip tool's end may be from a far 6 km zone's centre and still be read as in it, m. */
@@ -469,7 +518,8 @@ const FAR_PLACE_M = 60000;
  * T-866, T-885: a trip tool trip with an end outside the focused zone's cells. One end in them: its
  * own cell (as homes for the start, destinations for the end) and the far 6 km zone with longer
  * trips with it nearest the other end, else the nearest such place, else (T-1902) the two places
- * whole. Neither: the places of the zones the ends are in (else whose centres are nearest). Null
+ * whole. Neither: the places of the zones the ends are in (else whose centres are nearest), as the
+ * ends' own 6 km areas where both have one within FAR_ZONE_M and the pair has a road answer (T-4753). Null
  * when nothing fits; undefined while the workers move on.
  */
 async function farEnd(from: [number, number], to: [number, number]): Promise<{ end: "home" | "work"; cells: Uint32Array; far: MarketEnd; near?: MarketEnd } | null | undefined> {
@@ -497,10 +547,21 @@ async function farEnd(from: [number, number], to: [number, number]): Promise<{ e
     return best;
   };
   // T-1902: the two places whole, when the points' own cells and areas give no far end (a city
-  // centre where few people live has no longer trips of its own to a far area)
-  const places = () => {
+  // centre where few people live has no longer trips of its own to a far area). T-4753: but first the two points' own
+  // 6 km areas, so the answer (its trips, its road km) is the one between these points whichever zone is focused;
+  // whole places where an end has no area within FAR_ZONE_M or the pair has no road answer
+  const places = async () => {
     const pa = placeOf(from), pb = placeOf(to);
-    return pa >= 0 && pb >= 0 && pa !== pb ? { end: "home" as const, cells: new Uint32Array(0), near: { place: pa, gid: -1 }, far: { place: pb, gid: -1 } } : null;
+    if (!(pa >= 0 && pb >= 0 && pa !== pb)) return null;
+    const [ga, gb] = await Promise.all([askZoneNear(pa, from[0], from[1], FAR_ZONE_M), askZoneNear(pb, to[0], to[1], FAR_ZONE_M)]);
+    if (ga === null || gb === null) return undefined;
+    const cells = new Uint32Array(0);
+    if (ga >= 0 && gb >= 0) {
+      const ps = await askMarketTrip("home", cells, pb, gb, { place: pa, gid: ga });
+      if (!ps) return undefined;
+      if (workedOut(ps)?.some((p) => p && p.roadKm > 0)) return { end: "home" as const, cells, near: { place: pa, gid: ga }, far: { place: pb, gid: gb } };
+    }
+    return { end: "home" as const, cells, near: { place: pa, gid: -1 }, far: { place: pb, gid: -1 } };
   };
   if (a < 0 && b < 0) return places();
   const end = a >= 0 ? "home" : "work", near = Uint32Array.of(a >= 0 ? a : b), other = a >= 0 ? to : from;

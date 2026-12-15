@@ -4,21 +4,18 @@
 // of their inputs, so the figures are the same wherever they run.
 
 import { makeFrame, type FrameSpec } from "../game/frame";
-import { EVERYDAY_KEYS, membersOf, PURPOSES, shownKey, type PurposeFilter, type PurposeKey } from "../game/purposes";
+import { EVERYDAY_KEYS, LONG_LEGS, membersOf, PURPOSES, ROW_NAMES, shownKey, type PurposeFilter, type PurposeKey } from "../game/purposes";
+import { CROSS_KINDS, PURPOSE_KEYS } from "../game/purposeTable";
 import { PERIODS } from "../game/periods";
 import type { CityId } from "../game/cities";
 import { splitOf } from "../game/types";
-import { BACK_DAY, DEMAND_DAYS, OUT_DAY, type DemandDay } from "../game/days";
+import { DEMAND_DAYS, type DemandDay } from "../game/days";
 import type { Corridors, DemandView, FarEnd, Flows, IntercityDemand, IntercitySelection, IntercityStation, LineDemand, PlaceFlows, PlaceTrips, PurposeDemand, StationDemand, ZoneTrips } from "../game/demand";
 import type { DealtCells } from "../game/farChunks";
-import { arriveOf, comeMax, type ExactParts, type FromDemand } from "./demandProtocol";
+import { type ExactParts, type FromDemand } from "./demandProtocol";
 import { addInto, toF32 } from "./exactSum";
 import { marketPartsOn } from "./marketParts";
 import { mergeEveryday } from "./selectionMerge";
-
-/** The everyday kinds (`EVERYDAY_KEYS` order) whose outings cross zone lines, in the order of
- * `IntercityApi.selection`'s blocks (sim `E_CROSS`). */
-export const CROSS_KINDS = [0, 1, 2, 3, 4, 5];
 
 /** A selection's numbers per far zone (sim `SEL_Z`): all and rail of the longer trips starting in the
  * selection and ending there, the same of the commutes (T-276), then per `CROSS_KINDS` kind
@@ -151,24 +148,24 @@ export function selectionFlows(v: Float64Array, ctx: SumsCtx): Omit<IntercitySel
     for (let p = 0; p < P; p++) {
       const o = 1 + 8 * p + 4 * dir;
       const ca = longer ? v[tail + 4 * p + 2 * dir] ?? 0 : 0, cr = longer ? v[tail + 4 * p + 2 * dir + 1] ?? 0 : 0;
-      const lo = longer ? v[o] : 0, lr = longer ? v[o + 1] : 0;
+      const lo = longer ? LONG_LEGS * v[o] : 0, lr = longer ? LONG_LEGS * v[o + 1] : 0;
       const x = cp.get(p);
       const a = lo + ca + (x?.[0] ?? 0), r = lr + cr + (x?.[1] ?? 0), w = x?.[2] ?? 0;
       const [pa, pc] = split(p, lo - lr);
       const c = pc + ca - cr + Math.max(0, (x?.[0] ?? 0) - (x?.[1] ?? 0) - w);
       all += a; rail += r; air += pa; car += c; walk += w;
       if (a > 0) {
-        const at = lo > 0 ? marketXY(v[o + 2] / lo, v[o + 3] / lo) : x ? marketXY(x[3] / x[0], x[4] / x[0]) : centre(p) ?? marketXY(0, 0);
+        const at = lo > 0 ? marketXY(v[o + 2] / v[o], v[o + 3] / v[o]) : x ? marketXY(x[3] / x[0], x[4] / x[0]) : centre(p) ?? marketXY(0, 0);
         places.push({ place: p, all: a, rail: r, air: pa, car: c, ...(w > 0 ? { walk: w } : {}), ...at });
       }
     }
     for (let z = 0; z < nz; z++) {
       const r = r0 + w * z, l = r + 4 + 2 * dir, c = r + 8 + 2 * dir;
       const e = cz.get(z);
-      const a = (longer ? v[l] + v[c] : 0) + (e?.[0] ?? 0);
-      if (a > 0) zones.push({ ...marketXY(v[r + 1], v[r + 2]), place: v[r + 3], gid: v[r], all: a, rail: (longer ? v[l + 1] + v[c + 1] : 0) + (e?.[1] ?? 0), ...(e && e[2] > 0 ? { walk: e[2] } : {}) });
+      const a = (longer ? LONG_LEGS * v[l] + v[c] : 0) + (e?.[0] ?? 0);
+      if (a > 0) zones.push({ ...marketXY(v[r + 1], v[r + 2]), place: v[r + 3], gid: v[r], all: a, rail: (longer ? LONG_LEGS * v[l + 1] + v[c + 1] : 0) + (e?.[1] ?? 0), ...(e && e[2] > 0 ? { walk: e[2] } : {}) });
     }
-    return { all, rail, air, car, ...(walk > 0 ? { walk } : {}), elsewhere: longer ? v[h - 2 + dir] ?? 0 : 0, places: places.sort((a, b) => b.all - a.all), zones: zones.sort((a, b) => b.all - a.all) };
+    return { all, rail, air, car, ...(walk > 0 ? { walk } : {}), elsewhere: longer ? LONG_LEGS * (v[h - 2 + dir] ?? 0) : 0, places: places.sort((a, b) => b.all - a.all), zones: zones.sort((a, b) => b.all - a.all) };
   };
   const every = CROSS_KINDS.map((_, i) => i);
   // the filter's far end for each shown purpose: its kinds' outings alone (school counts university)
@@ -229,27 +226,34 @@ export function flowsBody(p: Float32Array, purposeParts: PurposePart[]): Omit<Fl
   purposeParts.sort((a, b) => a.mask - b.mask);
   const n = p[6];
   const at = (k: number) => p.subarray(7 + k * n, 7 + (k + 1) * n);
+  const hasFarNone = p.length >= 9 + 5 * n;
+  // (flows.rs: four legs inside the selection after the no-way parts)
+  const inside = [0, 1, 2, 3].map((m) => 2 * p[9 + 5 * n + m]) as Flows["inside"];
   const result: Omit<Flows, "version" | "end"> = {
+    inside,
     rail: 2*p[0],
     walk: 2*p[1],
     drive: 2*p[2],
+    none: p.length > 7 + 4 * n ? 2 * p[7 + 4 * n] : 0,
     cutRail: 2*p[3],
     cutWalk: 2*p[4],
     cutDrive: 2*p[5],
+    cutNone: hasFarNone ? 2 * p[8 + 4 * n] : 0,
     cells: Uint32Array.from(at(0)),
     farRail: Float32Array.from(at(1), v => 2*v),
     farWalk: Float32Array.from(at(2), v => 2*v),
     farDrive: Float32Array.from(at(3), v => 2*v),
+    farNone: hasFarNone ? Float32Array.from(p.subarray(9 + 4 * n, 9 + 5 * n), v => 2*v) : new Float32Array(n),
     purposes: [],
   };
   // each purpose on its own for the map's filter (T-158): work is the commute answer as it is
-  const { rail, walk, drive, cutRail, cutWalk, cutDrive, cells: farCells, farRail, farWalk, farDrive } = result;
-  const byPurpose = new Map<PurposeKey, FarEnd>([["work", { rail, walk, drive, cutRail, cutWalk, cutDrive, cells: farCells, farRail, farWalk, farDrive }]]);
+  const { rail, walk, drive, none, cutRail, cutWalk, cutDrive, cutNone, cells: farCells, farRail, farWalk, farDrive, farNone } = result;
+  const byPurpose = new Map<PurposeKey, FarEnd>([["work", { inside, rail, walk, drive, none, cutRail, cutWalk, cutDrive, cutNone, cells: farCells, farRail, farWalk, farDrive, farNone }]]);
   result.byPurpose = byPurpose;
   let work: Float32Array | null = null;
   let purposeNames: string[] | null = null;
-  // T-285: each worker's everyday answer is packed (per purpose kind 30 timing values, m, m far
-  // cells ascending, their rail, walk and drive legs), only the far cells the selection reaches
+  // T-285, T-2256: each worker's everyday answer is packed (per purpose kind 30 timing values, m,
+  // m far cells ascending, their rail, walk, drive and no-way legs), only the far cells reached
   const everyday: Float32Array[] = [];
   let mask = 0;
   for (const reply of purposeParts) {
@@ -266,18 +270,19 @@ export function flowsBody(p: Float32Array, purposeParts: PurposePart[]): Omit<Fl
     outward: [0,1,2].map(m => Array.from(values.subarray(m*5,m*5+5))),
     returning: [0,1,2].map(m => Array.from(values.subarray(15+m*5,20+m*5))),
   });
-  result.purposes.push(purpose("Work", work)); // i18n-ignore
+  result.purposes.push(purpose(ROW_NAMES.work, work));
   if (everyday.length) {
     const kinds = purposeNames!.length;
     if (!kinds) return null;
     // per shown purpose (school counts university too, T-192): far-end legs by mode, and totals
-    const merged = mergeEveryday(everyday, kinds, (kind) => (EVERYDAY_KEYS[kind] ? shownKey(EVERYDAY_KEYS[kind]) : null), result, [result.rail, result.walk, result.drive]);
+    const merged = mergeEveryday(everyday, kinds, (kind) => (EVERYDAY_KEYS[kind] ? shownKey(EVERYDAY_KEYS[kind]) : null), result, [result.rail, result.walk, result.drive, result.none]);
     if (!merged) return null;
     merged.timing.forEach((t, kind) => result.purposes.push(purpose(purposeNames![kind], t)));
-    for (const [key, { far, total }] of merged.shown)
-      byPurpose.set(key as PurposeKey, { rail: total[0], walk: total[1], drive: total[2], cutRail: 0, cutWalk: 0, cutDrive: 0, ...far });
+    for (const [key, { far, total, inside }] of merged.shown)
+      byPurpose.set(key as PurposeKey, { inside, rail: total[0], walk: total[1], drive: total[2], none: total[3], cutRail: 0, cutWalk: 0, cutDrive: 0, cutNone: 0, ...far });
     Object.assign(result, merged.far);
-    [result.rail, result.walk, result.drive] = merged.legs;
+    result.inside = merged.inside.map((v, m) => v + inside[m]) as Flows["inside"];
+    [result.rail, result.walk, result.drive, result.none] = merged.legs;
   }
   return result;
 }
@@ -321,7 +326,9 @@ function alignParts(list: readonly PeriodResult[]): readonly PeriodResult[] {
   });
 }
 
-export function addParts(parts: readonly PeriodResult[]): PeriodResult {
+/** (`order`, T-3373 B: the zones' order a solving worker adds them in, the registry's, so a kind of day's totals, which
+ * add the zones in their keys' order, come out the same as from one worker's result) */
+export function addParts(parts: readonly PeriodResult[], order?: ReadonlyMap<CityId, number>): PeriodResult {
   const list = alignParts(parts);
   const [first] = list;
   const market = list.find((r) => r.intercitySummary.length) ?? first;
@@ -352,7 +359,9 @@ export function addParts(parts: readonly PeriodResult[]): PeriodResult {
         const o = (out[id] ??= []);
         for (let k = 0; k < v.length; k++) o[k] = !times ? (o[k] ?? 0) + v[k] : k === 0 ? v[k] : k === 4 ? Math.max(o[k] ?? 0, v[k]) : (o[k] ?? 0) + v[k];
       }
-    return out;
+    if (!order) return out;
+    const at = (id: CityId) => order.get(id) ?? Infinity;
+    return Object.fromEntries(Object.entries(out).sort((a, b) => at(a[0]) - at(b[0]))) as Record<CityId, number[]>;
   };
   const most = (get: (r: PeriodResult) => number) => Math.max(...list.map(get));
   const summary = first.summary.slice();
@@ -365,10 +374,9 @@ export function addParts(parts: readonly PeriodResult[]): PeriodResult {
     const reach = d < 0 && km > 0 && rail > 0 ? dKm / d / (km / rail) : 1;
     fareSense = [d, market.fareSense[1], reach, market.fareSense[3]];
   }
-  const { part: _p, fareRaw: _f, come: _c, exact: _e, ...base } = first;
+  const { part: _p, fareRaw: _f, exact: _e, ...base } = first;
   const board = sum((r) => r.board, (e) => e.board)!;
-  // T-1607: `arrive` is not a sum: worked out again from the parts' boardings added up
-  const arrive = list.every((r) => r.come) ? arriveOf(comeMax(sum((r) => r.come![0], (e) => e.come?.[0])!, sum((r) => r.come![1], (e) => e.come?.[1])!), sum((r) => r.come![1], (e) => e.come?.[1])!, board) : sum((r) => r.arrive);
+  const arrive = sum((r) => r.arrive, (e) => e.arrive);
   return {
     ...base,
     summary,
@@ -414,7 +422,7 @@ export interface DayInput {
   version: number;
   round: number;
   final: boolean;
-  layout: { id: string; o: number; n: number; stops: string[]; back?: string[] }[];
+  layout: { id: string; o: number; n: number; stops: string[]; back?: string[]; backOf?: string }[];
   res: DayResult[];
   dayTable: number[];
   peakHourFactor: number[];
@@ -424,6 +432,17 @@ export interface DayInput {
   noCorridors: boolean;
 }
 
+/** Asymmetric exact lines' return one-way rows are folded into their parent's line entry. */
+function foldedLayout(layout: DayInput["layout"]): DayInput["layout"] {
+  if (!layout.some((x) => x.backOf)) return layout;
+  const byId = new Map(layout.map((x) => [x.id, x]));
+  const folded = new Set<string>();
+  for (const x of layout) {
+    if (x.backOf && byId.has(x.backOf)) folded.add(x.id);
+  }
+  return folded.size ? layout.filter((x) => !folded.has(x.id)) : layout;
+}
+
 /** A kind of day's corridors less their book (`Corridors.book`, kept on the main thread by its key);
  * null for none (`NO_CORRIDORS`). */
 export type CorridorRail = Omit<Corridors, "book"> & { key: string };
@@ -431,15 +450,21 @@ export type CorridorRail = Omit<Corridors, "book"> & { key: string };
  * corridors their book. */
 export interface DayViews { view: DemandView; cities: Map<CityId, DemandView>; intercity: Omit<IntercityDemand, "corridors"> & { corridors: CorridorRail | null } }
 
-/** The purposes in `day_factors()`'s order (sim/src/demand/days.rs): work, the everyday layer's
- * kinds (`EVERYDAY_KEYS`), the market's longer trips. */
-const PURPOSE_INDEX = Object.fromEntries((["work", ...EVERYDAY_KEYS, "longer"] as PurposeKey[]).map((k, i) => [k, i])) as Record<PurposeKey, number>;
-const PURPOSE_INDEX_COUNT = 2 + EVERYDAY_KEYS.length;
+/** A purpose's place in `day_factors()`'s order (`PURPOSE_KEYS`). */
+const PURPOSE_INDEX = Object.fromEntries(PURPOSE_KEYS.map((k, i) => [k, i])) as Record<PurposeKey, number>;
+const PURPOSE_INDEX_COUNT = PURPOSE_KEYS.length;
 
 /** A kind of day's load factor for purpose `key` in period `q` in `dayTable`. */
 export function dayFactor(dayTable: ArrayLike<number>, day: DemandDay, key: string, q: number): number {
   const p = PURPOSE_INDEX[key as PurposeKey] ?? 0;
   return dayTable[(day * PURPOSE_INDEX_COUNT + p) * PERIODS.length + q] ?? 1;
+}
+
+/** A kind of day's longer trips' lean sign (T-1373) and touristy tilt (T-5958) from `dayTable`'s
+ * tail (`day_factors()`): both 0 on a weekday. */
+export function dayWeights(dayTable: ArrayLike<number>, day: DemandDay): [number, number] {
+  const at = DEMAND_DAYS.length * PURPOSE_INDEX_COUNT * (PERIODS.length + 1) + 2 * day;
+  return [dayTable[at] ?? 0, dayTable[at + 1] ?? 0];
 }
 
 /**
@@ -489,6 +514,23 @@ function purposeDemand(layout: DayInput["layout"], res: DayResult[]): Map<Purpos
       });
       lines.set(id, { ridersPerDay: boardings.reduce((x, y) => x + y, 0), boardings, loads });
     }
+    // T-4897: fold each asymmetric exact line's return one-way line into its parent line
+    const byIdP = new Map(layout.map((x) => [x.id, x]));
+    for (const { id, stops, backOf } of layout) {
+      if (!backOf) continue;
+      const p = lines.get(backOf), s = lines.get(id), pl = byIdP.get(backOf);
+      if (!p || !s || !pl) continue;
+      p.ridersPerDay += s.ridersPerDay;
+      for (let j = 0; j < stops.length; j++) {
+        const k = pl.stops.indexOf(stops[j]);
+        if (k >= 0) p.boardings[k] += s.boardings[j];
+      }
+      if (pl.n === stops.length) {
+        const segN = pl.n - 1;
+        for (let q = 0; q < p.loads.length; q++) for (let j = 0; j < segN; j++) p.loads[q][segN + j] = s.loads[q][j];
+      }
+      lines.delete(id);
+    }
     out.set(key, { lines, stations });
   }
   return out;
@@ -521,15 +563,19 @@ function dayResult(dayTable: ArrayLike<number>, r: DayResult, q: number, day: De
   const nr = r.seg.length;
   const seg = new Float32Array(nr), board = new Float32Array(nr), alight = new Float32Array(nr);
   const ps = new Float32Array(p.seg.length), pb = new Float32Array(p.board.length), pa = new Float32Array(p.alight.length);
-  // T-1373: a rush day's longer trips lean out of big places going out and back coming back
-  const sign = day === OUT_DAY ? 1 : day === BACK_DAY ? -1 : 0;
-  const lean = sign && p.lean?.length === 3 * nr ? p.lean : null;
+  // T-1373: a rush day's longer trips lean out of big places going out and back coming back;
+  // T-5958: a weekend's and an away day's lean towards touristy places
+  const [sign, tilt] = dayWeights(dayTable, day);
+  const lean = (sign || tilt) && p.lean?.length === 6 * nr ? p.lean : null;
   p.keys.forEach((key, i) => {
     const f = factor(key);
     const l = key === "longer" ? lean : null;
     for (let j = 0, o = i * nr; j < nr; j++, o++) {
       if (l) {
-        ps[o] = Math.max(0, p.seg[o] + sign * l[j]) * f; pb[o] = Math.max(0, p.board[o] + sign * l[nr + j]) * f; pa[o] = Math.max(0, p.alight[o] + sign * l[2 * nr + j]) * f;
+        const t = 3 * nr;
+        ps[o] = (Math.max(0, p.seg[o] + sign * l[j]) + tilt * l[t + j]) * f;
+        pb[o] = (Math.max(0, p.board[o] + sign * l[nr + j]) + tilt * l[t + nr + j]) * f;
+        pa[o] = (Math.max(0, p.alight[o] + sign * l[2 * nr + j]) + tilt * l[t + 2 * nr + j]) * f;
       } else {
         ps[o] = p.seg[o] * f; pb[o] = p.board[o] * f; pa[o] = p.alight[o] * f;
       }
@@ -674,6 +720,33 @@ function dayViewsOf(input: DayInput, day: DemandDay, res: DayResult[]): DayViews
     });
     lines.set(id, { ridersPerDay: boardings.reduce((x, y) => x + y, 0), fullestPct: Math.round(100 * fullest), boardings, loads, board, alight, arrive, fareX, baseX });
   }
+  // T-4897: fold each asymmetric exact line's return one-way line into its parent line
+  const byIdL = new Map(input.layout.map((x) => [x.id, x]));
+  for (const { id, stops, backOf } of input.layout) {
+    if (!backOf) continue;
+    const p = lines.get(backOf), s = lines.get(id), pl = byIdL.get(backOf);
+    if (!p || !s || !pl) continue;
+    p.ridersPerDay += s.ridersPerDay;
+    p.fullestPct = Math.max(p.fullestPct, s.fullestPct);
+    for (let j = 0; j < stops.length; j++) {
+      const k = pl.stops.indexOf(stops[j]);
+      if (k >= 0) p.boardings[k] += s.boardings[j];
+    }
+    for (let q = 0; q < p.loads.length; q++) {
+      if (pl.n === stops.length) {
+        const n0 = pl.n, segN = n0 - 1;
+        for (let j = 0; j < segN; j++) p.loads[q][segN + j] = s.loads[q][j];
+        for (let j = 0; j < n0; j++) {
+          p.board![q][n0 + j] = s.board![q][j];
+          p.alight![q][n0 + j] = s.alight![q][j];
+          if (p.arrive && s.arrive) p.arrive[q][n0 + j] = s.arrive[q][j];
+        }
+      }
+      if (p.fareX && s.fareX) p.fareX[q] += s.fareX[q];
+      if (p.baseX && s.baseX) p.baseX[q] += s.baseX[q];
+    }
+    lines.delete(id);
+  }
   const network: DemandView = {
     version: input.version,
     day,
@@ -752,24 +825,47 @@ export interface PackedDays {
 
 /** `views` packed; `layout` and the period count `periods` give every array's length. */
 export function packDays(views: DayViews[], layout: DayInput["layout"], periods: number): PackedDays {
-  const f32: number[] = [], f64: number[] = [], idx: number[] = [], stationIds: string[] = [];
+  // T-4370: every array's length counted first and the numbers written in place. Pushed into plain arrays they were
+  // held as doubles (a Float32 twice over) with each array's growth on top: on a phone's edit, the sums worker's
+  // biggest allocation, garbage that Safari keeps for a while.
+  const shown = foldedLayout(layout);
+  let n32 = 0, n64 = 0, nIdx = 0;
+  for (const d of views) {
+    const { lines, stations, purposes } = d.view;
+    for (const { id } of shown) {
+      const l = lines.get(id)!;
+      n64 += 2 + l.boardings.length + l.fareX!.length + l.baseX!.length;
+      for (let q = 0; q < periods; q++) n32 += l.loads[q].length + l.board![q].length + l.alight![q].length + l.arrive![q].length;
+    }
+    nIdx += stations.size;
+    for (const [, p] of purposes ?? []) {
+      for (const { id } of shown) {
+        const l = p.lines.get(id)!;
+        n64 += 1 + l.boardings.length;
+        for (let q = 0; q < periods; q++) n32 += l.loads[q].length;
+      }
+      nIdx += p.stations.size;
+    }
+  }
+  const f32 = new Float32Array(n32), f64 = new Float64Array(n64 + 3 * nIdx), idx = new Int32Array(nIdx), stationIds: string[] = [];
+  let a = 0, b = 0, c = 0;
   const index = new Map<string, number>();
-  const put32 = (a: Float32Array) => { for (let i = 0; i < a.length; i++) f32.push(a[i]); };
-  const put64 = (a: ArrayLike<number>) => { for (let i = 0; i < a.length; i++) f64.push(a[i]); };
+  const put32 = (x: Float32Array) => { f32.set(x, a); a += x.length; };
+  const put64 = (x: ArrayLike<number>) => { for (let i = 0; i < x.length; i++) f64[b++] = x[i]; };
   const stationsOf = (m: Map<string, StationDemand>) => {
     for (const [id, v] of m) {
       let k = index.get(id);
       if (k === undefined) index.set(id, (k = stationIds.length)), stationIds.push(id);
-      idx.push(k);
-      f64.push(v.boardings, v.alightings, v.transfers ?? -1);
+      idx[c++] = k;
+      f64[b++] = v.boardings; f64[b++] = v.alightings; f64[b++] = v.transfers ?? -1;
     }
     return m.size;
   };
   const days = views.map((d) => {
     const { lines, stations, purposes, ...view } = d.view;
-    for (const { id } of layout) {
+    for (const { id } of shown) {
       const l = lines.get(id)!;
-      f64.push(l.ridersPerDay, l.fullestPct);
+      f64[b++] = l.ridersPerDay; f64[b++] = l.fullestPct;
       put64(l.boardings);
       put64(l.fareX!);
       put64(l.baseX!);
@@ -778,9 +874,9 @@ export function packDays(views: DayViews[], layout: DayInput["layout"], periods:
     const nStations = stationsOf(stations);
     const ps: [PurposeKey, number][] = [];
     for (const [key, p] of purposes ?? []) {
-      for (const { id } of layout) {
+      for (const { id } of shown) {
         const l = p.lines.get(id)!;
-        f64.push(l.ridersPerDay);
+        f64[b++] = l.ridersPerDay;
         put64(l.boardings);
         for (let q = 0; q < periods; q++) put32(l.loads[q]);
       }
@@ -789,11 +885,11 @@ export function packDays(views: DayViews[], layout: DayInput["layout"], periods:
     const cities = [...d.cities].map(([id, c]): PackedDays["days"][number]["cities"][number] => [id, { tripsPerDay: c.tripsPerDay, railTripsPerDay: c.railTripsPerDay, trainShareByPeriod: c.trainShareByPeriod, split: c.split }]);
     return { view, stations: nStations, purposes: ps, cities, intercity: d.intercity };
   });
-  return { f32: Float32Array.from(f32), f64: Float64Array.from(f64), idx: Int32Array.from(idx), stationIds, days };
+  return { f32, f64, idx, stationIds, days };
 }
-
 /** `packDays`' views as they were. */
 export function unpackDays(p: PackedDays, layout: DayInput["layout"], periods: number): DayViews[] {
+  const shown = foldedLayout(layout);
   let a = 0, b = 0, c = 0;
   const { f32, f64, idx, stationIds } = p;
   // views into the one buffer: a copy each cost more than the rest of the unpacking
@@ -810,7 +906,7 @@ export function unpackDays(p: PackedDays, layout: DayInput["layout"], periods: n
   };
   return p.days.map((d) => {
     const lines = new Map<string, LineDemand>();
-    for (const { id, n } of layout) {
+    for (const { id, n } of shown) {
       const ridersPerDay = f64[b++], fullestPct = f64[b++];
       const boardings = take64(n), fareX = take64(periods), baseX = take64(periods);
       const loads: Float32Array[] = [], board: Float32Array[] = [], alight: Float32Array[] = [], arrive: Float32Array[] = [];
@@ -821,7 +917,7 @@ export function unpackDays(p: PackedDays, layout: DayInput["layout"], periods: n
     const purposes = new Map<PurposeKey, PurposeDemand>();
     for (const [key, nStations] of d.purposes) {
       const pl: PurposeDemand["lines"] = new Map();
-      for (const { id, n } of layout) {
+      for (const { id, n } of shown) {
         const ridersPerDay = f64[b++];
         const boardings = take64(n);
         const loads: Float32Array[] = [];

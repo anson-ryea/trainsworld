@@ -5,17 +5,20 @@
 
 import { effect } from "@preact/signals";
 import { t } from "../../i18n";
-import { busPlaces, groundM, type BusPlace, type BusPlaces } from "../../game/busLinks";
+import { busPlaces, type BusPlace, type BusPlaces } from "../../game/busLinks";
+import { metresBetween } from "../../game/frame";
+import type { LineInput } from "../../game/types";
 import { count, length } from "../../game/format";
-import type { LineInput, WorldView } from "../../game/types";
 import { selection } from "../../game/ui";
 import { today, useToday } from "../../game/today";
-import { busStopsById, edit, linesById, stationNames, stationsById, world } from "../../game/world";
-import { live } from "../../map/live";
+import { busStopsById, edit, stationNames, stationsById, world } from "../../game/world";
 import { locateStation } from "../locate";
+import { RENAME_KEY } from "../toolKeys";
 import { Built, Chip, Icon } from "../widgets";
 import { BoardingsToday, Waiting } from "./StationInspector";
 import { NameEdit } from "./NameEdit";
+import { BusStopConnections, linesAtStation, openPlace, placeLines, placeName } from "./BusConnections";
+import { sortByLine, sortLines } from "../../game/placeLineOrder";
 
 /** A stop placed again by an edit is found again this near where it was, ground m. */
 const REFIND_M = 60;
@@ -28,7 +31,7 @@ const WALKS_SHOWN = 8;
 function refind(p: BusPlaces, id: number, at: [number, number]) {
   let best: BusPlace["stops"][number] | null = null, d = REFIND_M;
   for (const pl of p.places) for (const s of pl.stops) {
-    const m = groundM([s.lng, s.lat], at);
+    const m = metresBetween(s.lng, s.lat, at[0], at[1]);
     if (m < d || (m === d && s.id === id)) (d = m), (best = s);
   }
   return best;
@@ -44,30 +47,6 @@ effect(() => {
   else if (found.station >= 0) selection.value = stationsById(w).has(String(found.station)) ? { kind: "station", station: String(found.station) } : null;
   else if (String(found.id) !== s.stop || found.lng !== s.at[0] || found.lat !== s.at[1]) selection.value = { kind: "busStop", stop: String(found.id), at: [found.lng, found.lat] };
 });
-
-/** The lines at a place in line order, a hidden twin as the line it runs for (T-3333). */
-function placeLines(w: WorldView, pl: BusPlace): LineInput[] {
-  const byId = linesById(w), out: LineInput[] = [];
-  for (const id of pl.lines) {
-    const l = byId.get(id), shown = l?.twinOf ? byId.get(l.twinOf) : l;
-    if (shown && !out.includes(shown)) out.push(shown);
-  }
-  return out;
-}
-
-/** A place's name: its train station's, else its first stop's. */
-function placeName(w: WorldView, pl: BusPlace): string {
-  const st = pl.stations.length ? stationsById(w).get(pl.stations[0]) : undefined;
-  return st?.name ?? stationNames(w).get(String(pl.stops[0]?.id)) ?? t("world.busStop");
-}
-
-/** Open a place a walk away: its train station's panel, else its first plain stop's. */
-function openPlace(pl: BusPlace | null, stations: string[]) {
-  const plain = pl?.stops.find((s) => s.station < 0);
-  if (stations.length) selection.value = { kind: "station", station: stations[0] };
-  else if (plain) selection.value = { kind: "busStop", stop: String(plain.id), at: [plain.lng, plain.lat] };
-  live.overlay?.invalidate();
-}
 
 export function BusStopInspector({ stop, at }: { stop: string; at: [number, number] }) {
   const w = world.value;
@@ -88,11 +67,15 @@ export function BusStopInspector({ stop, at }: { stop: string; at: [number, numb
   const walks = pl.walks.slice(0, WALKS_SHOWN);
   // T-4080: the name goes to the kept stop this place has, else a new one at this stop (its own place: the named stop stays, its neighbours on an automatic line can be laid out again)
   const here = busStopsById(w).get(stop);
-  const rename = (n: string) => edit({ op: "renameBusStop", stops: [me.id, ...pl.stops.filter((s) => s.station < 0 && s.id !== me.id).map((s) => s.id)], x: here?.x ?? 0, y: here?.y ?? 0, name: n }).then((a) => a.ok);
+  const rename = async (name: string) => {
+    if (!here) return false;
+    const stops = [me.id, ...pl.stops.filter((s) => s.station < 0 && s.id !== me.id).map((s) => s.id)];
+    return (await edit({ op: "renameBusStop", stops, x: here.x, y: here.y, name })).ok;
+  };
   return (
     <>
       <div class="title">
-        <NameEdit key={stop} name={name} onRename={rename} clearable={!!here}>
+        <NameEdit key={stop} name={name} onRename={rename} hotkey={RENAME_KEY} clearable={!!here}>
           <button class="btn icon" data-tip={t("lineTitle.show")} aria-label={t("lineTitle.show")} onClick={() => locateStation(at[0], at[1])}>
             <Icon.locate />
           </button>
@@ -112,8 +95,7 @@ export function BusStopInspector({ stop, at }: { stop: string; at: [number, numb
       <Built built={me.built} />
       <div class="h">{t("stationInspector.lines")}{known && <span class="right muted small">{t("cityDetails.boardingsToday")}</span>}</div>
       <ul class="rows pick">
-        {lines.map((l) => {
-          const b = visits(l).reduce((n, i) => n + (day.get(l.id)?.stops[i] ?? 0), 0);
+        {sortByLine(lines.map((l) => ({ l, b: visits(l).reduce((n, i) => n + (day.get(l.id)?.stops[i] ?? 0), 0) })), (x) => x.l, (x) => x.b).map(({ l, b }) => {
           return (
             <li onClick={() => (selection.value = { kind: "line", line: l.id })}>
               <Chip line={l} />
@@ -131,7 +113,7 @@ export function BusStopInspector({ stop, at }: { stop: string; at: [number, numb
           <ul class="rows pick">
             {walks.map((x) => {
               const other = x.place >= 0 ? p.places[x.place] : null;
-              const chips = other ? placeLines(w, other) : x.stations.flatMap((id) => placeLines(w, { stops: [], stations: [id], lines: linesAtStation(w, id), walks: [] }));
+              const chips = other ? placeLines(w, other) : sortLines(x.stations.flatMap((id) => placeLines(w, { stops: [], stations: [id], lines: linesAtStation(w, id), walks: [] })));
               const label = other ? placeName(w, other) : stations.get(x.stations[0])?.name ?? "";
               const seen = new Set<string>();
               const shown = chips.filter((l) => !seen.has(l.name) && !!seen.add(l.name));
@@ -148,12 +130,9 @@ export function BusStopInspector({ stop, at }: { stop: string; at: [number, numb
           </ul>
         </>
       )}
+      <BusStopConnections w={w} pl={pl} stop={stop} at={at} />
     </>
   );
 }
 
-/** The lines stopping at a train station, by id. */
-function linesAtStation(w: WorldView, id: string): string[] {
-  return w.save.lines.filter((l) => l.stops.includes(id)).map((l) => l.id);
-}
 

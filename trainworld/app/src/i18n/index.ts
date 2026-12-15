@@ -7,7 +7,7 @@ import type { ComponentChild, ComponentChildren } from "preact";
 import IntlMessageFormat from "intl-messageformat";
 import en from "./messages/en.json";
 import { setDefaultNameMessage } from "../game/lineLetter";
-import { countryName, formatCompact, formatDate, formatDuration, formatList, formatNumber, formatSeries, formatSpaced, isLang, langOfBrowser, OFFERED, PICKER, type Lang } from "./intl";
+import { countryName, formatCompact, formatDate, formatDuration, formatDurationMin, formatList, formatNumber, myriadUnits, formatSeries, formatSpaced, isLang, isRtl, langOfBrowser, OFFERED, PICKER, type Lang } from "./intl";
 
 export { LANGS, LANG_NAMES, isLang, type Lang } from "./intl";
 
@@ -36,6 +36,7 @@ export async function setLanguage(lang: Lang): Promise<void> {
   setDefaultNameMessage(catalogs.get(lang)?.["lineActions.defaultName"]);
   if (typeof document !== "undefined") {
     document.documentElement.lang = lang;
+    document.documentElement.dir = isRtl(lang) ? "rtl" : "ltr";
     // the page font follows <html lang> (style.css), so canvas text measured in the old one is measured again
     void document.fonts?.ready.then(() => document.dispatchEvent(new Event("tw-fontchange")));
   }
@@ -97,7 +98,9 @@ export const tSpaced = (phrase: string) => formatSpaced(language.value, phrase);
 export const tDate = (d: Date | number, opts?: Intl.DateTimeFormatOptions) => formatDate(language.value, d, opts);
 export const tCountry = (code: string) => countryName(language.value, code);
 export const tCompact = (v: number, sig: number) => formatCompact(language.value, v, sig);
+export const tMyriad = () => myriadUnits(language.value);
 export const tDuration = (s: number) => formatDuration(language.value, s);
+export const tDurationMin = (minutes: number) => formatDurationMin(language.value, minutes);
 
 const STORE = "trainworld-lang";
 

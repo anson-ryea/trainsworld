@@ -2,7 +2,8 @@
 //! superholiday's away, going-out and coming-back days (T-264).
 //!
 //! The solve is a weekday's. A Saturday or a Sunday is worked out from it, not solved: every
-//! purpose's trips are a fixed multiple of a weekday's, departing by their own period shares, and
+//! purpose's trips are a fixed multiple of a weekday's (the longer trips of a pair also times its
+//! touristy tilt, `tour_tilt`, T-5958), departing by their own period shares, and
 //! without crowding a trip's mode and route depend on its period's service only, not on how many
 //! make it. So a Saturday's riders in period q are the weekday's riders of each purpose in that
 //! period times `load_factor(SATURDAY, purpose, q)`, and the queries (bubbles, catchments,
@@ -11,7 +12,8 @@
 //! (T-464) is 5 weekdays, a Saturday and a Sunday over 7, taken on the shares and rates, so every
 //! figure that is linear in them is the same blend.
 //!
-//! Sources (national, so every US city alike): NHTS 2017 person trips by purpose, weekday
+//! Sources of each purpose row's `day_rate`, `day_out` and `day_ret` (purpose.rs; national, so
+//! every US city alike): NHTS 2017 person trips by purpose, weekday
 //! (Mon-Fri) against Saturday and against Sunday, person-weighted, linked trips, each rate the mean
 //! of the outward and return ratios; England's NTS 0504b agrees on the weekend as a whole
 //! (commuting 0.28, shopping 1.26, leisure 1.57). Airport trips follow TSA checkpoint throughput
@@ -20,10 +22,8 @@
 //! (research/weekend/tables.py); school, university, airport and medical keep their weekday
 //! timing (NHTS's weekend counts for them are a few hundred trips). notes/T-170.md.
 
-use super::api::{TO_HOME, TO_WORK};
-use super::everyday::{OUTWARD, RETURN};
-use super::intercity::SHARES;
 use super::network::PERIODS;
+use super::purpose::{DayShares, LONGER, PURPOSES, TABLE};
 use wasm_bindgen::prelude::*;
 
 /// The days a query can be asked for: the six kinds, then the average over a week (T-464).
@@ -53,119 +53,56 @@ pub fn lean_sign(day: usize) -> f32 {
 }
 /// Weekdays, Saturdays and Sundays in a week, the average's weights.
 const WEEK: [f32; 3] = [5.0 / 7.0, 1.0 / 7.0, 1.0 / 7.0];
-/// Purposes as the demand results split them (demand.worker.ts `purposeParts`): work, the
-/// everyday layer's seven in its own order (shopping, social, school, university, airport,
-/// medical, attractions), then the regional market's longer trips.
-pub const PURPOSES: usize = 9;
-pub const WORK: usize = 0;
-pub const LONGER: usize = 8;
-/// The purpose index of an everyday kind (`everyday.rs` `RATE` order).
-pub const fn everyday(kind: usize) -> usize {
-    1 + kind
-}
-
-/// A Saturday's and a Sunday's trips per weekday's, by purpose (NHTS 2017; airport TSA 2025;
-/// attractions social's, T-263).
-pub const DAY_RATE: [[f32; PURPOSES]; 2] = [
-    [0.37, 1.39, 1.54, 0.11, 0.30, 0.92, 0.30, 1.54, 1.69],
-    [0.24, 1.05, 1.67, 0.06, 0.14, 1.11, 0.18, 1.67, 1.48],
-];
-
-/// An away day's trips per Sunday's, by purpose (T-264, notes/T-264.md): local outings 0.7 with
-/// people gone home, attractions 1.5 with visitors in town; work, airport and the longer trips keep
-/// a Sunday's. Not in the average day.
-pub const AWAY_RATE: [f32; PURPOSES] = [1.0, 0.7, 0.7, 0.7, 0.7, 1.0, 0.7, 1.5, 1.0];
-
-type Shares =[Option<[f32; PERIODS]>; PURPOSES];
-/// Social outings' Saturday and Sunday period shares, which attractions take too.
-const SOCIAL_OUT: [Option<[f32; PERIODS]>; 2] = [Some([0.059, 0.440, 0.335, 0.160, 0.006]), Some([0.096, 0.516, 0.276, 0.108, 0.004])];
-const SOCIAL_RET: [Option<[f32; PERIODS]>; 2] = [Some([0.016, 0.310, 0.395, 0.221, 0.058]), Some([0.014, 0.456, 0.368, 0.147, 0.015])];
-/// A Saturday's and a Sunday's period shares, outward (to work, to the activity; the market's one
-/// share), periods in `PERIOD_HOURS` order. `None`: the weekday's.
-const DAY_OUT: [Shares; 2] = [
-    [
-        Some([0.586, 0.150, 0.115, 0.063, 0.086]),
-        Some([0.110, 0.623, 0.228, 0.031, 0.008]),
-        Some([0.059, 0.440, 0.335, 0.160, 0.006]),
-        None,
-        None,
-        None,
-        None,
-        SOCIAL_OUT[0],
-        Some([0.166, 0.314, 0.196, 0.295, 0.029]),
-    ],
-    [
-        Some([0.483, 0.177, 0.117, 0.127, 0.096]),
-        Some([0.082, 0.643, 0.232, 0.035, 0.008]),
-        Some([0.096, 0.516, 0.276, 0.108, 0.004]),
-        None,
-        None,
-        None,
-        None,
-        SOCIAL_OUT[1],
-        Some([0.133, 0.394, 0.285, 0.166, 0.022]),
-    ],
-];
-const DAY_RET: [Shares; 2] = [
-    [
-        Some([0.040, 0.184, 0.371, 0.304, 0.101]),
-        Some([0.070, 0.572, 0.283, 0.067, 0.008]),
-        Some([0.016, 0.310, 0.395, 0.221, 0.058]),
-        None,
-        None,
-        None,
-        None,
-        SOCIAL_RET[0],
-        None,
-    ],
-    [
-        Some([0.051, 0.163, 0.359, 0.267, 0.160]),
-        Some([0.060, 0.599, 0.271, 0.065, 0.005]),
-        Some([0.014, 0.456, 0.368, 0.147, 0.015]),
-        None,
-        None,
-        None,
-        None,
-        SOCIAL_RET[1],
-        None,
-    ],
-];
 
 /// A weekday's period shares of purpose `p`: (outward, return). The market has one share.
 fn weekday_shares(p: usize, q: usize) -> (f32, f32) {
-    match p {
-        WORK => (TO_WORK[q], TO_HOME[q]),
-        LONGER => (SHARES[q], 0.0),
-        k => (OUTWARD[k - 1][q], RETURN[k - 1][q]),
-    }
+    (TABLE[p].out[q], TABLE[p].ret[q])
 }
 
 /// Trips of purpose `p` a day on `day` per trip on a weekday.
 pub fn day_rate(day: usize, p: usize) -> f32 {
+    let r = TABLE[p].day_rate;
     match day {
         WEEKDAY => 1.0,
-        AVERAGE => WEEK[0] + WEEK[1] * DAY_RATE[0][p] + WEEK[2] * DAY_RATE[1][p],
-        AWAY => AWAY_RATE[p] * DAY_RATE[1][p],
+        AVERAGE => WEEK[0] + WEEK[1] * r[0] + WEEK[2] * r[1],
+        AWAY => TABLE[p].away * r[1],
         OUT if p == LONGER => RUSH_LONGER,
         OUT => 1.0,
         BACK if p == LONGER => RUSH_LONGER,
-        BACK => DAY_RATE[1][p],
-        d => DAY_RATE[d.min(SUNDAY) - 1][p],
+        BACK => r[1],
+        d => r[d.min(SUNDAY) - 1],
+    }
+}
+
+/// T-5958: how far a day's trips of purpose `p` lean towards touristy places: a pair's trips on `day`
+/// are times `1 + tour_tilt x (t_a + t_b)` on top of `day_rate`, each end's touristiness 0-1. The
+/// row's Saturday or Sunday figure (`day_tour`), a Sunday's on an away day; on the average day the
+/// weekend's share of the average's trips, so its daily total is exact; 0 on a weekday and on the
+/// rush days (a weekday's weight is exactly 1; the rush days take only their lean).
+#[inline]
+pub fn tour_tilt(day: usize, p: usize) -> f32 {
+    let (r, t) = (TABLE[p].day_rate, TABLE[p].day_tour);
+    match day {
+        SATURDAY => t[0],
+        SUNDAY | AWAY => t[1],
+        AVERAGE => (WEEK[1] * r[0] * t[0] + WEEK[2] * r[1] * t[1]) / day_rate(AVERAGE, p),
+        _ => 0.,
     }
 }
 
 /// Departures of purpose `p` in period `q` on `day` per weekday trip, from a weekday's share `wd`
-/// and the day tables `tables` (outward or return).
-fn share(day: usize, p: usize, q: usize, wd: f32, tables: &[Shares; 2]) -> f32 {
-    let on = |d: usize| DAY_RATE[d][p] * tables[d][p].map_or(wd, |s| s[q]);
+/// and the purpose's day shares `days` (outward or return).
+fn share(day: usize, p: usize, q: usize, wd: f32, days: DayShares) -> f32 {
+    let r = TABLE[p].day_rate;
+    let on = |d: usize| r[d] * days[d].map_or(wd, |s| s[q]);
     match day {
         WEEKDAY => wd,
         AVERAGE => WEEK[0] * wd + WEEK[1] * on(0) + WEEK[2] * on(1),
-        AWAY => AWAY_RATE[p] * on(1),
+        AWAY => TABLE[p].away * on(1),
         OUT if p == LONGER => RUSH_LONGER * wd,
         OUT => wd,
         // a Sunday's timing
-        BACK if p == LONGER => RUSH_LONGER / DAY_RATE[1][p] * on(1),
+        BACK if p == LONGER => RUSH_LONGER / r[1] * on(1),
         BACK => on(1),
         d => on(d.min(SUNDAY) - 1),
     }
@@ -174,12 +111,12 @@ fn share(day: usize, p: usize, q: usize, wd: f32, tables: &[Shares; 2]) -> f32 {
 /// Outward trips of purpose `p` departing in period `q` on `day`, as a share of a weekday's
 /// outward trips: on a weekday exactly the model's own table.
 pub fn share_out(day: usize, p: usize, q: usize) -> f32 {
-    share(day, p, q, weekday_shares(p, q).0, &DAY_OUT)
+    share(day, p, q, weekday_shares(p, q).0, TABLE[p].day_out)
 }
 
 /// As `share_out` for the trips home.
 pub fn share_ret(day: usize, p: usize, q: usize) -> f32 {
-    share(day, p, q, weekday_shares(p, q).1, &DAY_RET)
+    share(day, p, q, weekday_shares(p, q).1, TABLE[p].day_ret)
 }
 
 /// Riders of purpose `p` in period `q` on `day` per rider on a weekday, both directions
@@ -196,7 +133,8 @@ pub fn load_factor(day: usize, p: usize, q: usize) -> f32 {
 }
 
 /// Every load factor for the main thread: `[day][purpose][period]`, then `day_rate` per day and
-/// purpose (`DAY_KINDS * PURPOSES` more).
+/// purpose (`DAY_KINDS * PURPOSES` more), then per day the longer trips' `lean_sign` and
+/// `tour_tilt` (`2 * DAY_KINDS` more).
 #[wasm_bindgen]
 pub fn day_factors() -> Vec<f32> {
     let mut out = vec![];
@@ -212,23 +150,28 @@ pub fn day_factors() -> Vec<f32> {
             out.push(day_rate(d, p));
         }
     }
+    for d in 0..DAY_KINDS {
+        out.extend([lean_sign(d), tour_tilt(d, LONGER)]);
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::purpose::{everyday, WORK};
     use super::*;
 
     #[test]
     fn day_shares_sum_to_one_and_weekday_is_the_tables() {
         for (k, day) in [SATURDAY, SUNDAY].into_iter().enumerate() {
             for p in 0..PURPOSES {
-                for t in [&DAY_OUT[k][p], &DAY_RET[k][p]].into_iter().flatten() {
+                let row = &TABLE[p];
+                for t in [&row.day_out[k], &row.day_ret[k]].into_iter().flatten() {
                     assert!((t.iter().sum::<f32>() - 1.0).abs() < 1e-5, "day {day} purpose {p}");
                 }
                 let out: f32 = (0..PERIODS).map(|q| share_out(day, p, q)).sum();
                 let wd: f32 = (0..PERIODS).map(|q| share_out(WEEKDAY, p, q)).sum();
-                assert!((out - DAY_RATE[k][p] * wd).abs() < 1e-4, "day {day} purpose {p}");
+                assert!((out - row.day_rate[k] * wd).abs() < 1e-4, "day {day} purpose {p}");
                 // the day's riders over a weekday's are the rate, both directions together
                 let (mut wd, mut dd) = (0.0, 0.0);
                 for q in 0..PERIODS {
@@ -236,7 +179,7 @@ mod tests {
                     wd += o + r;
                     dd += (o + r) * load_factor(day, p, q);
                 }
-                assert!((dd / wd - DAY_RATE[k][p]).abs() < 1e-4, "day {day} purpose {p}");
+                assert!((dd / wd - row.day_rate[k]).abs() < 1e-4, "day {day} purpose {p}");
             }
         }
         for p in 0..PURPOSES {
@@ -244,22 +187,23 @@ mod tests {
                 assert_eq!(load_factor(WEEKDAY, p, q), 1.0);
             }
         }
-        assert_eq!(share_out(WEEKDAY, WORK, 0), TO_WORK[0]);
-        assert_eq!(share_ret(WEEKDAY, everyday(1), 3), RETURN[1][3]);
+        assert_eq!(share_out(WEEKDAY, WORK, 0), TABLE[WORK].out[0]);
+        assert_eq!(share_ret(WEEKDAY, everyday(1), 3), TABLE[everyday(1)].ret[3]);
     }
 
     #[test]
     fn an_away_day_is_a_scaled_sunday() {
         for p in 0..PURPOSES {
-            assert!((day_rate(AWAY, p) - AWAY_RATE[p] * day_rate(SUNDAY, p)).abs() < 1e-6, "purpose {p}");
+            let away = TABLE[p].away;
+            assert!((day_rate(AWAY, p) - away * day_rate(SUNDAY, p)).abs() < 1e-6, "purpose {p}");
             for q in 0..PERIODS {
-                assert!((load_factor(AWAY, p, q) - AWAY_RATE[p] * load_factor(SUNDAY, p, q)).abs() < 1e-5, "purpose {p} period {q}");
+                assert!((load_factor(AWAY, p, q) - away * load_factor(SUNDAY, p, q)).abs() < 1e-5, "purpose {p} period {q}");
             }
         }
-        assert_eq!(AWAY_RATE[everyday(1)], 0.7);
-        assert_eq!(AWAY_RATE[everyday(6)], 1.5);
-        assert_eq!(AWAY_RATE[WORK], 1.0);
-        assert_eq!(AWAY_RATE[LONGER], 1.0);
+        assert_eq!(TABLE[everyday(1)].away, 0.7);
+        assert_eq!(TABLE[everyday(6)].away, 1.5);
+        assert_eq!(TABLE[WORK].away, 1.0);
+        assert_eq!(TABLE[LONGER].away, 1.0);
     }
 
     #[test]
@@ -289,10 +233,37 @@ mod tests {
         assert_eq!((lean_sign(OUT), lean_sign(BACK), lean_sign(WEEKDAY), lean_sign(AVERAGE)), (1., -1., 0., 0.));
     }
 
+    /// T-5958: only the longer trips lean towards touristy places, on weekends and away days; no
+    /// tilt on a weekday or the rush days, and the average day's adds up.
+    #[test]
+    fn weekends_and_away_days_tilt_the_longer_trips_alone() {
+        for p in 0..PURPOSES {
+            for d in [WEEKDAY, OUT, BACK] {
+                assert_eq!(tour_tilt(d, p), 0., "day {d} purpose {p}");
+            }
+            if p != LONGER {
+                assert!((0..DAY_KINDS).all(|d| tour_tilt(d, p) == 0.), "purpose {p}");
+            }
+        }
+        let (r, t) = (TABLE[LONGER].day_rate, TABLE[LONGER].day_tour);
+        assert_eq!(t, [0.5, 0.5]);
+        assert_eq!((tour_tilt(SATURDAY, LONGER), tour_tilt(SUNDAY, LONGER), tour_tilt(AWAY, LONGER)), (t[0], t[1], t[1]));
+        // the average day's tilted trips are the weekend days' over seven
+        let want = (r[0] * t[0] + r[1] * t[1]) / 7.;
+        assert!((tour_tilt(AVERAGE, LONGER) * day_rate(AVERAGE, LONGER) - want).abs() < 1e-6);
+        let f = day_factors();
+        let tail = DAY_KINDS * PURPOSES * (PERIODS + 1);
+        assert_eq!(f.len(), tail + 2 * DAY_KINDS);
+        for d in 0..DAY_KINDS {
+            assert_eq!((f[tail + 2 * d], f[tail + 2 * d + 1]), (lean_sign(d), tour_tilt(d, LONGER)));
+        }
+    }
+
     #[test]
     fn the_average_day_is_five_weekdays_a_saturday_and_a_sunday_over_seven() {
         for p in 0..PURPOSES {
-            assert!((day_rate(AVERAGE, p) - (5.0 + DAY_RATE[0][p] + DAY_RATE[1][p]) / 7.0).abs() < 1e-6, "purpose {p}");
+            let r = TABLE[p].day_rate;
+            assert!((day_rate(AVERAGE, p) - (5.0 + r[0] + r[1]) / 7.0).abs() < 1e-6, "purpose {p}");
             for q in 0..PERIODS {
                 let want = (5.0 + load_factor(SATURDAY, p, q) + load_factor(SUNDAY, p, q)) / 7.0;
                 assert!((load_factor(AVERAGE, p, q) - want).abs() < 1e-5, "purpose {p} period {q}");

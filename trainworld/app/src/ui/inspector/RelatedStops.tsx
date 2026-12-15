@@ -6,13 +6,14 @@
 import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { decodeRelated, type RelatedGroup } from "../../game/relatedLines";
-import { BAR, LINE, ROUND_MAX, TALL_MAX, barOffset, pillHeight, relatedLayout } from "../../game/relatedLayout";
+import { BAR, LINE, ROUND_MAX, TALL_MAX, barOffset, layoutStopS, pillHeight, relatedLayout } from "../../game/relatedLayout";
 import type { LineInput } from "../../game/types";
 import { selection } from "../../game/ui";
 import { t } from "../../i18n";
 import { linesByNum, stationNames, world } from "../../game/world";
 import { useClockQuery } from "../useClockQuery";
 import { tracePhase } from "../../game/freezeTrace";
+import { oneWaySide, oneWayTip } from "./stopOnly";
 
 /** The other lines at a row whose bullets show after its name, in the order they show. */
 export type RowTransfers = (stop: number, drawn: ReadonlySet<number>) => LineInput[];
@@ -41,7 +42,7 @@ export function useTightTimes(ref: RefObject<HTMLElement | null>) {
   }, [ref.current]);
 }
 
-export function RelatedStops({ l, stopS, colour, loop, flip, lRow, after, adder, onAdd, transfers, rows: turnRows }: {
+export function RelatedStops({ l, stopS: routeS, colour, loop, flip, lRow, after, adder, onAdd, transfers, rows: turnRows }: {
   l: LineInput;
   /** T-3040: a turned line is drawn as one row per station: each row's first stop index on the line; the rows' stops
    * stand for every pass of the station, and what the other lines meet on the way back is left out */
@@ -66,6 +67,7 @@ export function RelatedStops({ l, stopS, colour, loop, flip, lRow, after, adder,
   transfers: RowTransfers;
 }) {
   const w = world.value!;
+  const stopS = layoutStopS(routeS, l.stops.length);
   const answer = useClockQuery({ what: "lineRelated", line: l.num }, [l.num, w.version], (d) => ({ line: l.num, groups: decodeRelated(d) }));
   const rowOf = new Map<number, number>();
   turnRows?.forEach((r, k) => r.occ.forEach((j) => rowOf.set(j, k)));
@@ -112,7 +114,8 @@ export function RelatedStops({ l, stopS, colour, loop, flip, lRow, after, adder,
     if (!same) setGeo({ ys, width, pad });
   }));
   const pick = (n: number) => { const o = byNum.get(n); if (o) selection.value = { kind: "line", line: o.id }; };
-  const oneWay = w.lineStats[l.id]?.oneWayAt ?? {}, halfId = `rs-half-${l.num}`;
+  const stats = w.lineStats[l.id], stopOnly = stats?.stopOnly ?? {};
+  const halfId = `rs-half-${l.num}`, halfRightId = `rs-half-r-${l.num}`;
 
   // crossing bars: the bullets after a row's name (all of them, up to TALL_MAX, where more than two
   // stretch the row's mark, T-1786), or the first two lines crossing a side line's row
@@ -143,7 +146,10 @@ export function RelatedStops({ l, stopS, colour, loop, flip, lRow, after, adder,
   return (
     <div class="related" style={{ "--c": colour, "--gw": W + "px", "--spine": lay.spineX + "px", paddingTop: geo.pad[0] + "px", paddingBottom: geo.pad[1] + "px" }}>
       <svg class="related-draw" width={W} height={listH + geo.pad[0] + geo.pad[1]}>
-        <defs><linearGradient id={halfId}><stop offset="50%" stop-color={colour} /><stop offset="50%" stop-color="#fff" /></linearGradient></defs>
+        <defs>
+          <linearGradient id={halfId}><stop offset="50%" stop-color={colour} /><stop offset="50%" stop-color="#fff" /></linearGradient>
+          <linearGradient id={halfRightId} x1="1" x2="0"><stop offset="50%" stop-color={colour} /><stop offset="50%" stop-color="#fff" /></linearGradient>
+        </defs>
         <g transform={`translate(0 ${geo.pad[0]})`}>
         {lay.rows.map((r, i) => bars[i].map((n, k) => (
           <line x1={1} x2={W - 1} y1={r.y + barOffset(k, bars[i].length)} y2={r.y + barOffset(k, bars[i].length)}
@@ -163,9 +169,12 @@ export function RelatedStops({ l, stopS, colour, loop, flip, lRow, after, adder,
         {lay.loopEnds.map((d) => <path d={d} fill="none" stroke={colour} stroke-width={BAR} />)}
         {lay.pills.map((p) => {
           const r = lay.rows[p.row], n = bars[p.row].length, h = pillHeight(n, p.big), w = Math.min(h, 10);
-          // a stop the line serves one way (T-3041, T-3122, T-3332): half filled, as the plain list's dot
-          const one = r.lStop >= 0 && !p.passed && oneWay[l.stops[turnRows ? turnRows[r.lStop]?.i ?? -1 : r.lStop] ?? ""] !== undefined;
-          return <rect class={p.passed ? "pill passed" : "pill"} style={one ? { fill: `url(#${halfId})` } : undefined} x={p.x0 - w / 2 - 1} y={r.y - h / 2 - 1} width={p.x1 - p.x0 + w + 2} height={h + 2} rx={w / 2 + 1} data-tip={p.tip} />;
+          const stopId = r.lStop >= 0 ? l.stops[turnRows ? turnRows[r.lStop]?.i ?? -1 : r.lStop] ?? "" : "";
+          // T-4333: single-column spine dot yields to the split semicircle/arrow control when restricted
+          if (r.lStop >= 0 && !p.passed && p.x0 === p.x1 && !!stopOnly[stopId]) return null;
+          // a stop the line serves one way (T-3041, T-3122, T-3332): half filled on the stopping direction's side
+          const side = r.lStop >= 0 && !p.passed ? oneWaySide(stats, stopId, flip) : null;
+          return <rect class={p.passed ? "pill passed" : "pill"} style={side ? { fill: `url(#${side === "right" ? halfRightId : halfId})` } : undefined} x={p.x0 - w / 2 - 1} y={r.y - h / 2 - 1} width={p.x1 - p.x0 + w + 2} height={h + 2} rx={w / 2 + 1} data-tip={side && stats ? oneWayTip(stats, side) + "\n" + p.tip : p.tip} />;
         })}
         </g>
       </svg>

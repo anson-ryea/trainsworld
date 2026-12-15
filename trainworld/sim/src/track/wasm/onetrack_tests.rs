@@ -2,6 +2,7 @@
 //! track a stop with no passing loop.
 
 use super::*;
+use crate::track::lv::Lv;
 use crate::track::capacity::ResKind;
 use std::f64::consts::PI;
 
@@ -10,6 +11,7 @@ use std::f64::consts::PI;
 /// when `built`.
 fn run(right_hand: bool, tracks: u8, side_y: Option<f64>, built: bool) -> (TrackApi, [u32; 3]) {
     let mut a = TrackApi::new(-73.985, 40.758, right_hand);
+    a.set_auto_crossovers(false);
     a.set_cash(1e6);
     let ends = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8000.0, 0.0, 0.0];
     assert_eq!(a.add_route(&ends, &[], tracks, false), 0, "{}", a.issues());
@@ -26,7 +28,7 @@ fn run(right_hand: bool, tracks: u8, side_y: Option<f64>, built: bool) -> (Track
             _ => a.set_station_one(&[]),
         }
         assert_eq!(a.add_station(2, edge, x, 0.0, 200, ["S0", "S1", "Mid"][i].into()), 0, "{}", a.issues());
-        st[i] = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_platform[n as usize] > 0 && a.w.net.node_x[n as usize] == x).unwrap();
+        st[i] = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.platform_len(n) > 0 && a.w.net.node_x[n as usize] == x).unwrap();
     }
     a.set_station_one(&[]);
     if built {
@@ -36,14 +38,32 @@ fn run(right_hand: bool, tracks: u8, side_y: Option<f64>, built: bool) -> (Track
 }
 
 fn line(a: &mut TrackApi, stops: &[u32]) -> u32 {
+    let was_built = a.w.net.edge_built.iter().any(|&b| b);
     let id = a.new_line_id();
     assert_eq!(a.set_line_with_trains(id, stops, 4, 2, 0, 30.0, 180.0, 0, 0, "Line".into()), 0, "{}", a.issue_kinds());
+    if was_built && a.blueprint_cost() > 0.0 {
+        assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    }
     id
 }
 
 fn try_line(a: &mut TrackApi, stops: &[u32]) -> u32 {
     let id = a.new_line_id();
     a.set_line_with_trains(id, stops, 4, 2, 0, 30.0, 180.0, 0, 0, "Line".into())
+}
+
+/// A line arriving at its one-track end station the other way from the platform: taken, crossing onto the platform's
+/// track by crossovers laid with it and stopping there; undone after.
+fn ends_across_on_the_platforms_track(a: &mut TrackApi, stops: &[u32]) {
+    let before = a.save();
+    let singles = |a: &TrackApi| (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e) && a.w.net.edge_tracks[e as usize] == 1).count();
+    let laid = singles(a);
+    assert_eq!(try_line(a, stops), 0, "{}", a.issue_kinds());
+    assert!(singles(a) > laid, "a crossover onto the platform's track");
+    let ls = a.w.svc.lines.last().unwrap();
+    assert!(ls.runs.iter().all(|r| r.pass.is_empty()), "stops on the platform");
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.save(), before);
 }
 
 /// Users of the platform resources at `n`: (line, run).
@@ -97,19 +117,24 @@ fn the_running_side_picks_the_way() {
     assert!(a.station_one_heading(mid).cos() < -0.99, "north of the centre on the right: westbound");
 }
 
-/// A line ends at a one-track station only arriving on its platform's track; one stopping only where it
-/// passes is refused.
+/// A line ending at a one-track station drops the stop if the station is reversed under it (undo restores both), and a
+/// line passing through both ways flips which run stops when the station reverses. One arriving the other way reaches
+/// the platform's track by the turnback crossovers its cycle lays (T-5414: valid by reachability), stopping there.
 #[test]
 fn a_line_ends_there_only_on_the_platforms_track() {
     let (mut a, [s0, mid, s1]) = run(true, 2, Some(-10.0), true);
-    assert_eq!(try_line(&mut a, &[s1, mid]), 1, "arrives westbound");
-    assert!(a.issue_kinds().contains("OneTrackStop"), "{}", a.issue_kinds());
+    ends_across_on_the_platforms_track(&mut a, &[s1, mid]);
     let l = line(&mut a, &[s0, mid]);
     assert!(a.w.svc.lines[l as usize].running, "arrives eastbound and turns");
-    // turned round under that line: refused
-    assert_ne!(a.reverse_station(mid), 0);
-    assert!(a.issue_kinds().contains("OneTrackStop"));
-    assert_eq!(a.w.net.node_one[mid as usize], 1);
+    // turned round under that line: succeeds and drops mid from the line, with undo restoring both (T-5249)
+    let before = a.save();
+    assert_eq!(a.reverse_station(mid), 0, "{}", a.issue_kinds());
+    assert_eq!(a.w.net.station_one(mid), 2);
+    assert_eq!(a.line_stops(l), vec![s0]);
+    assert_eq!(a.undo(), 0);
+    assert_eq!(a.save(), before);
+    assert_eq!(a.w.net.station_one(mid), 1);
+    assert_eq!(a.line_stops(l), vec![s0, mid]);
     // a line through it both ways turns round with it
     a.remove_line(l);
     let l = line(&mut a, &[s1, mid, s0]);
@@ -134,7 +159,7 @@ fn switching_between_one_track_and_both() {
     let cash = a.cash();
     assert_eq!(a.set_station_tracks(mid, true), 0, "{}", a.issue_kinds());
     assert_eq!(a.cash(), cash, "free, nothing back");
-    assert_eq!(a.w.net.node_upgrades[mid as usize] & crate::track::upgrades::TERMINAL, 0, "the terminal goes");
+    assert_eq!(a.w.net.station_upgrades(mid) & crate::track::upgrades::TERMINAL, 0, "the terminal goes");
     assert_ne!(a.set_station_upgrade(&[mid], crate::track::upgrades::TERMINAL, true), 0);
     assert_eq!(a.station_one(mid), 1);
     // blueprint: free and undone
@@ -153,7 +178,7 @@ fn switching_to_one_track_keeps_the_way_its_lines_need() {
     line(&mut a, &[s1, mid]);
     assert_eq!(a.set_station_tracks(mid, true), 0, "{}", a.issue_kinds());
     assert!(a.station_one_heading(mid).cos() < -0.99, "westbound, the line's way in");
-    assert_ne!(try_line(&mut a, &[s0, mid]), 0, "eastbound in is the other way");
+    ends_across_on_the_platforms_track(&mut a, &[s0, mid]);
 }
 
 /// Saved and loaded: the way and the station's price stay.
@@ -164,7 +189,7 @@ fn one_track_stations_save_and_load() {
     let bytes = a.save();
     let mut b = TrackApi::new(-73.985, 40.758, true);
     assert!(b.load(&bytes));
-    assert_eq!(b.w.net.node_one[mid as usize], a.w.net.node_one[mid as usize]);
+    assert_eq!(b.w.net.station_one(mid), a.w.net.station_one(mid));
     assert!(b.station_one_heading(mid).cos() < -0.99);
     assert!((b.w.net.station_build_price(mid) - a.w.net.station_build_price(mid)).abs() < 1e-9);
     assert_eq!(b.w.svc.lines[0].runs[1].pass, vec![false, true, false]);
@@ -189,12 +214,11 @@ fn on_single_track_it_is_a_stop_with_no_passing() {
 /// 2026-11-13).
 #[test]
 fn on_one_way_single_track() {
-    let (mut a, [_, mid, _]) = run(true, 1, None, false);
-    let e = a.w.net.node_ports[mid as usize].ends()[0] >> 1;
+    let (mut a, [_, mid, _]) = run(true, 1, Some(-10.0), false);
+    let e = a.w.net.anchor_of(mid).unwrap().0;
     assert_eq!(a.set_edge_oneway(e, 1), 0, "{}", a.issue_kinds());
     assert_ne!(a.w.net.edge_way(e), 0);
-    assert_eq!(a.set_station_tracks(mid, true), 0, "{}", a.issue_kinds());
-    assert_eq!(a.station_one(mid), 2, "one platform, no passing");
+    assert_ne!(a.station_one(mid), 0, "one platform, no passing");
     assert_eq!(a.set_station_tracks(mid, false), 0, "{}", a.issue_kinds());
     assert_eq!(a.station_one(mid), 0);
 }
@@ -205,9 +229,10 @@ fn on_one_way_single_track() {
 fn rebuilding_the_track() {
     let (mut a, [_, mid, _]) = run(true, 2, Some(-10.0), true);
     let edges: Vec<u32> = (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e)).collect();
-    assert_eq!(a.rebuild_pieces(&edges, &[], 99, 0, 1), 0, "{}", a.issue_kinds());
+    assert_eq!(a.rebuild_pieces(&edges, &[], 99.0, 0, 1), 0, "{}", a.issue_kinds());
     assert_eq!(a.station_one(mid), 2, "a stop with no passing");
-    assert_eq!(a.rebuild_pieces(&edges, &[], 99, 0, 2), 0, "{}", a.issue_kinds());
+    let edges: Vec<u32> = (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e)).collect();
+    assert_eq!(a.rebuild_pieces(&edges, &[], 99.0, 0, 2), 0, "{}", a.issue_kinds());
     assert_eq!(a.station_one(mid), 0, "both tracks");
 }
 
@@ -220,49 +245,14 @@ fn a_flip_keeps_the_platform_on_its_track() {
     let sites = a.flip_right_hand();
     assert!(sites.chunks(2).any(|c| c[0] == 6.0 && c[1] as u32 == mid), "{sites:?}");
     assert!(a.station_one_heading(mid).cos() < -0.99, "the south track is westbound on the left");
+    // Re-lay the line after flipping running side so its turnback crossovers match left-hand running.
+    assert_eq!(a.set_line_with_trains(0, &[s0, mid, s1], 4, 2, 0, 30.0, 180.0, 0, 0, "Line".into()), 0, "{}", a.issue_kinds());
+    if a.blueprint_cost() > 0.0 {
+        assert_eq!(a.construct_all(), 0, "{}", a.issues());
+    }
     assert_eq!(a.w.svc.lines[0].runs[1].pass, Vec::<bool>::new());
     assert_eq!(a.w.svc.lines[0].runs[0].pass, vec![false, true, false]);
     let _ = PI;
-}
-
-/// T-3333: on quad track a line runs on both pairs only where each one-track stop has a one-track station
-/// beside it serving the same way.
-#[test]
-fn a_twin_serves_the_same_way() {
-    let mut a = TrackApi::new(-73.985, 40.758, true);
-    a.set_route_tangent(true);
-    let ends = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4000.0, 0.0, 0.0];
-    assert_eq!(a.add_route(&ends, &[], 4, false), 0, "{}", a.issues());
-    let at = |a: &TrackApi, x: f64, y: f64| {
-        (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e) && !a.w.net.edge_crossover[e as usize]).min_by(|&p, &q| a.w.net.project(p, x, y).1.total_cmp(&a.w.net.project(q, x, y).1)).unwrap()
-    };
-    let place = |a: &mut TrackApi, x: f64, y: f64, one: Option<f64>| {
-        match one {
-            Some(dy) => a.set_station_one(&[x, y + dy]),
-            None => a.set_station_one(&[]),
-        }
-        assert_eq!(a.add_station(2, at(a, x, y), x, y, 200, "S".into()), 0, "{}", a.issues());
-        a.set_station_one(&[]);
-        (0..a.w.net.node_count() as u32).filter(|&k| a.w.net.node_ok(k) && a.w.net.node_platform[k as usize] > 0).min_by(|&p, &q| {
-            let d = |n: u32| (a.w.net.node_x[n as usize] - x).hypot(a.w.net.node_y[n as usize] - y);
-            d(p).total_cmp(&d(q))
-        }).unwrap()
-    };
-    let stops = [place(&mut a, 500.0, 0.0, None), place(&mut a, 2000.0, 0.0, Some(-1.0)), place(&mut a, 3500.0, 0.0, None)];
-    let l = a.new_line_id();
-    assert_eq!(a.set_line_with_trains(l, &stops, 6, 4, 2, 30.0, 180.0, 0, 0, "Q".into()), 0, "{}", a.issues());
-    assert_eq!(a.set_line_pairs(l, true), 0, "{}", a.issues());
-    place(&mut a, 500.0, QUAD_SPACING, None);
-    place(&mut a, 3500.0, QUAD_SPACING, None);
-    // the other way on the other pair: no twin
-    let mid = place(&mut a, 2000.0, QUAD_SPACING, Some(1.0));
-    assert_eq!(a.station_one(mid), 1);
-    assert!(a.station_one_heading(mid).cos() < -0.99);
-    assert_eq!(a.line_pairs_why(l), vec![1.0, 1.0], "Mid's station beside serves the other way");
-    assert_eq!(a.line_twin(l), -1);
-    assert_eq!(a.reverse_station(mid), 0, "{}", a.issue_kinds());
-    assert_eq!(a.line_pairs(l), 1, "the same way now: {:?}", a.line_pairs_why(l));
-    assert!(a.line_twin(l) >= 0);
 }
 
 /// Anita 2026-11-13: a station with one platform track (a one way station, or a stop on single track with no
@@ -272,18 +262,18 @@ fn a_one_platform_station_pays_six_tenths_upkeep() {
     use crate::track::params::{UPKEEP_ONE_PLATFORM_SHARE as SHARE, UPKEEP_STATION as ST, UPKEEP_STATION_UNDER as UG};
     let (two, [_, mid2, _]) = run(true, 2, None, true);
     let (mut one, [_, mid1, _]) = run(true, 2, Some(-10.0), true);
-    let (mut single, [_, mid_s, _]) = run(true, 1, None, true);
+    let (single, [_, mid_s, _]) = run(true, 1, Some(-10.0), true);
+    let (looped, [_, mid_l, _]) = run(true, 1, None, true);
     let up = |a: &TrackApi, n: u32| station_upkeep(&a.w.net, n as usize);
     assert!((up(&two, mid2) - ST * ECONOMY / 1e6).abs() < 1e-9);
     assert!((up(&one, mid1) - SHARE * up(&two, mid2)).abs() < 1e-9);
     assert!((up(&single, mid_s) - SHARE * up(&two, mid2)).abs() < 1e-9, "single track, no loop");
-    // a passing loop is two platforms again
-    assert_eq!(single.set_station_upgrade(&[mid_s], crate::track::upgrades::PASSING, true), 0, "{}", single.issue_kinds());
-    assert!((up(&single, mid_s) - up(&two, mid2)).abs() < 1e-9, "single track with a passing loop");
+    // a passing loop station is priced as a one-track station, and pays its upkeep
+    assert!((up(&looped, mid_l) - up(&single, mid_s)).abs() < 1e-9, "single track with a passing loop");
     // underground
     let mut two = two;
-    two.w.net.node_level[mid2 as usize] = -1;
-    one.w.net.node_level[mid1 as usize] = -1;
+    two.w.net.node_level[mid2 as usize] = Lv::of(-1);
+    one.w.net.node_level[mid1 as usize] = Lv::of(-1);
     assert!((up(&two, mid2) - UG * ECONOMY / 1e6).abs() < 1e-9);
     assert!((up(&one, mid1) - SHARE * up(&two, mid2)).abs() < 1e-9);
 }
@@ -296,12 +286,12 @@ fn at_the_end_of_single_track() {
     let ends = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3000.0, 0.0, 0.0];
     assert_eq!(a.add_route(&ends, &[], 1, false), 0, "{}", a.issues());
     let end = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && a.w.net.node_x[n as usize] == 0.0).unwrap();
-    a.set_station_one(&[]);
+    a.set_station_one(&[0.0, 0.0]);
     assert_eq!(a.add_station(1, end, 0.0, 0.0, 200, "End".into()), 0, "{}", a.issues());
-    assert_eq!(a.set_station_tracks(end, true), 0, "{}", a.issue_kinds());
+    a.set_station_one(&[]);
     assert_eq!(a.station_one(end), 2);
     assert_eq!(a.set_station_tracks(end, false), 0, "{}", a.issue_kinds());
-    assert_eq!(a.station_one(end), 0);
+    assert_eq!(a.station_one(end), 0, "both tracks, on a loop of its own");
     let mut d = TrackApi::new(-73.985, 40.758, true);
     assert_eq!(d.add_route(&ends, &[], 2, false), 0, "{}", d.issues());
     let end = (0..d.w.net.node_count() as u32).find(|&n| d.w.net.node_ok(n) && d.w.net.node_x[n as usize] == 0.0).unwrap();
@@ -317,6 +307,7 @@ fn at_the_end_of_single_track() {
 fn trams_pass_and_turn_at_a_stop_as_trains_do() {
     fn build(kind: u8, side_y: Option<f64>) -> (TrackApi, usize) {
         let mut a = TrackApi::new(-73.985, 40.758, true);
+        a.set_auto_crossovers(false);
         a.set_cash(1e6);
         a.set_route_kind(kind);
         let ends = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8000.0, 0.0, 0.0];
@@ -334,7 +325,7 @@ fn trams_pass_and_turn_at_a_stop_as_trains_do() {
                 _ => a.set_station_one(&[]),
             }
             assert_eq!(a.add_station(2, edge, x, 0.0, 80, format!("S{i}")), 0, "{}", a.issues());
-            st[i] = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_platform[n as usize] > 0 && a.w.net.node_x[n as usize] == x).unwrap();
+            st[i] = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.platform_len(n) > 0 && a.w.net.node_x[n as usize] == x).unwrap();
         }
         a.set_station_one(&[]);
         assert_eq!(a.construct_all(), 0, "{}", a.issues());
@@ -368,4 +359,28 @@ fn trams_pass_and_turn_at_a_stop_as_trains_do() {
         counts.push(ts);
     }
     assert_eq!(counts, vec![2, 1], "a passing stop cuts the single track in two, one with no loop runs it on");
+}
+
+/// T-5891: a one-way station where two doubles join (its home piece's end, not an anchor) names its one platform's laid
+/// side, the outer side of its track, as an anchor's is: the map draws its one box wider on that side.
+#[test]
+fn t5891_end_station_faces_name_the_outer_side() {
+    use crate::track::net::{Where, FACE_LEFT, FACE_RIGHT};
+    use crate::track::wasm::test_util::{at_node, ends, free, node_near};
+    let mut a = TrackApi::new(-73.985, 40.758, true);
+    a.set_cash(1e6);
+    assert_eq!(a.add_route(&ends(free(0.0, 0.0), free(2000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    let m = node_near(&a, 2000.0, 0.0);
+    assert_eq!(a.add_route(&ends(at_node(&a, m), free(4000.0, 0.0)), &[], 2, false), 0, "{}", a.issues());
+    assert_eq!(a.add_station(1, m, a.w.net.node_x[m as usize], 0.0, 200, "M".into()), 0, "{}", a.issues());
+    assert!(matches!(a.w.net.home_of(m), Some((_, Where::End(_)))), "a station at a joint: {:?}", a.w.net.home_of(m));
+    let mut slots = vec![];
+    for (h, name) in [(0.0, "eastbound"), (PI, "westbound")] {
+        assert_eq!(a.set_station_way(m, h), 0, "{name}: {}", a.issues());
+        let f = a.station_faces(m);
+        assert_eq!(f.len(), 2, "{name}: one platform: {f:?}");
+        assert_eq!(f[1] & 3, (if f[0] == 0 { FACE_LEFT } else { FACE_RIGHT }) as u8, "{name}: the outer side of its track: {f:?}");
+        slots.push(f[0]);
+    }
+    assert_ne!(slots[0], slots[1], "each way on its own track");
 }

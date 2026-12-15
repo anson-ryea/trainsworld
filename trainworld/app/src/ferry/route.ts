@@ -5,6 +5,7 @@
 // allows, and each point given the speed its room and bend allow. Pure: tiles come through a loader, so the
 // worker (`workers/ferryWater.worker.ts`) and the Node check share it.
 
+import { EARTH_R } from "../game/frame";
 import { WATER_ZOOM, type WaterTile } from "./waterTiles";
 
 export type LonLat = [number, number];
@@ -26,6 +27,13 @@ const FADE_M = 300;
 export const DETOUR = 1.3;
 /** a boat keeps at least this off land, m: a channel 10 m wide at least */
 export const HALF_M = 5;
+/** the least a leg squeezes through where `HALF_M` gives no path, or one `SQUEEZE_GAIN` times as long (T-2209):
+ * canals 6 to 10 m wide, whose cells the first rule counts as land. Not 2.5, one fine cell: that takes any water the
+ * raster sees, the rii of Venice too */
+export const SQUEEZE_M = 3;
+/** a leg squeezes only where that saves this share of the path: Amsterdam's grachten save 25 to 40%, the rii of Venice
+ * (3 to 5 m wide, the cells there too narrow to pass) 1% */
+const SQUEEZE_GAIN = 1.15;
 const MIN_CELL_M = 2.5;
 const MAX_CELLS = 1.5e6;
 /** OSM's water stops at many canal bridges (Amsterdam, Venice), some 40 m wide (Torensluis): a gap under a
@@ -94,7 +102,6 @@ export type Refusal = "no-water-path" | "far-from-water" | "on-water" | "too-lon
 
 // ------------------------------------------------------------------ frames and tiles
 
-const R_EARTH = 6371008.8;
 const D2R = Math.PI / 180;
 
 /** A plane round a point, metres east and north. Good for a leg or a line (tens of km). */
@@ -104,16 +111,16 @@ export class Frame {
     this.kx = Math.cos(lat0 * D2R);
   }
   x(lon: number) {
-    return R_EARTH * (lon - this.lon0) * D2R * this.kx;
+    return EARTH_R * (lon - this.lon0) * D2R * this.kx;
   }
   y(lat: number) {
-    return R_EARTH * (lat - this.lat0) * D2R;
+    return EARTH_R * (lat - this.lat0) * D2R;
   }
   lon(x: number) {
-    return this.lon0 + x / (R_EARTH * this.kx) / D2R;
+    return this.lon0 + x / (EARTH_R * this.kx) / D2R;
   }
   lat(y: number) {
-    return this.lat0 + y / R_EARTH / D2R;
+    return this.lat0 + y / EARTH_R / D2R;
   }
 }
 
@@ -134,8 +141,9 @@ const unMercLat = (v: number) => (180 / Math.PI) * Math.atan(Math.sinh(Math.PI *
 const tileX = (lon: number, nt: number) => Math.floor(mercU(lon) * nt);
 const tileY = (lat: number, nt: number) => Math.floor(mercV(lat) * nt);
 
-/** A raster's place: the plane, its south-west corner (m), cell size (m), cells across and up, and the
- * tiles' zoom (`WATER_ZOOM` unless a long leg's coarse plan reads coarser tiles). */
+/** A raster's place: the plane, its south-west corner (m), cell size (m), cells across and up, the
+ * tiles' zoom (`WATER_ZOOM` unless a long leg's coarse plan reads coarser tiles), and whether the leg was
+ * searched squeezing through narrow channels (`SQUEEZE_M`). */
 export interface Box {
   frame: Frame;
   x0: number;
@@ -144,6 +152,7 @@ export interface Box {
   W: number;
   H: number;
   z?: number;
+  narrow?: boolean;
 }
 
 /** A box round a centre point covering `x0..x1`, `y0..y1` in its frame, at the finest cell that keeps it
@@ -178,10 +187,11 @@ export interface Raster extends Box {
 /** the room at a cell, m: its distance to land less the half cell a raster cannot see */
 const roomOf = (r: Raster, i: number) => r.dist[i] - r.cell / 2;
 /** what a cell's centre needs to be sailed through: `HALF_M` to the nearest land cell's centre, so a
- * channel `2 HALF_M` plus a cell wide passes all along, a narrower one only where the cells fall well */
-const needOf = (_r: Raster) => HALF_M;
+ * channel `2 HALF_M` plus a cell wide passes all along, a narrower one only where the cells fall well;
+ * `SQUEEZE_M` on a narrow leg */
+const needOf = (r: Box) => (r.narrow ? SQUEEZE_M : HALF_M);
 /** what the cell under any point needs, the point being up to half a cell's diagonal off its centre */
-const needAnywhere = (r: Box) => HALF_M + 0.71 * r.cell;
+const needAnywhere = (r: Box) => needOf(r) + 0.71 * r.cell;
 
 const INF = 1e20;
 /** at or above this, a transform's value is INF (as Float32 holds it) */
@@ -847,7 +857,7 @@ function pointOpenInTile(tile: WaterTile, p: LonLat, z: number, clearM: number):
   const u = mercU(p[0]) * nt, v = mercV(p[1]) * nt;
   const px = (u - Math.floor(u)) * ext, py = (v - Math.floor(v)) * ext;
   if (!inWater(tile, px, py)) return false;
-  const unitsPerM = (ext * nt) / (2 * Math.PI * R_EARTH * Math.max(0.05, Math.cos(p[1] * D2R)));
+  const unitsPerM = (ext * nt) / (2 * Math.PI * EARTH_R * Math.max(0.05, Math.cos(p[1] * D2R)));
   const c2 = (clearM * unitsPerM) ** 2;
   for (const poly of tile.polys) {
     for (const r of poly) {
@@ -913,7 +923,7 @@ async function straightLeg(load: TileLoad, a: LonLat, b: LonLat, stats: LegStats
       const px0 = (sx0 + a0 * (sx1 - sx0) - sp.tx) * ext, py0 = (sy0 + a0 * (sy1 - sy0) - sp.ty) * ext;
       const px1 = (sx0 + a1 * (sx1 - sx0) - sp.tx) * ext, py1 = (sy0 + a1 * (sy1 - sy0) - sp.ty) * ext;
       const midLat = unMercLat(v0 + ((a0 + a1) / 2) * (v1 - v0));
-      const unitsPerM = (ext * snt) / (2 * Math.PI * R_EARTH * Math.max(0.05, Math.cos(midLat * D2R)));
+      const unitsPerM = (ext * snt) / (2 * Math.PI * EARTH_R * Math.max(0.05, Math.cos(midLat * D2R)));
       if (!tileSegClear(tile, px0, py0, px1, py1, HALF_M * unitsPerM, requireOpen ? CLEAR_M * unitsPerM : 0)) return false;
     }
     return true;
@@ -938,7 +948,7 @@ async function straightLeg(load: TileLoad, a: LonLat, b: LonLat, stats: LegStats
         const px0 = (sx0 + sp.t0 * (sx1 - sx0) - sp.tx) * ext, py0 = (sy0 + sp.t0 * (sy1 - sy0) - sp.ty) * ext;
         const px1 = (sx0 + sp.t1 * (sx1 - sx0) - sp.tx) * ext, py1 = (sy0 + sp.t1 * (sy1 - sy0) - sp.ty) * ext;
         const midLat = unMercLat(caV + ((sp.t0 + sp.t1) / 2) * (cbV - caV));
-        const unitsPerM = (ext * snt) / (2 * Math.PI * R_EARTH * Math.max(0.05, Math.cos(midLat * D2R)));
+        const unitsPerM = (ext * snt) / (2 * Math.PI * EARTH_R * Math.max(0.05, Math.cos(midLat * D2R)));
         if (!tileSegClear(tile, px0, py0, px1, py1, HALF_M * unitsPerM, 0)) return false;
       }
       return true;
@@ -967,12 +977,12 @@ async function straightLeg(load: TileLoad, a: LonLat, b: LonLat, stats: LegStats
   return { ok: true, pieces: [p], m, stats };
 }
 
-/** The box a leg between `a` and `b` is searched in; `wide` for the second try. */
-export function legBox(a: LonLat, b: LonLat, wide = false): Box {
+/** The box a leg between `a` and `b` is searched in: 0 normal, 1 wide, 2 wider third try for peninsulas and fjords (T-3837). */
+export function legBox(a: LonLat, b: LonLat, widen: 0 | 1 | 2 = 0): Box {
   const f = new Frame((a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
   const ax = f.x(a[0]), ay = f.y(a[1]), bx = f.x(b[0]), by = f.y(b[1]);
   const d = Math.hypot(ax - bx, ay - by);
-  const pad = wide ? Math.max(3000, d) : Math.max(800, 0.35 * d);
+  const pad = widen === 2 ? Math.min(MAX_LEG_M, Math.max(15000, 3 * d)) : widen === 1 ? Math.max(3000, d) : Math.max(800, 0.35 * d);
   return boxOf(f, Math.min(ax, bx) - pad, Math.min(ay, by) - pad, Math.max(ax, bx) + pad, Math.max(ay, by) + pad);
 }
 
@@ -981,12 +991,12 @@ function endBox(p: LonLat, [m, cell]: [number, number]): Box {
   return boxOf(new Frame(p[0], p[1]), -m, -m, m, m, cell);
 }
 
-const boxOnly = (r: Raster): Box => ({ frame: r.frame, x0: r.x0, y0: r.y0, cell: r.cell, W: r.W, H: r.H, z: r.z });
+const boxOnly = (r: Raster): Box => ({ frame: r.frame, x0: r.x0, y0: r.y0, cell: r.cell, W: r.W, H: r.H, z: r.z, narrow: r.narrow });
 
 /** The route of one leg between two points on water (berths, or waypoints). Legs over `MAX_LEG_M` succeed
  * when a straight open-sea path stays in water (T-4808); shorter legs take the straight open-sea fast path
  * when completely in open water (`CLEAR_M` off land), else are searched on one raster where the leg's box
- * allows a fine cell, or coarse with fine ends. Tried in the leg's box, then in a wider one. */
+ * allows a fine cell, or coarse with fine ends. Tried in three progressively wider boxes (`legBox`). */
 export async function routeLeg(load: TileLoad, a: LonLat, b: LonLat): Promise<LegRoute> {
   const distM = metres(a, b);
   const t0 = performance.now();
@@ -1011,8 +1021,8 @@ export async function routeLeg(load: TileLoad, a: LonLat, b: LonLat): Promise<Le
     }
   }
   let last: LegRoute = { ok: false, reason: "no-water-path", stats };
-  for (const wide of [false, true]) {
-    const box = legBox(a, b, wide);
+  for (const widen of [0, 1, 2] as const) {
+    const box = legBox(a, b, widen);
     let out: LegRoute;
     if (box.cell <= FINE_CELL_M) {
       const tiles = tilesOf(box);
@@ -1030,7 +1040,11 @@ export async function routeLeg(load: TileLoad, a: LonLat, b: LonLat): Promise<Le
       }
     }
     stats.ms = performance.now() - t0 - fetchMs;
-    if (out.ok || out.reason !== "no-water-path") return out;
+    if (out.ok || out.reason === "tiles") return out;
+    if (out.reason === "too-long") {
+      if (widen === 0) return out;
+      break;
+    }
     last = out;
   }
   return last;
@@ -1042,8 +1056,8 @@ function pieceM(p: Piece): number {
   return m;
 }
 
-function passOf(r: Raster): Uint8Array {
-  const N = r.W * r.H, need = needOf(r), pass = new Uint8Array(N);
+function passOf(r: Raster, need = needOf(r)): Uint8Array {
+  const N = r.W * r.H, pass = new Uint8Array(N);
   for (let i = 0; i < N; i++) pass[i] = r.water[i] && r.dist[i] >= need ? 1 : 0;
   return pass;
 }
@@ -1067,14 +1081,15 @@ function penalty(r: Raster, pass: Uint8Array, ends: [number, number][]): { base:
 }
 
 /** The plain shortest path, then the penalised one eased off while it is over `DETOUR` times as long. */
-function bestPath(r: Raster, pass: Uint8Array, pen: { base: Float32Array; pen: Float32Array }, starts: number[], g0: number[], goal: Uint8Array, hx: number, hy: number, goalCost: Float32Array | null, st: LegStats, record: boolean): Search | null {
-  const N = r.W * r.H;
-  const buf = { g: new Float64Array(N), from: new Int32Array(N), closed: new Uint8Array(N) };
-  const plain = astar(r, pass, pen, 0, starts, g0, goal, hx, hy, goalCost, buf);
-  st.searches++;
-  if (!plain) return null;
-  st.expanded += plain.expanded;
-  if (record) st.plainM += plain.m;
+function bestPath(r: Raster, pass: Uint8Array, pen: { base: Float32Array; pen: Float32Array }, starts: number[], g0: number[], goal: Uint8Array, hx: number, hy: number, goalCost: Float32Array | null, st: LegStats, record: boolean, buf: Buf, plain0: Search | null = null): Search | null {
+  let plain = plain0;
+  if (!plain) {
+    plain = astar(r, pass, pen, 0, starts, g0, goal, hx, hy, goalCost, buf);
+    st.searches++;
+    if (!plain) return null;
+    st.expanded += plain.expanded;
+    if (record) st.plainM += plain.m;
+  }
   for (const k of [PENALTY_K, PENALTY_K / 3, PENALTY_K / 10]) {
     const p = astar(r, pass, pen, k, starts, g0, goal, hx, hy, goalCost, buf)!;
     st.searches++;
@@ -1114,23 +1129,67 @@ function piece(r: Raster, cells: number[], a: LonLat, b: LonLat): Piece {
   return { ll, box: boxOnly(r), raster: r };
 }
 
-/** A leg on one raster from point to point, or null when the waters do not meet in it. */
+const newBuf = (r: Raster): Buf => {
+  const N = r.W * r.H;
+  return { g: new Float64Array(N), from: new Int32Array(N), closed: new Uint8Array(N) };
+};
+
+/** One way to sail a raster between two points: the cells that pass, the nearest to each end, their costs and
+ * the plain shortest path. */
+interface Sail {
+  pass: Uint8Array;
+  s: number;
+  t: number;
+  /** the end cells' centres, in cells */
+  sc: number;
+  sr: number;
+  tc: number;
+  tr: number;
+  pen: { base: Float32Array; pen: Float32Array };
+  goal: Uint8Array;
+  plain: Search;
+}
+
+/** The sailing of a raster at `need` m off land (`passOf`), or null where the ends' waters do not meet. */
+function sailIn(r: Raster, need: number, ax: number, ay: number, bx: number, by: number, buf: Buf, st: LegStats): Sail | null {
+  const { W } = r;
+  const pass = passOf(r, need);
+  const s = nearestPass(r, pass, ax, ay, BERTH_REACH_M), t = nearestPass(r, pass, bx, by, BERTH_REACH_M);
+  if (s < 0 || t < 0 || !reach(r, pass, s)[t]) return null;
+  const sc = (s % W) + 0.5, sr = ((s / W) | 0) + 0.5, tc = (t % W) + 0.5, tr = ((t / W) | 0) + 0.5;
+  const pen = penalty(r, pass, [[sc, sr], [tc, tr]]);
+  const goal = new Uint8Array(W * r.H);
+  goal[t] = 1;
+  const plain = astar(r, pass, pen, 0, [s], [0], goal, tc, tr, null, buf)!;
+  st.searches++;
+  st.expanded += plain.expanded;
+  return { pass, s, t, sc, sr, tc, tr, pen, goal, plain };
+}
+
+/** A leg on one raster from point to point, or null when the waters do not meet in it. Boats keep `HALF_M` off
+ * land; where that leaves no path, or one `SQUEEZE_GAIN` times as long as the path through channels down to
+ * `SQUEEZE_M` (the grachten of Amsterdam, T-2209), the leg is searched squeezing through them. */
 function routeIn(r: Raster, a: LonLat, b: LonLat, st: LegStats, record: boolean): Piece | null {
   const t0 = performance.now();
-  const { W, frame: f } = r;
-  const pass = passOf(r);
+  const { frame: f } = r;
   const ax = f.x(a[0]), ay = f.y(a[1]), bx = f.x(b[0]), by = f.y(b[1]);
   const done = (p: Piece | null) => {
     st.search += performance.now() - t0;
     return p;
   };
-  const s = nearestPass(r, pass, ax, ay, BERTH_REACH_M), t = nearestPass(r, pass, bx, by, BERTH_REACH_M);
-  if (s < 0 || t < 0 || !reach(r, pass, s)[t]) return done(null);
-  const sc = (s % W) + 0.5, sr = ((s / W) | 0) + 0.5, tc = (t % W) + 0.5, tr = ((t / W) | 0) + 0.5;
-  const pen = penalty(r, pass, [[sc, sr], [tc, tr]]);
-  const goal = new Uint8Array(W * r.H);
-  goal[t] = 1;
-  const best = bestPath(r, pass, pen, [s], [0], goal, tc, tr, null, st, record)!;
+  const buf = newBuf(r);
+  let sail = sailIn(r, HALF_M, ax, ay, bx, by, buf, st);
+  // no path can beat the straight line, so a plain path within `SQUEEZE_GAIN` of it leaves nothing to squeeze for
+  if (!sail || sail.plain.m > SQUEEZE_GAIN * Math.hypot(ax - bx, ay - by)) {
+    const narrow = sailIn(r, SQUEEZE_M, ax, ay, bx, by, buf, st);
+    if (narrow && (!sail || sail.plain.m > SQUEEZE_GAIN * narrow.plain.m)) {
+      r.narrow = true;
+      sail = narrow;
+    }
+  }
+  if (!sail) return done(null);
+  if (record) st.plainM += sail.plain.m;
+  const best = bestPath(r, sail.pass, sail.pen, [sail.s], [0], sail.goal, sail.tc, sail.tr, null, st, record, buf, sail.plain)!;
   return done(piece(r, best.cells, a, b));
 }
 
@@ -1159,7 +1218,8 @@ async function twoLevel(load: TileLoad, a: LonLat, b: LonLat, box0: Box, st: Leg
     const r = buildRaster(get, fbox);
     addRaster(st, r, t.length);
     const t0 = performance.now();
-    const pass = passOf(r);
+    // where a fine search may squeeze (`routeIn`), the coarse path may be handed over
+    const pass = passOf(r, SQUEEZE_M);
     const s = nearestPass(r, pass, r.frame.x(p[0]), r.frame.y(p[1]), BERTH_REACH_M);
     if (s < 0) {
       st.search += performance.now() - t0;
@@ -1212,7 +1272,7 @@ async function twoLevel(load: TileLoad, a: LonLat, b: LonLat, box0: Box, st: Leg
     return { ok: false, reason: "no-water-path", stats: st };
   }
   const pen = penalty(R, pass, [[ax, ay], [bx, by]]);
-  const path = bestPath(R, pass, pen, starts, g0, goal, bx, by, goalCost, st, true);
+  const path = bestPath(R, pass, pen, starts, g0, goal, bx, by, goalCost, st, true, newBuf(R));
   st.search += performance.now() - t0;
   if (!path) return { ok: false, reason: "no-water-path", stats: st };
   // hand over to the fine searches at the last point of the path still in each end's reach

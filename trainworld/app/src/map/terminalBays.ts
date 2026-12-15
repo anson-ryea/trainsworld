@@ -7,8 +7,8 @@
 // window draws the same; the renderer moves the train across to it (`TRAIN_VS`), and the train guard
 // holds one whose place is still taken.
 import type { ClockEdge, ClockLine, ClockNode } from "../workers/protocol";
-import { hasUpgrade, UPGRADE } from "../game/upgrades";
 import { META_PER_LINE, PROFILES_PER_LINE, profileLine, profileRun } from "./profiles";
+import { ROW, type RunRows } from "./runRows";
 
 /** Length of a turn-back crossover's diagonal, m (T-658d). */
 export const TURNBACK_M = 50;
@@ -20,7 +20,7 @@ export const SINGLE_SPLIT_LEAD_M = 60;
  * at station `node`: two-way, no crossover, not joining one track of a double there, and no one-track
  * station, where trains cannot pass (T-3332). A tram stop splits too, its trams meeting there (T-3540, T-3563). */
 export function splitsAt(e: ClockEdge, end: 0 | 1, node: ClockNode | undefined): boolean {
-  return !!node && node.platform > 0 && !node.one && e.tracks === 1 && !e.oneWay && !e.crossover && ((end ? e.join >> 2 : e.join) & 3) === 0;
+  return !!node && node.platform > 0 && !node.one && e.tracks === 1 && !e.oneWay && ((end ? e.join >> 2 : e.join) & 3) === 0;
 }
 
 /** One end's split along a single-track edge: two tracks for `p` m from that end (`a` true: the a
@@ -64,7 +64,7 @@ export interface SplitState { res: SplitEnds; by: Map<number, StationSplit>; edg
 
 function stationSplit(s: ClockNode, at: (node: number) => readonly ClockEdge[], stationOf: (id: number) => ClockNode | undefined): StationSplit {
   const out: StationSplit = { items: [], split: false, full: [], nodes: [s.id], edges: [] };
-  const plainSingle = (e: ClockEdge) => e.tracks === 1 && !e.oneWay && !e.crossover;
+  const plainSingle = (e: ClockEdge) => e.tracks === 1 && !e.oneWay;
   const joinedAt = (e: ClockEdge, node: number) => ((e.a === node ? e.join : e.join >> 2) & 3) !== 0;
   const here = at(s.id);
   for (const e of here) out.edges.push(e.id);
@@ -92,7 +92,7 @@ function stationSplit(s: ClockNode, at: (node: number) => readonly ClockEdge[], 
         cur = ne;
         continue;
       }
-      if (ne && ne.tracks === 2 && !joinedAt(cur, far)) {
+      if (ne && ne.tracks >= 2 && !joinedAt(cur, far)) {
         all = true;
         out.full.push(far);
         break;
@@ -196,6 +196,8 @@ export function patchSplits(prev: SplitState, redo: Iterable<number>, rowOf: (id
 /** Places at a line's end: the arriving train's own track, or the other track (it crosses the
  * scissors on the way in). */
 export const BAY_OWN = 0, BAY_OTHER = 1;
+/** T-4816: negative bay code marking an end where trains carry on forward into the other run (not a bay, ignored by `acrossAt` and the guard). */
+export const BAY_RUNS_ON = -2;
 /** A trip's place distance (the 2nd and 4th number of its `BAY_STRIDE`) at a through station is
  * written as `-p - 1`, so below 0 marks an end the track runs on past, where the train stands with
  * its middle at the stop and may be drawn that far over the line's end (T-3053). */
@@ -227,11 +229,22 @@ export interface TerminalEnd {
   p: number;
   /** the track runs on past the stop, which stands mid-platform */
   thru: boolean;
-  /** a train turning on a through platform with no terminal leaves over the crossover behind it */
+  /** The departing row starts on the other track from the arriving row's last track. */
   cross: boolean;
   /** T-3202: a station on single track that splits (`splitsAt`), its two places the two tracks: each
    * arriving train takes the one free longest, so the one it meets there is on the other */
   single?: boolean;
+  /** T-4816: trains carry on forward into the other run here (no bay; the train shader continues past the end along the other run's row) */
+  runsOn?: boolean;
+}
+
+function changesTrack(rows: RunRows | undefined, run: 0 | 1): boolean {
+  if (!rows?.own.length) return false;
+  const { own, back, mirror } = rows;
+  if (mirror) return own[(run ? 0 : own.length - ROW) + 6] >= 0;
+  if (!back.length) return false;
+  const arrival = run ? back : own, departure = run ? own : back, last = arrival.length - ROW;
+  return arrival[last] !== departure[0] || arrival[last + 1] !== departure[1];
 }
 
 /** T-4291: the rows `terminalEnds` reads, by id (the clock worker's kept ones), in place of going over every edge and node:
@@ -261,31 +274,35 @@ export function terminalEnds(edges: readonly ClockEdge[], nodes: readonly ClockN
   }
   const groups = new Map<string, number>();
   const out = new Map<number, [TerminalEnd | null, TerminalEnd | null]>();
-  for (const l of lines) {
+  const addLine = (l: Pick<ClockLine, "id" | "ok" | "stops" | "path" | "runRows"> & { bus?: ClockLine["bus"] }) => {
     const last = l.stops.length - 1;
-    if (!l.ok || last < 1 || !l.path.length || l.stops[0] === l.stops[last]) continue;
+    if (!l.ok || last < 1 || !l.path.length || l.stops[0] === l.stops[last]) return;
     const at = (run: 0 | 1): TerminalEnd | null => {
+      // (T-4811: where the trains carry on round into the other run, none stands in a bay;
+      // T-4816: still mark the end so the train shader continues the consist along the other run's row)
+      if (l.runRows?.runsOn[run]) return { group: -1, kind: 0, p: 1e6, thru: true, cross: false, runsOn: true };
       const node = nodeOf.get(run === 0 ? l.stops[last] : l.stops[0]);
       const entry = run === 0 ? l.path[l.path.length - 1] : l.path[0];
       const edge = edgeOf.get(entry >> 1);
       if (!node || !node.platform || !edge) return null;
       const dead = endCount.get(node.id) === 1;
-      if (edge.tracks !== 2 && (l.bus || !splitsAt(edge, edge.a === node.id ? 0 : 1, node))) return dead ? null : { group: -1, kind: 0, p: node.platform / 2, thru: true, cross: false };
+      if (edge.tracks < 2 && (l.bus || !splitsAt(edge, edge.a === node.id ? 0 : 1, node))) return dead ? null : { group: -1, kind: 0, p: node.platform / 2, thru: true, cross: false };
       const key = `${node.id}|${edge.id}`;
       let group = groups.get(key);
       if (group === undefined) groups.set(key, (group = groups.size));
       // (the crossover past where the split joins the single track, so a train for the other side
       // eases straight across to it)
-      if (edge.tracks === 1) return { group, kind: 1, p: (dead ? node.platform : node.platform / 2) + SINGLE_SPLIT_LEAD_M, thru: !dead, cross: false, single: true };
-      const terminal = hasUpgrade(node.upgrades, UPGRADE.terminal);
-      // (both platforms of a dead end only with a terminal, as the sim's `dead_end_places`)
-      if (dead) return { group, kind: terminal ? 1 : 3, p: node.platform, thru: false, cross: false };
-      if (terminal) return { group, kind: 1, p: node.platform / 2, thru: true, cross: false };
-      return { group, kind: 0, p: node.platform / 2, thru: true, cross: true };
+      if (edge.tracks === 1) return { group, kind: 1, p: (dead ? node.platform : node.platform / 2) + SINGLE_SPLIT_LEAD_M, thru: !dead, cross: true, single: true };
+      const cross = changesTrack(l.runRows, run), terminal = !!l.runRows?.spreads[run];
+      // (both platforms of a dead end only where the turn spreads, as the sim's `capacity::turn_spreads`)
+      if (dead) return { group, kind: terminal ? 1 : 3, p: node.platform, thru: false, cross };
+      if (terminal) return { group, kind: 1, p: node.platform / 2, thru: true, cross };
+      return { group, kind: 0, p: node.platform / 2, thru: true, cross };
     };
     const ends: [TerminalEnd | null, TerminalEnd | null] = [at(0), at(1)];
     if (ends[0] || ends[1]) out.set(l.id, ends);
-  }
+  };
+  for (const l of lines) addLine(l);
   return out;
 }
 
@@ -295,33 +312,43 @@ export function terminalEnds(edges: readonly ClockEdge[], nodes: readonly ClockN
  * `m` metres along its run (holds on the way included). `meta` is `TrackApi.profile_meta`,
  * `phases(line)` `TrackApi.line_phases`.
  */
-export function profileTimes(meta: Float32Array, lines: Iterable<number>, phases: (line: number) => Float32Array): Map<number, ProfileTimes> {
-  const out = new Map<number, ProfileTimes>();
-  for (const l of lines) {
-    const ph = phases(l), base = meta[l * META_PER_LINE];
-    for (let p = l * PROFILES_PER_LINE; p < (l + 1) * PROFILES_PER_LINE; p++) {
-      const first = meta[p * 4] - base, count = meta[p * 4 + 1];
-      if (!count || (first + count) * 4 > ph.length) continue;
-      const k = (first + count - 1) * 4, a = ph[k + 3];
-      const arrive = a < 0 ? ph[k] + ph[k + 2] / -a : ph[k];
-      const at = (m: number) => {
-        // the phase (t, s, v, a) in which it passes m
-        for (let j = first; j < first + count; j++) {
-          const t = ph[j * 4], s = ph[j * 4 + 1], v = ph[j * 4 + 2], acc = ph[j * 4 + 3];
-          const end = j + 1 < first + count ? ph[(j + 1) * 4 + 1] : Infinity;
-          if (end < m || (v === 0 && acc === 0)) continue;
-          const d = m - s;
-          if (d <= 0) return t;
-          if (Math.abs(acc) < 1e-9) return t + d / v;
-          const disc = v * v + 2 * acc * d;
-          return disc < 0 ? t : t + (-v + Math.sqrt(disc)) / acc;
-        }
-        return arrive;
-      };
-      out.set(p, { arrive, at });
-    }
-  }
-  return out;
+export function profileTimes(meta: Float32Array, lines: Iterable<number>, phases: (line: number) => Float32Array): { get(profile: number): ProfileTimes | undefined } {
+  // (T-4456: worked out for a profile when asked for: a send's places read the profiles of the lines whose trips it
+  // redoes, a handful, not the 242 lines' with their closures)
+  const wanted = new Set(lines), made = new Map<number, ProfileTimes | null>(), tables = new Map<number, Float32Array>();
+  const make = (p: number): ProfileTimes | null => {
+    const l = Math.floor(p / PROFILES_PER_LINE);
+    if (!wanted.has(l)) return null;
+    let ph = tables.get(l);
+    if (!ph) tables.set(l, (ph = phases(l)));
+    const base = meta[l * META_PER_LINE];
+    const first = meta[p * 4] - base, count = meta[p * 4 + 1];
+    if (!count || (first + count) * 4 > ph.length) return null;
+    const k = (first + count - 1) * 4, a = ph[k + 3];
+    const arrive = a < 0 ? ph[k] + ph[k + 2] / -a : ph[k];
+    const at = (m: number) => {
+      // the phase (t, s, v, a) in which it passes m
+      for (let j = first; j < first + count; j++) {
+        const t = ph[j * 4], s = ph[j * 4 + 1], v = ph[j * 4 + 2], acc = ph[j * 4 + 3];
+        const end = j + 1 < first + count ? ph[(j + 1) * 4 + 1] : Infinity;
+        if (end < m || (v === 0 && acc === 0)) continue;
+        const d = m - s;
+        if (d <= 0) return t;
+        if (Math.abs(acc) < 1e-9) return t + d / v;
+        const disc = v * v + 2 * acc * d;
+        return disc < 0 ? t : t + (-v + Math.sqrt(disc)) / acc;
+      }
+      return arrive;
+    };
+    return { arrive, at };
+  };
+  return {
+    get(p) {
+      let x = made.get(p);
+      if (x === undefined) made.set(p, (x = make(p)));
+      return x ?? undefined;
+    },
+  };
 }
 
 /** `profileTimes` of one profile. */
@@ -386,19 +413,27 @@ export function assignBays(cur: Float32Array, epoch: number, prev: Float32Array 
   }
   for (const t of trips) {
     const line = profileLine(t.profile), run = profileRun(t.profile);
-    const end = ends.get(line)![run];
+    const pair = ends.get(line)!;
+    const prevEnd = pair[1 - run];
+    if (t.i >= 0 && prevEnd?.runsOn) {
+      out[t.i * BAY_STRIDE] = BAY_RUNS_ON;
+      out[t.i * BAY_STRIDE + 1] = -prevEnd.p - 1;
+    }
+    const end = pair[run];
     if (!end) continue;
     const code = endCode.get(t);
     const pEnc = end.thru ? -end.p - 1 : end.p;
     if (t.i >= 0) {
-      if (code !== undefined) out[t.i * BAY_STRIDE + 2] = code + 4 * (end.group + 1);
+      if (end.runsOn) out[t.i * BAY_STRIDE + 2] = BAY_RUNS_ON;
+      else if (code !== undefined) out[t.i * BAY_STRIDE + 2] = code + 4 * (end.group + 1);
       out[t.i * BAY_STRIDE + 3] = pEnc;
     }
-    // its train's next trip leaves from where it stood: the arriving track is that trip's other one
+    // The bay is relative to each row's own track.
+    if (end.runsOn) continue;
     const nt = nextOf(t);
     if (!nt || nt.i < 0) continue;
     out[nt.i * BAY_STRIDE + 1] = pEnc;
-    const start = code === undefined ? (end.cross ? BAY_OTHER : -1) : code === BAY_OWN ? BAY_OTHER : BAY_OWN;
+    const start = end.cross ? (code === BAY_OTHER ? BAY_OWN : BAY_OTHER) : (code ?? -1);
     if (start < 0) continue;
     // (the group goes with it: the guard keeps the platform it leaves from taken until it is clear)
     out[nt.i * BAY_STRIDE] = start + (code !== undefined ? 4 * (end.group + 1) : 0);

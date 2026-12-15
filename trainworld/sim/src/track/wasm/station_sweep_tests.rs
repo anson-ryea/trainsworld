@@ -8,19 +8,16 @@
 //! refusals over plain joints.
 //!   cargo test --manifest-path sim/Cargo.toml --release station_sweep -- --ignored --nocapture
 use super::*;
+use crate::track::wasm::test_util::{live, meets_of};
 use std::collections::BTreeMap;
 
 const PLATFORM: u16 = 200;
-
-fn live(a: &TrackApi) -> Vec<u32> {
-    (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e)).collect()
-}
 
 /// What a joint between `cur` and the next piece at `node` is, for a platform reaching over it.
 fn joint_kind(a: &TrackApi, node: u32, cur: u32) -> (&'static str, Option<(u32, u32)>) {
     let net = &a.w.net;
     let p = net.node_ports[node as usize];
-    if net.node_platform[node as usize] > 0 {
+    if net.platform_len(node) > 0 {
         return ("station", None);
     }
     if p.n <= 1 {
@@ -35,8 +32,8 @@ fn joint_kind(a: &TrackApi, node: u32, cur: u32) -> (&'static str, Option<(u32, 
     if d.built != od.built {
         return ("built|blueprint", next);
     }
-    if d.off != od.off || d.crossover || od.crossover {
-        return ("off|on or crossover", next);
+    if d.off != od.off {
+        return ("off|on", next);
     }
     if d.tracks != od.tracks {
         return ("track count", next);
@@ -109,7 +106,7 @@ fn along(a: &TrackApi, e: u32, s: f64, d: f64) -> Option<(u32, f64)> {
         let over = if t < 0.0 { -t } else { t - len };
         let node = net.end_node(cur, which);
         let p = net.node_ports[node as usize];
-        if p.n != 2 || net.node_platform[node as usize] > 0 {
+        if p.n != 2 || net.platform_len(node) > 0 {
             return None;
         }
         let (o, ow) = p.ends().iter().map(|&c| (c >> 1, c & 1)).find(|&(o, _)| o != cur)?;
@@ -143,7 +140,7 @@ pub(super) fn sweep(a: &mut TrackApi, step: f64) -> Sweep {
     let mut out = Sweep::default();
     let reach = PLATFORM as f64 / 2.0 + 2.0;
     for e in live(a) {
-        if !a.w.net.edge_ok(e) || a.w.net.edge_crossover[e as usize] {
+        if !a.w.net.edge_ok(e) {
             continue;
         }
         let len = a.w.net.edge_len[e as usize];
@@ -161,13 +158,15 @@ pub(super) fn sweep(a: &mut TrackApi, step: f64) -> Sweep {
             let mut joints = joints_under(a, e, s, reach);
             joints.sort();
             joints.dedup();
-            let key = format!("{} | {}", why.replace('\n', "+"), joints.join(","));
+            // (a room refusal by what it meets, without its figures)
+            let kinds: Vec<String> = why.split('\n').map(|k| if k.starts_with("PlatformRoom:") { k.split(':').take(2).collect::<Vec<_>>().join(":") } else { k.to_string() }).collect();
+            let key = format!("{} | {}", kinds.join("+"), joints.join(","));
             *out.raw.entry(key.clone()).or_default() += 1;
-            // the nearest spot within half a platform and 2 m that fits, for a refusal only for room
-            // (the station tool's `onlyRoomIssues`)
-            const ROOM: [&str; 5] = ["PlatformTooLong", "PlatformStation", "PlatformJunction", "PlatformJoint", "SplitPoint"];
+            // the nearest spot within half a platform and 2 m that fits, for a refusal only for room: how many
+            // refusals a slide would rescue (the station tool slid this way until T-5793; it now refuses, R43)
+            const ROOM: [&str; 2] = ["PlatformRoom", "SplitPoint"];
             let mut slid = false;
-            let mut d = if why.split('\n').all(|k| ROOM.contains(&k)) { 2.0 } else { f64::INFINITY };
+            let mut d = if why.split('\n').all(|k| ROOM.contains(&k.split(':').next().unwrap_or(k))) { 2.0 } else { f64::INFINITY };
             while d <= reach && !slid {
                 for sign in [1.0, -1.0] {
                     if let Some((e2, s2)) = along(a, e, s, sign * d) {
@@ -219,11 +218,11 @@ fn kinked(y: f64) -> (TrackApi, [u32; 2]) {
     a.set_cash(1e9);
     let n = [a.new_node_id(), a.new_node_id(), a.new_node_id()];
     for (k, x) in [0.0, 1000.0, 2000.0].into_iter().enumerate() {
-        assert_eq!(a.set_node(n[k], x, if k == 2 { y } else { 0.0 }, 0, false), 0);
+        assert_eq!(a.set_node(n[k], x, if k == 2 { y } else { 0.0 }, 0.0, false), 0);
     }
     let e = [a.new_edge_id(), a.new_edge_id()];
     for k in 0..2 {
-        let op = Op::Edge { id: e[k], data: Some(EdgeData { a: n[k], b: n[k + 1], tracks: 2, pis: vec![], built: false, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }) };
+        let op = Op::Edge { id: e[k], data: Some(EdgeData { a: n[k], b: n[k + 1], tracks: Tracks::new(2), pis: vec![], built: false, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) };
         let r = a.w.apply(op);
         assert!(r.is_ok(), "y {y}: {:?}", r.err());
     }
@@ -232,11 +231,10 @@ fn kinked(y: f64) -> (TrackApi, [u32; 2]) {
     (a, e)
 }
 
-/// T-1964: a platform over a joint where two pieces meet at a slight angle (as drawing and
-/// splitting leave them, within the heading tolerance) joins them, as it does on the straight.
+/// T-1964 / T-5773 (R41): a platform over a joint where two pieces meet at a slight angle (within the heading
+/// tolerance) runs across the joint while keeping both pieces separate, so the track does not move.
 #[test]
-fn a_platform_over_a_slightly_bent_joint_joins_the_pieces() {
-    // 0.3, 0.75 and 1.45 m off the straight from (0, 0) to the far end: the last kept as a corner
+fn a_platform_over_a_slightly_bent_joint_runs_across_it() {
     for y in [0.6, 1.5, 2.9] {
         for x in [960.0, 1000.0, 1040.0] {
             let (mut a, e) = kinked(y);
@@ -244,33 +242,126 @@ fn a_platform_over_a_slightly_bent_joint_joins_the_pieces() {
             let on = if s < a.w.net.edge_len[e[0] as usize] - 1.0 { e[0] } else { e[1] };
             let got = a.add_station(2, on, x, 0.0, 200, "P".into());
             assert_eq!(got, 0, "y {y} at {x}: {}", a.issues());
-            assert_eq!(live(&a).len(), 2, "y {y} at {x}: one piece each side of the station");
-            // the track moved by no more than the joint was off the straight
+            assert_eq!(live(&a).len(), 2, "y {y} at {x}: R41 keeps both pieces separate under the platform");
+            // the track does not move at all
             for k in 0..=20 {
                 let px = 100.0 * k as f64;
                 let want = if px <= 1000.0 { 0.0 } else { y * (px - 1000.0) / 1000.0 };
                 let off = live(&a).iter().map(|&e| a.w.net.project(e, px, want).1).fold(f64::INFINITY, f64::min);
-                assert!(off < 1.0, "y {y} at {x}: track {off:.2} m off at x {px}");
+                assert!(off < 0.01, "y {y} at {x}: track {off:.2} m off at x {px}");
             }
         }
     }
 }
 
-/// T-1964: a station within 5 m of a joint that stays (built beside blueprint) goes on the joint.
+/// T-5787: a station clicked near a joint of unlike pieces (high-speed beside regular) stays refused, never jumping onto the joint.
 #[test]
-fn a_station_by_a_joint_of_unlike_pieces_goes_on_it() {
+fn a_station_by_a_joint_of_unlike_pieces_does_not_jump_onto_it() {
     let (mut a, e) = kinked(0.0);
-    assert_eq!(a.construct(&[e[0]], &[]), 0, "{}", a.issues());
-    let joint = a.w.net.edge_b[e[0] as usize];
-    for x in [996.0, 1003.0] {
+    assert_eq!(a.set_edges_kind(&[e[0]], 2), 0, "{}", a.issues());
+    for x in [996.0, 999.0, 1001.0, 1003.0, 1030.0] {
         let on = if x < 1000.0 { e[0] } else { e[1] };
-        assert_eq!(a.add_station(2, on, x, 0.0, 200, "P".into()), 0, "at {x}: {}", a.issues());
-        assert!(a.w.net.node_platform[joint as usize] > 0, "at {x}: on the joint");
-        assert_eq!(a.undo(), 0);
+        assert_ne!(a.preview_station(2, on, x, 0.0, 200), 0, "at {x}: should refuse");
+        assert_eq!(meets_of(&a.issue_kinds()), "Kind", "at {x}");
+        assert_ne!(a.add_station(2, on, x, 0.0, 200, "P".into()), 0, "at {x}: should refuse");
+        assert_eq!(meets_of(&a.issue_kinds()), "Kind", "at {x}");
     }
-    // further off, the platform reaches the joint
-    assert_ne!(a.preview_station(2, e[1], 1030.0, 0.0, 200), 0);
-    assert_eq!(a.issue_kinds(), "PlatformJoint");
+}
+
+/// T-5787: a station clicked 1 m from a joint (joinable straight/kinked, or unjoinable where tracks continue in line)
+/// stays at the exact clicked position with no nudge, and preview quote matches the actual charge.
+#[test]
+fn t5787_station_stays_where_clicked_near_a_joint() {
+    use crate::track::wasm::stations::TEMPLATE_SIDE;
+    // 1. Joinable joint with a slight kink (so the joined piece has a vertex/arc boundary at x=1000)
+    for y in [0.0, 2.9] {
+        for x in [999.0, 1001.0] {
+            let (mut a, e) = kinked(y);
+            let on = if x < 1000.0 { e[0] } else { e[1] };
+            let click_y = if x <= 1000.0 { 0.0 } else { y * (x - 1000.0) / 1000.0 };
+            assert_eq!(a.preview_station_as(3, on, x, click_y, 200, TEMPLATE_SIDE, 2, x, click_y), 0, "y={y} x={x}: {}", a.issues());
+            let quoted = a.station_cost();
+            let before = a.blueprint_cost();
+            assert_eq!(a.add_station_as(3, on, x, click_y, 200, "P".into(), TEMPLATE_SIDE, 2, x, click_y), 0, "y={y} x={x}: {}", a.issues());
+            let charged = a.blueprint_cost() - before;
+            assert!((quoted - charged).abs() < 1e-6, "y={y} x={x}: quote {quoted} != charge {charged}");
+            let st = a.last_stations()[0];
+            assert!(a.w.net.anchor_of(st).is_some(), "y={y} x={x}: placed as anchor");
+            let sx = a.w.net.node_x[st as usize];
+            assert!((sx - x).abs() < 0.05, "y={y} x={x}: placed at x={sx:.3} instead of {x}");
+        }
+    }
+
+    // 2. Unjoinable joint (different speed limit on the two pieces) where tracks continue 1-to-1 in line across it
+    for x in [999.0, 1001.0] {
+        let (mut a, e) = kinked(0.0);
+        assert_eq!(a.set_edges_limit(&[e[1]], 80), 0, "{}", a.issues());
+        let on = if x < 1000.0 { e[0] } else { e[1] };
+        assert_eq!(a.preview_station_as(3, on, x, 0.0, 200, TEMPLATE_SIDE, 2, x, 0.0), 0, "limit x={x}: {}", a.issues());
+        let quoted = a.station_cost();
+        let before = a.blueprint_cost();
+        assert_eq!(a.add_station_as(3, on, x, 0.0, 200, "P".into(), TEMPLATE_SIDE, 2, x, 0.0), 0, "limit x={x}: {}", a.issues());
+        let charged = a.blueprint_cost() - before;
+        assert!((quoted - charged).abs() < 1e-6, "limit x={x}: quote {quoted} != charge {charged}");
+        let st = a.last_stations()[0];
+        let (piece, mid) = a.w.net.anchor_of(st).expect("placed as anchor");
+        assert_eq!(piece, on, "limit x={x}: stayed on clicked piece");
+        let sx = a.w.net.node_x[st as usize];
+        assert!((sx - x).abs() < 0.05, "limit x={x}: placed at x={sx:.3} (mid={mid:.3}) instead of {x}");
+    }
+
+    // 3. Track-count joint (single | double): clicking 1 m from the joint on the double with a 2-track station is
+    // refused for the change in track count and never moved onto the joint or anchor_clear_of
+    {
+        let mut a = TrackApi::new(-73.985, 40.758, true);
+        a.set_cash(1e9);
+        assert_eq!(a.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 0.0], &[], 1, false), 0, "{}", a.issues());
+        let j = (0..a.w.net.node_count() as u32).find(|&n| a.w.net.node_ok(n) && (a.w.net.node_x[n as usize] - 1000.0).abs() < 1.0).unwrap();
+        assert_eq!(a.add_route(&[1.0, j as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 2000.0, 0.0, 0.0], &[], 2, false), 0, "{}", a.issues());
+        let dbl = (0..a.w.net.edge_count() as u32).find(|&e| a.w.net.edge_ok(e) && a.w.net.edge_tracks[e as usize] == 2).unwrap();
+        assert_ne!(a.add_station_as(3, dbl, 1001.0, 0.0, 200, "S".into(), TEMPLATE_SIDE, 2, 1001.0, 0.0), 0);
+        assert_eq!(meets_of(&a.issue_kinds()), "Count");
+        assert!(a.last_stations().is_empty());
+    }
+
+    // 4. Anchor 1 m from a speed-limit joint: adding a crossover next to it and removing the track beside it
+    // (with a line running through the station) never panics and leaves no zero-length edge or line part
+    {
+        use crate::track::wasm::stations::TEMPLATE_SINGLE;
+        let (mut a, e) = kinked(0.0);
+        assert_eq!(a.set_edges_limit(&[e[1]], 80), 0, "{}", a.issues());
+        let n_west = a.w.net.edge_a[e[0] as usize];
+        let n_east = a.w.net.edge_b[e[1] as usize];
+        assert_eq!(a.add_station(1, n_west, 0.0, 0.0, 200, "W".into()), 0, "{}", a.issues());
+        assert_eq!(a.add_station(1, n_east, 2000.0, 0.0, 200, "E".into()), 0, "{}", a.issues());
+        // Single-platform anchor 1 m east of the speed-limit joint on slot 0 (north, y > 0)
+        assert_eq!(a.add_station_as(3, e[1], 1001.0, 2.0, 200, "M".into(), TEMPLATE_SINGLE, 1, 1001.0, 2.0), 0, "{}", a.issues());
+        let mid_st = a.last_stations()[0];
+        assert!(a.w.net.anchor_of(mid_st).is_some());
+        assert_eq!(a.set_line_with_trains(0, &[n_west, mid_st, n_east], 2, 1, 1, 30.0, 120.0, 4, 0x1188ff, "L".into()), 0, "{}", a.issues());
+        // Add a crossover next to the station on e[1] (clear of the 200 m platform reaching 1101 m)
+        a.set_route_join(&[1250.0, 2.0, 1310.0, -2.0]);
+        assert_eq!(a.add_route(&[2.0, e[1] as f64, 1250.0, 2.0, 0.0, 2.0, e[1] as f64, 1310.0, -2.0, 0.0], &[], 1, false), 0, "{}", a.issues());
+        // Remove the non-platform track (slot 1): on one side of the joint only is cleanly refused (the track count changes);
+        // across both sides of the joint succeeds with no panic and no zero-length edge or line part
+        let (anchor_edge, _) = a.w.net.anchor_of(mid_st).unwrap();
+        let joint = a.w.net.edge_a[anchor_edge as usize];
+        let west_edge = (0..a.w.net.edge_count() as u32)
+            .find(|&id| id != anchor_edge && a.w.net.edge_ok(id) && (a.w.net.edge_a[id as usize] == joint || a.w.net.edge_b[id as usize] == joint))
+            .unwrap();
+        // T-6551: removing the non-platform track (slot 1) on one side keeps the platform track (slot 0) joined 1-to-1
+        // in line across the joint, so it cleanly succeeds; removing slot 1 on the west side too leaves no zero-length edge.
+        assert_eq!(a.delete_tracks(&[anchor_edge], &[1]), 0, "{}", a.issues());
+        assert_eq!(a.delete_tracks(&[west_edge], &[1]), 0, "{}", a.issues());
+        assert!(a.w.net.edge_len.iter().enumerate().all(|(i, &l)| !a.w.net.edge_ok(i as u32) || l > 0.01), "no zero-length edge");
+        let l = (0..a.w.net.line_count() as u32).find(|&i| a.w.net.line_ok(i)).unwrap();
+        let ld = a.w.net.line_data(l).unwrap();
+        assert!(!ld.path.is_empty(), "line path preserved");
+        for &pe in &ld.path {
+            let edge = crate::track::net::path_edge(pe);
+            assert!(a.w.net.edge_ok(edge) && a.w.net.edge_len[edge as usize] > 0.01, "non-zero line part edge {edge}");
+        }
+    }
 }
 
 /// T-1964: a split refused on a ramp says the platform would be on a ramp.

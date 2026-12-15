@@ -1,0 +1,170 @@
+//! T-5490: helpers the track tests share: the api a test starts from, the route tool's ends, and lookups by place.
+
+use super::TrackApi;
+use crate::track::net::{Network, SavedStops};
+use crate::track::runs::ones_of;
+
+#[path = "scenes.rs"]
+pub(crate) mod scenes;
+
+pub(crate) fn mid_of(a: &TrackApi, e: u32) -> (f64, f64) {
+    let len = a.w.net.edge_len[e as usize];
+    let (x, y, _) = crate::track::geom::pos_at(a.w.net.edge_pieces(e), len / 2.0);
+    (x, y)
+}
+
+/// The api at the tests' place, with a new game's money.
+pub(crate) fn api_bare() -> TrackApi {
+    TrackApi::new(-73.985, 40.758, true)
+}
+
+/// T-6067: the first `PlatformRoom` kind of `kinds` (`issue_kinds`): what it meets, the node (-1: none), room (-1:
+/// moving fits).
+pub(crate) fn room_kind(kinds: &str) -> Option<(String, i64, f64)> {
+    let k = kinds.lines().find_map(|k| k.strip_prefix("PlatformRoom:"))?;
+    let p: Vec<&str> = k.split(':').collect();
+    Some((p[0].to_string(), p[1].parse().ok()?, p[2].parse().ok()?))
+}
+
+/// What a refusal of one `PlatformRoom` kind meets; any other `kinds` whole, so a mismatch shows them.
+pub(crate) fn meets_of(kinds: &str) -> String {
+    match (kinds.lines().count(), room_kind(kinds)) {
+        (1, Some((meets, ..))) => meets,
+        _ => kinds.to_string(),
+    }
+}
+
+/// `api_bare`, money no object.
+pub(crate) fn api_rich() -> TrackApi {
+    api_rich_side(true)
+}
+
+/// `api_rich` driving on the given side.
+pub(crate) fn api_rich_side(right_hand: bool) -> TrackApi {
+    let mut a = TrackApi::new(-73.985, 40.758, right_hand);
+    a.set_cash(1e9);
+    a
+}
+
+/// `api_rich` with auto crossovers off.
+pub(crate) fn api_no_auto() -> TrackApi {
+    let mut a = api_rich();
+    auto_off(&mut a);
+    a
+}
+
+/// Auto crossovers off as the player turns them off: the game then lays no turnbacks either (`turnbacks_enabled`).
+pub(crate) fn auto_off(a: &mut TrackApi) {
+    a.set_auto_crossovers(false);
+    a.auto_turnbacks = false;
+}
+
+/// A route end at a free point (sim frame).
+pub(crate) fn free(x: f64, y: f64) -> [f64; 5] {
+    [0.0, 0.0, x, y, 0.0]
+}
+
+/// A route end at node `n`.
+pub(crate) fn at_node(a: &TrackApi, n: u32) -> [f64; 5] {
+    [1.0, n as f64, a.w.net.node_x[n as usize], a.w.net.node_y[n as usize], 0.0]
+}
+
+/// The two ends of a route, as `add_route` takes them.
+pub(crate) fn ends(a: [f64; 5], b: [f64; 5]) -> Vec<f64> {
+    a.iter().chain(b.iter()).copied().collect()
+}
+
+/// The piece of 2+ tracks under (x, 0).
+pub(crate) fn edge_at(a: &TrackApi, x: f64) -> u32 {
+    let n = &a.w.net;
+    (0..n.edge_count() as u32).find(|&e| n.edge_ok(e) && n.edge_tracks[e as usize] >= 2 && n.project(e, x, 0.0).1 < 1.0).expect("a double under x")
+}
+
+/// A crossover drawn by hand from the track at (x0, y0) to the one at (x1, y1) of a double along y = 0 (y 2 the north
+/// track, -2 the south): its single.
+#[track_caller]
+pub(crate) fn draw_xo(a: &mut TrackApi, x0: f64, y0: f64, x1: f64, y1: f64) -> u32 {
+    let (e0, e1) = (edge_at(a, x0), edge_at(a, x1));
+    a.set_route_join(&[x0, y0, x1, y1]);
+    assert_eq!(a.add_route(&[[2.0, e0 as f64, x0, y0, 0.0], [2.0, e1 as f64, x1, y1, 0.0]].concat(), &[], 1, false), 0, "{}", a.issues());
+    let n = &a.w.net;
+    let at = |e: u32, x: f64| [n.edge_a[e as usize], n.edge_b[e as usize]].iter().any(|&k| (n.node_x[k as usize] - x).abs() < 5.0);
+    (0..n.edge_count() as u32).find(|&e| n.is_crossover_single(e) && at(e, x0) && at(e, x1)).expect("the drawn crossover")
+}
+
+/// The live node nearest (x, y).
+pub(crate) fn node_near(a: &TrackApi, x: f64, y: f64) -> u32 {
+    let n = &a.w.net;
+    let d = |k: u32| (n.node_x[k as usize] - x).hypot(n.node_y[k as usize] - y);
+    (0..n.node_count() as u32).filter(|&k| n.node_ok(k)).min_by(|&p, &q| d(p).total_cmp(&d(q))).unwrap()
+}
+
+/// Every live piece.
+pub(crate) fn live(a: &TrackApi) -> Vec<u32> {
+    (0..a.w.net.edge_count() as u32).filter(|&e| a.w.net.edge_ok(e)).collect()
+}
+
+// The three readers below read line `l`'s runs, so a test asserts the stop the train makes rather than a stored copy
+// worked out from it (T-5679).
+
+/// Line `l`'s stand-ins: `(station listed, node stopped at)` for each stop made at another node than its station's,
+/// run 0's first, each pair once.
+pub(crate) fn stand_in_of(net: &Network, l: u32) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = vec![];
+    for s in net.line_runs(l).iter().flatten().filter(|s| s.serves != s.node) {
+        if !out.contains(&(s.serves, s.node)) {
+            out.push((s.serves, s.node));
+        }
+    }
+    out
+}
+
+/// Line `l`'s platform picks: `(node, side, place)` where it stops at one of 2 or more platforms on that side, the
+/// first for each node and side.
+pub(crate) fn plat_of(net: &Network, l: u32) -> Vec<(u32, u8, u8)> {
+    net.runs_plats(net.line_runs(l), false)
+}
+
+/// Line `l`'s one-way stops: `(station, side)` for each station a player can make one-way that only one run stops at.
+pub(crate) fn ones_at(net: &Network, l: u32) -> Vec<(u32, u8)> {
+    ones_of(net, net.line_runs(l))
+}
+
+/// Strip the trailing `LRS1` block when a test appends an earlier block to an encoded save.
+pub(crate) fn strip_lrs1(bytes: &[u8]) -> Vec<u8> {
+    match bytes.windows(4).rposition(|w| w == b"LRS1") {
+        Some(pos) => bytes[..pos].to_vec(),
+        None => bytes.to_vec(),
+    }
+}
+
+/// Line `l`'s pre-LRS1 `SavedStops` row, derived from its runs.
+pub(crate) fn saved_row(net: &Network, l: u32) -> SavedStops {
+    SavedStops { ones: ones_at(net, l), picks: stand_in_of(net, l), plats: plat_of(net, l) }
+}
+
+/// `a`'s game as a save from before stored runs held it.
+pub(crate) fn older_save(a: &mut TrackApi) -> Vec<u8> {
+    a.w.net.load_table.lines = (0..a.w.net.line_count() as u32)
+        .map(|l| if a.w.net.line_ok(l) { saved_row(&a.w.net, l) } else { SavedStops::default() })
+        .collect();
+    let bytes = a.save();
+    a.w.net.load_table = Default::default();
+    strip_lrs1(&bytes)
+}
+
+/// Distance from `p` to segment `a`-`b` in the same coordinates.
+pub(crate) fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (a[0] + dx * t - p[0]).hypot(a[1] + dy * t - p[1])
+}
+
+/// Closest distance from `p` to polyline `poly` (closest point on its segments).
+pub(crate) fn dist_to(p: [f64; 2], poly: &[[f64; 2]]) -> f64 {
+    if poly.len() == 1 {
+        return (p[0] - poly[0][0]).hypot(p[1] - poly[0][1]);
+    }
+    poly.windows(2).map(|w| seg_dist(p, w[0], w[1])).fold(f64::INFINITY, f64::min)
+}

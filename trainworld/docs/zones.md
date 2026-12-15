@@ -65,6 +65,8 @@ Hokkaido each subprefecture is a unit under the 100,000 rule (Hiyama joins Oshim
 join Kamikawa; Hidaka joins Tokachi; Nemuro joins Okhotsk; Shiribeshi less Otaru joins Iburi), 38
 zones from `pipeline/japan_zones.json` (T-420 stage 3). Their outlines leave out the
 Russian-administered southern Kurils and uninhabited islets more than 50 km from other land.
+Tokyo's islands are in Greater Tokyo's pack (T-4405, Anita 12-07): the Izu Islands whole, and of
+Ogasawara village only the Bonin Islands (Chichijima, Hahajima, Mukojima; `japan.BONIN`).
 
 **Whole countries** (Anita, 2026-10-19, T-719; built for Spain, T-723) are covered by zone rows in
 the world plan (`world_plan.py zones --countries ES`), built by the runner like metro rows. Every
@@ -79,7 +81,10 @@ holds such a town and touches built land; or when built land holds **75%** of it
 at least a fifth of its whole border (no islands); picks count as built land and the tests run again until
 none is new (`pipeline/gap_fill.py`). Gaps are zoned as any free unit; a gap zone under 50,000 joins the
 built zone it borders longest, which is set planned and rebuilt (Fokida and Evrytania into Evvoia's,
-Gjirokastër into Fier's). Norway, Sweden and Finland have no density floor (`MIN_DENSITY`: north
+Gjirokastër into Fier's). Everywhere, a unit with no residents (GHS-POP at 1 km) or dead by density or reach
+that shares **half** its land border (coast not counted) with one metro row joins that row, in rounds so one
+reaching the metro only through another follows it (`metro_fill`, T-3375: Singapore's Tuas and Pioneer, Konya's
+Tuzlukçu); a built row it joins is set planned and rebuilt; an island joins nothing. Norway, Sweden and Finland have no density floor (`MIN_DENSITY`: north
 Scandinavia whole, Anita 2026-11-12); only Jan Mayen is dead there. Units **under 100,000** join a
 zone of their own region (NUTS-2; elsewhere the first-level unit), smallest first: the one they
 travel with most (the longest border breaking ties) among those it would not make a ring with
@@ -96,7 +101,12 @@ each zone gets there, within a cap of **1.5M**, by the **merge rule** (Anita, 20
   dead space has its one far neighbour as its biggest partner).
 - Failing that, a neighbour where the joined zone stays **compact**: it fills at least **75%** of
   its convex hull, or is no more than 0.05 less compact than the bigger part already was (a county
-  added on the edge of a coast). **Two cities never join by shape alone** (T-1191): when both zones
+  added on the edge of a coast), and **not across mountains** (Anita, 2026-11-29, T-4687): the
+  joined zone's people average no more than **0.30** more ground detour from their people centre
+  than the flatter part's people have from theirs (`MOUNTAIN_RISE`, `ground_detour.py`: ground km
+  over flat km, steep land counted at market_drives' slope penalty, highways and water flat). So
+  Yilan stays apart from Taiwan's east coast, and Canete from Huancayo across the Andes.
+  **Two cities never join by shape alone** (T-1191): when both zones
   hold the centroid of a GHSL urban centre of **100,000** or more (`CITY_POP`; **200,000** in China,
   a fifth of its floor as 100,000 is of 0.5M, T-1189), only the partner test can join them, so a
   city's zone just under the floor stays a zone (Saskatoon's, which would otherwise take Regina's
@@ -120,7 +130,8 @@ Rows built before the floor keep their size: Spain, Italy, France, Portugal and 
 first wave (Germany, the UK, Ireland and the Benelux at 0.1-1.2M); rows built before the merge rule
 (every country zoned by 2026-10-24) keep their groups until Anita asks for their replan (T-1189):
 `zones --countries CN --replan` regroups a country's built zone rows too (never a `held` one, T-774), their
-packs then counted as free land; a new zone with an old row's exact units keeps its id, order, status and gate
+packs then counted as free land; a row drawn by hand (`source.hand_edit`, plan_edit) keeps its units in any zones run,
+as a built row does, unless `--redo-hand` (T-2300); a new zone with an old row's exact units keeps its id, order, status and gate
 relaxations. Any other new row takes an id no save can name: not in the plan, the registry, data/packs, the committed
 registry or zone-successors.json's keys (`world_plan.retired_ids`, T-3764), else old saves would open in it. Any other new zone (in any zones rerun, not only `--replan`) inherits each relaxation of a
 check about the ground or the country's data (`world_plan.CARRY_RELAX`: drive_factor_median,
@@ -132,14 +143,23 @@ not carried; the gate decides them afresh.
 A European country's units outside Europe (France's
 overseas départements) are not zoned as that country's; territories geoBoundaries lists apart (Guadeloupe, Martinique,
 French Guiana, the Caribbean Netherlands) are zoned as countries of their own (`world_plan.NE_INSIDE`, T-3762). A zone row has `kind` "zone", is named after its most populous unit (before
-any "/"), and has its origin at the densest square km of the unit it is named after (T-1762; Korea's grouped zones: of the zone).
+any "/"; a zone holding a GHSL urban centre of 100,000 people, `CENTRE_NAME_MIN`, after the biggest one, T-1995: Newcastle, not
+Lake Macquarie, unless the unit's name already is the centre's, its FUA's or its bracketed one, or unless no GHS-FUA holding the centre has a name like the centre's, T-4689: UCDB names Bangladesh's countryside blobs for small towns in them, Kazipur and Afamolla; a unit holding the centre gives way to it, as Trabzon's central district Ortahisar does), and has its origin at the densest square km of the unit it is named after (T-1762; Korea's grouped zones: of the zone). A unit's name loses its kind: Turkey's "merkez", "merkezi" and "District" ("Aksaray merkez"), Thailand's "Mueang", Bangladesh's "Sadar", the Philippines' "City of" and "City" ("Tarlac City" where its province has the name). In a replan (T-5057) a row that keeps its units keeps its name, and a new row led by the unit an old zone's shown name belonged to (its unit named alike, else the one holding its origin) takes that name (zone-names.json's, else the plan's), unless an urban centre of another name names it; its id still comes from the planner's own name.
 Three rules after the merge, in every country (T-1984):
+- **Cities over 1M by census are metros** (before the merge, T-5058): in countries with census totals
+  (`world_plan.census_isos`), any urban centre (or FUA in Europe / `FUA_COUNTRIES`) holding 1M+ people on
+  the census-scaled grid whose peak is not already inside a kept row or pack is promoted to a planned metro
+  row (with its units assigned by `UNIT_SHARE` and `bridge_metro`, and grown by `metro_fill`, `metro_belts`
+  and `metro_remnants`) so it has no 1.5M zone size cap.
 - **A city is not cut**: where zones each holding a fifth of the people of a GHS-FUA's main urban
   centre split it (the FUA over **1M**, its units, half their people in it, holding 1M of the free
-  people), those zones are one, over the cap if need be, named after the centre with its origin at the
+  people; in census countries the 2015 FUA pre-filter relaxes to 0.2x so census-over-1M cities are not
+  skipped), those zones are one, over the cap if need be, named after the centre with its origin at the
   densest square km of the FUA's units; while the zone is over the cap, its biggest piece outside the
-  FUA's units holding 50,000 stays a zone of its own (`FUA_WHOLE`: Adelaide 1.47M, with Port Pirie's
-  countryside its own zone, 0.10M). The
+  FUA's units holding 50,000 is shed (`FUA_WHOLE`: Adelaide 1.47M, without Port Pirie's countryside,
+  0.10M). A shed piece under the floor then regroups by the merge rule, never into a reunited city, and its
+  travel with that city does not count against a partner (T-1994: Nanyang's Zhenping County joins Neixiang;
+  Longgang's Fuding stays alone, 0.47M, since every join wraps Longgang). The
   Red River and Mekong deltas' big FUAs are countryside round smaller centres and stay in several zones.
 - **No far towns**: a unit, not its zone's most populous, with 1,000 people in pieces over **100 km**
   from the rest of the zone is dead space (`SCATTER_KM`: geoBoundaries' "Unincorporated NT" put Yulara,
@@ -151,11 +171,13 @@ Three rules after the merge, in every country (T-1984):
   zone (`CUT_OFF_MIN`, T-1999: Vieques with Culebra, Nantucket, Aland, Ceuta, Gorazde, Trebinje).
 
 **One piece of land** (T-3012, every country, metros and zones): two units are one piece when they lie within **500 m**
-(`TOUCH_M`) or within 50 km with less than 30% of the line between them over other units' or packs' land (water or dead
-space between: islands, archipelagos); a unit's own exclaves stay with it. A metro's units (`assign`) in more than one piece
+(`TOUCH_M`) or within 50 km with less than 30% of the line between them over other units' or packs' land, counted on the
+line's stretch off their own zone's land (water or dead space between: islands, archipelagos; T-5059: a unit ringed by
+another zone, Tigaon by Delhi's, is apart however much of a line to a far unit of its zone runs over that zone); a unit's
+own exclaves stay with it. A metro's units (`assign`) in more than one piece
 are bridged by the free units touching two pieces with **25%** of their people in the metro's area (`BRIDGE_SHARE`, the
 biggest first; Mansoura takes Sinbillawin), else the piece with fewer people goes back to the free units. A zone in more than
-one piece (after the packs are cut out, `mend_zones`) sends each smaller piece whole to the zone it touches longest that stays
+one piece (after the packs are cut out and after the corridor split below, `mend_zones`) sends each smaller piece whole to the zone it touches longest that stays
 within the cap, else makes it a zone of its own. `checks/split_zones.py` lists what is left, in the built rows.
 A replan of the metros keeps zone rows as
 they are. Countryside zones use the zone curve (section 4) and global sources only, unless their
@@ -170,7 +192,12 @@ whole si, gun and gu less what a metro or Seoul's pack holds. Ulleung and Ongjin
 with no zone within 10 km, are dead space. **Malaysia** (T-1738) zones its mukim the same way, by
 district, with the floor, cap and no-exclaves rule but the usual density floor (the interiors of Pahang,
 Sabah and Sarawak dead space); its geoBoundaries ADM3 joins same-named mukim of different states into one
-feature, so `world_plan.GB_SPLIT_FAR` makes each part over 50 km away a unit of its own. **Indonesia**
+feature, so `world_plan.GB_SPLIT_FAR` makes each part over 50 km away a unit of its own. **Norway** (T-4364):
+GISCO's NUTS file draws Hvaler's islets into Buskerud and Færder's into Telemark, so `world_plan.NUTS_STRAY` gives a
+listed unit's parts over 20 km from its biggest part to the unit named (Østfold, Vestfold); a distance rule alone would
+also move Trøndelag's Frøya skerries. **Macau** (T-4364): Natural Earth's outline predates the reclamations (NAPE, east
+Taipa, Cotai), so `world_plan.NE_REPLACE` takes OSM's Macau relation's land as Macau's and cuts it out of every other
+country's, China's units and Zhuhai's zone included. **Indonesia**
 (T-1738) zones its kabupaten with the floor, cap and no-exclaves rule and a density floor of **10** a km2
 (Kalimantan's river towns are zones; its far interior and Papua's southern swamps dead space). **Canada zones its cities and the corridors
 between**: a census subdivision whose own centre has fewer than **100,000** people within **150 km**
@@ -193,18 +220,25 @@ Hamilton, Wellington, Christchurch and Dunedin, and Northland; only the Chatham 
 **Morocco, Algeria, Tunisia and Egypt** (T-2897) take Canada's rule with no density floor and cities of 0.5M kept whole,
 reach measured from each unit's people centre instead of its centroid (`reach_from_people`: a desert province's centroid
 can lie hundreds of km from its one town, which left Dakhla, Marsa Matruh and Tindouf dead space). **Iraq and Iran**
-(T-3763) take the same rule, Iran's bakhsh grouped by county (`group_level`); Iran's plan people are GHSL's spread by the
-2016 census by county (`plan_people`: GHS-POP gave counties split off a city the city's whole count).
+(T-3763) take the same rule, Iran's bakhsh grouped by county (`group_level`); Iran's plan people are its 2016 census's by
+county (GHS-POP gave counties split off a city the city's whole count), as in every country with census totals
+(`admin_totals`, `world_plan.census_isos`, T-2296).
 **No ring zones** (Anita, 2026-10-23, T-1087: zones keep together areas that mostly commute within
 themselves, "kinda like voronoi"). Of the joins the merge rule allows, one that makes a zone
 **wrap** another zone, a metro row or a built pack is refused: A wraps B when at least **0.5** of B's
 area lies inside A's convex hull and A holds at least **0.5** of B's border with zones, metros and
 packs (coast, dead space and other countries do not count). A zone with no join within the cap, or
 whose every join would wrap, stays as it is once it holds 80% of the floor; a smaller one joins
-anyway. Then each zone still wrapping something is cut in two across it (its units by direction from
-the wrapped area's people centre, split where the halves hold about the same people and each is in
-one piece, by land or across its own water joins) and the halves regroup by the same rule, except
-that a half whose every join would wrap stays as it is, under the floor if need be (rejoining would
+anyway. Then each zone still wrapping something first sheds an arm: its units by direction from the
+wrapped area's people centre, the fewest people at one end of that circle, under **100,000** and **10%**
+of the zone's, whose loss leaves the rest in one piece and no longer wrapping (T-1375: Whistler and
+Pemberton, which wrapped the Fraser Valley zone around Vancouver). The arm goes to the row it wrapped
+when it touches it, travels with it most and the two wrap nothing new (that row is rebuilt), else to a
+zone it touches whose union with it wraps nothing, else stands alone when it holds the country's
+smallest zone (50,000); with none of these, no arm is shed. Otherwise the zone is cut in two across it
+(split where the halves hold about the same people and each is in one piece, by land or across its
+own water joins) and the halves regroup by the same rule, except that a half whose every join would
+wrap stays as it is, under the floor if need be (rejoining would
 rebuild the ring); three rounds at most. A single unit wrapping a zone takes it when both fit under
 the cap. A replan regroups only
 planned rows (with `--replan`, every zone row of the country). notes/T-1087.md.
@@ -291,7 +325,7 @@ from the GHSL non-residential built-up layer (T-012). A country's non-city zones
 country's city adapter (Toronto's for Canada, T-277) with `kind: "zone"`.
 
 **Names.** A non-city zone is named after its unit ("Worcester County" in the US, the census
-subdivision's name in Canada); a merged zone after its most populous unit. A zone of grouped units
+subdivision's name in Canada); a merged zone after its most populous unit, or the biggest urban centre in it (`world_plan.centre_name`). A zone of grouped units
 (Korea) is named after the group holding its densest square km, without "-si" or "-gun"; a group
 that is a gu takes its metropolitan city's name ("Ulsan"). That is the registry's
 name, which every join rewrites; the game shows its own (T-825, `app/src/game/zoneNames.ts`):
@@ -353,27 +387,42 @@ over every job in reach, in its own zone or another, so moving a zone line moves
 - **Across packs** a pair uses the great-circle distance between the two gravity zones' centres,
   cut at 150 km (beyond it the decay is under a thousandth of a 10 km pair's, and LODES's long
   links are mostly head-office addresses, notes/T-268.md), and a **border factor per region pair**:
-  the factor of the pack that holds both regions (New Jersey and Pennsylvania take Philadelphia's,
-  Maryland and DC Washington's 0.45), else the country's default (US states 0.23), else the line
-  between two packs' 0.5 (Japan's too; Anita, T-1163). A line that runs through **one continuous
+  a hand-listed pair of the two regions' packs (`pipeline/border_pairs.json`, T-2984: Gaza and the West Bank
+  packs 0, the Jerusalem halves 0.2), else the factor of the pack that holds both regions (New Jersey and Pennsylvania take Philadelphia's,
+  Maryland and DC Washington's 0.45). Otherwise a country in `commute_reach_km` takes 1 between its packs,
+  the US takes 0.23 between states, and the remaining domestic lines default to 0.5 (T-1163).
+  A line that runs through **one continuous
   city** takes less damping or none (T-1192, Anita 2026-10-24, instead of merging the two zones;
-  `borders.json` `seamless`, written by `pipeline/seams.py`): two packs of one country whose line
-  has at least 10 km through one urban centre (GHS-POP 2025 1 km pixels of 1,500+ people on both
-  sides, joined edge to edge, 50,000+ people) take a factor rising linearly from the line's ordinary
-  one at 50,000 of that centre's people on the smaller side to 1 at 200,000 (Guangzhou-Foshan 1,
-  Shanghai-Suzhou partway). National lines keep theirs. notes/T-1178.md. T-171 found the
+  `borders.json` `seamless`, written by `pipeline/seams.py`, which every join runs first): two packs of one country
+  (excluding US and `domestic_taper_off`) whose line has more than 5 km through one urban centre (GHS-POP 2025 1 km
+  pixels of 1,500+ people on both sides, joined edge to edge or across 1-pixel non-urban gaps such as rivers, 50,000+
+  people) take a factor rising from the line's ordinary one to 1 by the product of a 5-10 km length ramp (keeping
+  10+ km pairs at full length lift) and a 50,000-200,000 smaller-side people ramp (Guangzhou-Foshan 1,
+  Shanghai-Suzhou partway). National lines keep theirs. notes/T-1178.md. A **near-line domestic
+  commute taper** (`--taper-km L` or `borders.json` `domestic_taper_km`, off at 0 by default until
+  fitted; US and `domestic_taper_off` always off) lifts domestic pack-line pairs near the line by
+  `base + (1 - base) * exp(-(d_g + d_h) / L)`, where `d_g` and `d_h` are each zone's distance to the
+  other pack's nearest zone; each solved pack records `taper_km` in `gravity.joint` so `seam_record.py`
+  flags packs solved at an older value. T-171 found the
   factor should stay as fitted per pack rather than become one global value; this keeps every
   pack's own fit for the pairs it was fitted on. National borders take a factor per country pair
   (US-Canada 0.05 for now, judgement from Windsor-Detroit's few thousand cross-border commuters
   against a gravity that would send several times more; fitted when a zone pair across the border
-  is built).
+  is built). A sandbox's border multiplier scales a pair's commutes by the ratio it scales the long trips by, held
+  where the factor reaches 1, over a hand-listed pair of packs' own factor where it has one (T-4617, T-4683;
+  docs/regional.md 5.1 "A border table").
 - The solve gives each pack new balancing factors (`row`, `col` in its gravity block) and the
   within-pack trip totals of each gravity zone (`home_trips`, `work_trips`), so the pack's runtime
   rebuilds exactly the within-zone part. A pack's cells count commuters from those totals rather
   than from the pack's total trips over its people (which assumed every commute stays in the pack).
 - The cross-pack part is spread from gravity zones to the market's 6 km zones by each gravity zone's
   homes (at the home end) and jobs (at the work end) in each, and shipped in the market pack as a
-  list of home zone, work zone and commuters a day.
+  list of home zone, work zone and commuters a day. When a newer neighbour unit's solve overwrites
+  some cross-pack pairs of a home pack `h` (`market_zones.Groups`), those other-unit pairs are
+  rescaled by `(K_h - O_h) / N_h` (using `h`'s own solve's post-`keep_pairs` cross-pack total `K_h`,
+  guarded to `[0.5, 2]`, else left unscaled and flagged stale) so `h`'s total out-commuters stay
+  consistent with its own balanced within-pack trips; `pair_files.stale_units()` flags any solve
+  unit whose latest joint file disagrees with `intercity.solve_units()`.
 - **Long commutes are set, not emergent** (T-1000, Anita 2026-10-23). 1% of every gravity zone's
   workers (`joint_gravity` `LONG_SHARE`) commute to jobs 50-150 km from home (`LONG_KM`; 50 km is
   about where a daily commute becomes a trip between towns, 150 km the cut), shared over the jobs
@@ -399,27 +448,31 @@ over every job in reach, in its own zone or another, so moving a zone line moves
   Northeast's 13 hand-built packs too since T-1014 (solve region "northeast", their hand-made
   rows' `intercity.SOLVE_REGION_PACKS`), and
   writes its cross-pack commutes, by 6 km square of each pack's own frame, to
-  `data/work/<first member>.joint_commutes.json` (Japan's 45 packs: `tyo`), which `market_zones.py`
+  `data/built/pairs/<first member>.joint_commutes.json` (Japan's 45 packs: `tyo`), which `market_zones.py`
   writes into each zone's market pack; an older file holding any of the same packs is removed.
   Japan's balance stops at about 8e-4, all of it in Okinawa's outlying islands, a block joined to
   little else (notes/T-463.md). A tier 0 pack's single region is its own, and its header names its
   country. A group's solve grows with its zone pairs (within packs plus across within the cut):
   each Furness step sums every pair twice, about 100M pairs a second a thread, so Japan's 0.5
   billion pairs take about 25 minutes on one thread and the Northeast's 0.2 billion 4 minutes.
-- **A group spanning countries is solved a country at a time** (T-786, T-781): each country's
-  packs in the group are one solve unit, and the group's packs of other countries within the
+- **A group is solved one country or solve region at a time** (T-786, T-781). In countries split
+  by `SOLVE_REGIONS`, each region's packs in the group form one solve unit. Indonesia uses the
+  lead unit's province to group Java with Bali, Sumatra with the Riau and Bangka-Belitung Islands,
+  Kalimantan on Borneo, and the east (Nusa Tenggara, Sulawesi, Maluku and Papua).
+  The group's packs in other countries or solve regions within the
   150 km cut take part held at their factors as they stand (`joint_gravity --fixed`): their
   zones are in the unit's sums across the cut, but are neither balanced nor written. The unit's
-  file (`<first member>-<country>`) lists its packs as `solved` and holds every commute with an
-  end in them, the fixed neighbours' into the country too; each pair of packs takes its commutes
+  file (named for the first member and, in a split group, its country or solve region) lists its
+  packs as `solved` and holds every commute with an end in them. Each pair of packs takes its commutes
   from the newest file covering it, none from a file older than one solving either pack (an old
   file's pairs could name an earlier row of the same id, T-1758), and a file a newer one covers
   whole is removed. `market_zones.py <ids>` parses only the files with pairs starting in those
-  packs, picked from `data/work/pair_files.index.json` (each file's solved packs, packs, time and
+  packs, picked from `data/built/pairs/pair_files.index.json` (each file's solved packs, packs, time and
   home packs, kept while its size and modified time hold; T-1976). A country's
   join so costs its own solve only, however long the chain of covered countries; a neighbour's
   own commutes and factors stay as its last solve left them until it is solved again. National
-  borders take the 0.05 default, so under 0.02% of commuters cross one (notes/T-786.md).
+  borders use the pair's factor in `borders.json`, including 0.07 on open European land borders
+  except Italy–Slovenia, which keeps the default 0.05.
   A fixed neighbour's rows are not rebalanced, so one whose factors predate the pull cap (no
   `gravity.pull` block) can pour workers into capped zones across the line that its own solve had
   held near zero; solving that neighbour again with the cap takes the flow back (notes/T-1000.md).
@@ -440,13 +493,14 @@ zone pair is built.
 **At runtime** (the regional layer, `intercity.rs`). Commute pairs are built only between zones a
 station serves, as the market's pairs are. Each period carries C(h, w) x the share of trips to work
 leaving then, from h to w, and C(h, w) x the share of trips home, on the same station pairs
-reversed: the local layer's 70/12/6/4/8 and 2/18/58/16/6. Mode choice is the local commute's: a
-logit at 0.10 per perceived minute, driving weighted 1.33 plus parking at the work end (5 minutes
+reversed: the local layer's 70/12/6/4/8 and 2/18/58/16/6. Mode choice is the local commute's: walking within 10 km
+of the zones' centres (T-4721), then a logit at 0.10 per perceived minute, the local car's drive (each end's street speeds from its
+sites' density, regional.md 5.1, T-4721) weighted 1.33 plus parking at the work end (5 minutes
 plus the work zone's parking, the local rule's mean over drivers, `site_park` job-weighted over the 6 km zone), against
 the best rail strategy with its walks, waits, transfers and fares, with the local commute's rail
 constant: `asc_rail` 0.4 plus the home zone's country's (Japan +0.5; demand-mode.md 4.3; T-509). The
 longer trips keep a constant of 0 until they are fitted on corridor counts. The weekend has 0.30 of a
-weekday's commutes with the weekend's work timing (days.rs `WORK`). Their loads join the
+weekday's commutes with the weekend's work timing (purpose.rs `WORK_ROW`). Their loads join the
 work purpose's (T-158), so the purpose filter's "Work" shows them.
 
 ## 4a. Everyday outings across a zone line (T-1163)
@@ -462,7 +516,8 @@ from both sides, so the everyday draw does not stop at the line.
   and every other loaded pack's (the unit's fixed neighbours included) whose centres are within 80 km
   (where `local_share` reaches nothing). Social's three parts are each scaled to their pack's people,
   so packs compare. Inside a country a line takes no factor; a national border takes the commutes'
-  national factor (`borders.json`). Attractions keep each site's own total and do not cross.
+  national factor (`borders.json`), which a sandbox's border multiplier scales as it scales the commutes (T-4617).
+  Attractions keep each site's own total and do not cross.
 - **Airports** (T-2896) keep their pack share in the pack (`airport_trips`, unchanged by this step).
   The rest, each airport's outings of the people outside its pack (the header's `airport.sites`:
   `outside_outings`, and `outside_weight`, those people x exp(-d / 20 km) by GHSL), is drawn over
@@ -483,12 +538,12 @@ from both sides, so the everyday draw does not stop at the line.
   outings spread over its cells' squares, with each pair's share walking the whole way with no rail
   worked out between sampled cells (six a side) as the everyday layer's `no_rail` does, on straight
   walks. Pairs under 1 a day are dropped, their outings spread over their square's other pairs.
-  The unit's file is `data/work/<unit>.cross_everyday.json`; `market_zones.py` puts each pack's pairs
+  The unit's file is `data/built/pairs/<unit>.cross_everyday.json`; `market_zones.py` puts each pack's pairs
   (from the newest file that drew from it) into the home end's market pack (`everyday_home`,
   `_place`, `_zone`, `_kind`, `_trips`, `_walk`).
 - **At runtime** (the regional layer) the pairs are built as the commutes are, only between zones a
   station serves on one track network. Each period carries each pair's outings x its purpose's
-  outward share home to activity and x its return share back (`everyday::OUTWARD`, `RETURN`). The
+  outward share home to activity and x its return share back (`purpose::OUTWARD`, `RETURN`). The
   home end walks, or rides from 5 km (the commutes' access); the activity end walks, by attraction.
   The choice is the everyday layer's: walking takes its part of a three-way logit whose walking
   weight comes from the pair's walking share with no rail, rail and the car split the rest on their
@@ -531,7 +586,9 @@ Every zone is a place of one world market (T-377; the rule in [regional.md](regi
 view's centre. Its bubbles are drawn as a city's are, and the top bar names it. A centre outside
 every boundary still belongs to the nearest zone when it is within 40 km of that zone's boundary
 (T-318; about the market's onset). Before the boundaries near it have loaded
-the rule is 120 km from a zone's centre, past the biggest metro's far edge.
+the rule is 120 km from a zone's centre, past the biggest metro's far edge. A jump to a zone's registry centre
+(the Cities tab, a search pick, a game's home or start) keeps that zone focused while the view stays at the spot, even
+when the centre sits just past its own outline or inside a neighbour's (T-4684).
 
 **Over dead space**, farther than that from every zone (London while it has no pack), the view
 belongs to no zone. The top bar shows no name and "–" for the split. Nothing is loaded or solved
@@ -553,7 +610,7 @@ name; the code word is "realm" because "region" already means a zone in the code
 `pipeline/realms.py` (run by the join) writes each registry row's `realm` (its country's; in a split
 country the realm whose land holds its centre) and `packs/realms.geojson`, each realm's land
 (Natural Earth admin 0 cut along geoBoundaries ADM1 or the Census states), which only that
-assignment uses: the app reads no realm shapes. A realm is **shown** while the game has a station or
+assignment uses: the app reads no realm shapes. A realm is **shown** while the game has a station, a bus stop or
 track in it (blueprint or built; a station in its zone by the coarse outlines, "A place's zone" below,
 else the zone with the nearest centre; track in the zones it crosses, "Track" below), it holds the start zone, or the player showed it this session (its circle, a click on its land, a
 search pick of a city or place in it, or the view resting 0.4 s at zoom 10 or closer with its centre
@@ -562,7 +619,8 @@ the game has built there. A game started on the map (no start zone) shows every 
 no station or track [T-1133], so the player sees where a game can start; its first station or track
 ends that, leaving the realms the rule above shows (that "all shown" is not the player showing them).
 What is not shown is one shade over the whole world, land and water
-alike, with the shown realms' zones cut out along their coarse outlines (`packs/outlines.json`, the
+alike, with the shown realms' zones cut out along their coarse outlines (`packs/outlines/<realm>.json`,
+fetched per shown realm [T-984], with `packs/outlines.json` as fallback or when many realms open at once; the
 sea off each coast included, "Sea off the coast" above; shared borders cancel and gaps the zones enclose stay in the cut), so its edge follows the zone
 outlines and two hidden realms meeting have no edge (`inactive` in `game/shadeTable.ts`: 11% of the
 outside shade's colour, 22.5% black in the dark theme, drawn over the outside shade: half way from
@@ -570,11 +628,12 @@ the outside shade alone to the double shade it was). The cut is made in a worker
 shown realms change, the circles and cities change at once and the shade keeps its old shape until
 the new one arrives, swapped in one frame. Each hidden
 realm has a circle at the centre of its zone nearest the mean of its zones' centres, and with the
-select tool its land has a hover naming it with "Click to load" [T-1151]. Its zones are
+select tool its land has a hover naming it with "Click to load" [T-1151] (checked against registry zone boxes
+when the hidden realm's outline has not been fetched yet). Its zones are
 dead space for the view: no bubbles, labels, outlines, loading greys or bars, no name in the top
 bar, and no pack, boundary or water mask fetched for viewing. Demand, the market and money never
 read it, so every figure is the same whatever is shown; a selection's far ends still draw over a
-dark realm. Before the first game's stations are read (from its save as it loads, T-1539), and when `outlines.json` is missing, every zone shows; a
+dark realm. Before the first game's stations are read (from its save as it loads, T-1539), and when outlines are missing, every zone shows; a
 zone with no realm always shows.
 
 **Track** [T-1047, `game/trackZones.ts`]: a zone is crossed by track when a point of the track's
@@ -597,7 +656,8 @@ outlines load only above zoom 7.5 (`ZONE_LOAD_ZOOM`, `game/zones.ts`), one level
 zone's own bubbles show (8.5). Further out the overview's one bubble per zone needs no pack (a zone
 not open shows the registry's local trips), outlines are the coarse ones, and only zones a station
 reaches are open, with their markets, so demand figures are the same at every zoom. A viewed zone
-left behind closes as any pack does (T-301: after a minute, or at once past two spare).
+left behind closes as any pack does (T-301: after a minute, or at once past two spare). A zone the selection is
+about (a city picked, T-4533) is the one exception: it opens with its market, so the city view has its trips.
 
 **Nearby zones** are drawn too: every zone whose boundary is on screen (at most
 three, nearest first) shows its own bubbles beside the focused zone's, so a zone line is not a cliff
@@ -657,8 +717,9 @@ is known without its files (T-302, T-400):
 - **Street speeds** (clock worker, T-1577): for a bus's speed, a zone's own pack is asked for ranges of its `.bin`
   (people and jobs per cell, the cell's zone, the zones' squares and land) whenever its mask is for the view or an
   edit, and where a bus route is drawn or loaded (a game's load: its bus routes' zones only, T-3686, read from the save and
-  put in before the network, so the load's one settle times its buses on them, T-4193); nothing but a load waits for it. When it lands only the bus lines whose route meets its squares are timed again (all of them for the
-  first speeds of a game), and the clock worker sends a state only if one was [T-4155]. A pack without those arrays
+  put in before the network, so the load's one settle times its buses on them, T-4193); nothing but a load waits for it. When it lands only the bus lines whose pace along the road it moves are timed again (all of them for
+  the first speeds of a game), and the clock worker sends a state only if one was [T-4155, T-4585: timing a line again
+  settles the network, which can move other lines, so a zone viewed after a load moved the network with no edit]. A pack without those arrays
   leaves its buses at the top speed (track-and-service.md 6.7).
 - **Outlines**: one source and line layer hold the outlines of the zones whose boxes meet the view,
   fetched as the view comes near them at zoom 5 to 10.5 (they fade out at 10.5); a zone's footprint
@@ -702,7 +763,7 @@ packs change; `--tiers` re-cuts in seconds.
 Every rule above is per country: the unit (US county, Canadian census division, NUTS-3), the data
 adapters, the border factors. The joint commute gravity spans countries: a pair across the US-Canada border takes the national border factor, and
 the market's longer trips across any border T-376's factor (0.26 times the origin's income factor
-to the power 1.5). A world with separate clusters of zones (the Northeast, Toronto, London, Tokyo)
+to the power 1.5; 0 across a border closed to crossings, T-4634, regional.md 5.1). A world with separate clusters of zones (the Northeast, Toronto, London, Tokyo)
 needs nothing special: the commute gravity has no pairs between them, the market's longer trips
 between them are place to place, and clusters merge only through track (T-362 decision 6).
 

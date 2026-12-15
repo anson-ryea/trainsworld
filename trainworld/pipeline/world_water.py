@@ -25,6 +25,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import shared_lock  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEA_FGB = os.path.join(ROOT, "data", "raw", "osmdata", "water-polygons-split-4326.fgb")
@@ -32,6 +33,9 @@ SEA_FGB = os.path.join(ROOT, "data", "raw", "osmdata", "water-polygons-split-432
 LAKES = next((p for p in (os.path.join(os.path.dirname(ROOT), "data", "ne_10m_lakes", "ne_10m_lakes.shp"),
                           r"C:\Users\anita\projects\maps\data\ne_10m_lakes\ne_10m_lakes.shp") if os.path.exists(p)),
              "ne_10m_lakes.shp")
+# Natural Earth's ocean (the same folder as its lakes): the estuaries OSM's coastline leaves as land
+# (market_drives.burn_sea)
+OCEAN = os.path.join(os.path.dirname(LAKES), "ne_10m_ocean.shp")
 TILE = 30
 SUB = 4
 
@@ -119,7 +123,7 @@ def build(per, out, png):
     part = out + ".part"
     with open(part, "wb") as f:
         f.write(buf)
-    os.replace(part, out)
+    shared_lock.replace_atomic(part, out)
     print(f"{out}: {W} x {H} cells, {water.mean() * 100:.1f}% water, {bounds:,} boundaries, "
           f"{len(buf) / 1e6:.2f} MB in {time.time() - t0:.0f} s", flush=True)
     if png:

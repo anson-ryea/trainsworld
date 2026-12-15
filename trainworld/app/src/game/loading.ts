@@ -13,7 +13,7 @@ import { t, tList } from "../i18n";
 import { tPlace } from "../i18n/places";
 import { computed, effect, signal } from "@preact/signals";
 import { isMemoryFailure } from "./loadText";
-import { leftText } from "./loadBar";
+import { leftText, type BarPlace } from "./loadBar";
 import { clock } from "./clock";
 import { cityById, type CityId } from "./cities";
 import { webgl2State } from "../map/webgl2";
@@ -30,10 +30,46 @@ export interface LoadProgress {
   startup: boolean;
   /** T-1479: the time still expected, ms, counting down; null while there is no estimate */
   leftMs?: number | null;
+  /** T-6244: the converting card's count under the bar (an old save's conversion, `converting`) */
+  count?: { unit: ConvertUnit; done: number; of: number };
+}
+
+/** T-6244: a counted load step is a stretch of converting an old save (sim/src/progress.rs `step_of`), and only conversion
+ * code posts one. The page keeps the last such post of the load in hand: its stretch is (unit, of), its bar starts empty
+ * with each new stretch. While the game's network has not reached the demand pool the card shows it
+ * (workers/demandProgress.ts `jobProgress`); the network's arrival ends it (`endConverting`) and the normal card starts fresh. */
+export type ConvertUnit = "stations" | "lines";
+export interface Converting extends BarPlace {
+  seq: number;
+  unit: ConvertUnit;
+  done: number;
+  of: number;
+  /** when the stretch began (performance.now()) */
+  since: number;
+  /** when the network arrived, 0 while converting */
+  endedAt: number;
+}
+let converting: Converting | null = null;
+export function noteConverting(c: { unit: ConvertUnit; done: number; of: number }) {
+  const seq = wait.seq, k = converting;
+  if (k && k.seq === seq && !k.endedAt && k.unit === c.unit && k.of === c.of) k.done = Math.max(k.done, c.done);
+  else converting = { ...c, seq, since: performance.now(), best: 0, endedAt: 0 };
+}
+/** the conversion of the load in hand, while its network has not arrived */
+export const convertingNow = () => (converting && converting.seq === wait.seq && !converting.endedAt ? converting : null);
+/** when this load's conversion ended, 0 if it had none */
+export const convertedAt = () => (converting && converting.seq === wait.seq ? converting.endedAt : 0);
+export function endConverting() {
+  if (converting && !converting.endedAt) converting.endedAt = performance.now();
 }
 
 /** What the demand pool is loading now; null when nothing is. */
 export const loadProgress = signal<LoadProgress | null>(null);
+/** T-4346: the player closed the first load's card into the top status tag (resets on each load) */
+export const cardDismissed = signal(false);
+export function dismissLoadingCard() {
+  cardDismissed.value = true;
+}
 /** T-2574: a card whose load ended at a cached result, shown full for END_BEAT_MS after the clock runs, so its bar
  * reaches the end before it goes (ui/LoadingScreen.tsx) */
 export const cardEnding = signal<LoadProgress | null>(null);
@@ -41,8 +77,9 @@ const END_BEAT_MS = 400;
 let endingTimer: ReturnType<typeof setTimeout> | undefined;
 export function endCardFull(p: LoadProgress | null) {
   clearTimeout(endingTimer);
-  cardEnding.value = p && { ...p, fraction: 1, leftMs: null };
-  if (p) endingTimer = setTimeout(() => (cardEnding.value = null), END_BEAT_MS);
+  if (quietLoad.peek()) p = null;
+  cardEnding.value = p && !cardDismissed.peek() ? { ...p, fraction: 1, leftMs: null } : null;
+  if (cardEnding.value) endingTimer = setTimeout(() => (cardEnding.value = null), END_BEAT_MS);
 }
 /** the card's last progress, so any load that ends with the card up shows its bar full first (a guess leaves the bar
  * at half at most, `barPlace`) */
@@ -67,6 +104,11 @@ export const loadFailure = signal<string | null>(null);
  * again. Demand carries on without them (workers/demandClient.ts); a zone leaves once its pack opens. */
 export const zoneFailures = signal<ReadonlyMap<CityId, string>>(new Map());
 
+/** True while a loaded game's clock waits for its demand (T-180), whether the card is up or closed (T-4346). */
+export function loadingHeld(): boolean {
+  return clock.held.value && !loadFailure.value && !demandIdle.value && !choosing.value; // T-318: nothing to load over dead space
+}
+
 /** T-1051: the game in hand has been loaded and its first demand is in (the moment the clock is let go,
  * or demand failed or was given up on). False from the start menu's pick and from every whole-game load. */
 export const gameReady = signal(false);
@@ -80,11 +122,16 @@ export function whenGameReady(): Promise<void> {
     });
   });
 }
+/** T-4110: the game in play loads again (its model rebuilt after a panic, the sides flipped): the clock waits for demand as
+ * at a first open, but the small top-of-screen bar says so, not the centred card, and the map stays drawn. A first open
+ * of a save or a new game is not quiet. */
+export const quietLoad = signal(false);
+effect(() => { if (gameReady.value || demandIdle.value) quietLoad.value = false; });
 /** T-1051: the map shows only the basemap: behind the start menu, and while a game loads (the loading
  * card's span, from the pick to the clock's release). Nothing is drawn over it then, so what comes at
  * the end (hidden realms shaded, circles, cities for the shown realms) arrives in one step. Not while
  * demand has nothing to load (demandIdle). */
-export const mapBlank = computed(() => choosing.value || (!gameReady.value && !demandIdle.value && !viewFigures.value));
+export const mapBlank = computed(() => choosing.value || (!gameReady.value && !demandIdle.value && !viewFigures.value && !quietLoad.value));
 /** T-1533: the zone in view's first figures of the game being loaded are in (a cached result, a rough
  * solve's, an estimate): the map shows them behind the card while the clock waits for the final.
  * `gameLoadSeq` counts the loads, so the demand client tells figures of this load from the last game's. */
@@ -105,24 +152,29 @@ export const gameWait = () => wait;
 /** The key a picked game's wait starts under: its slot; a new game's "new"; T-2552: a file or backup being opened has
  * no slot until it loads (the "loaded" message names it), so "pending", under which nothing is remembered, never
  * the last game's "last" */
-export const waitKey = (choice: { slot?: string; newGame?: boolean; pending?: boolean }) => choice.slot ?? (choice.newGame ? "new" : choice.pending ? "pending" : "last");
+export const waitKey = (choice: { slot?: string; newGame?: boolean; pending?: string }) => choice.slot ?? (choice.newGame ? "new" : choice.pending ? "pending" : "last");
 /** The start menu's pick (main.ts): the startup wait begins. */
-export function startGameWait(key: string, choice?: { slot?: string; newGame?: boolean; pending?: boolean; game?: { real?: unknown; start?: string } }) {
+export function startGameWait(key: string, choice?: { slot?: string; newGame?: boolean; pending?: string; game?: { real?: unknown; start?: string } }) {
   // T-3927: the kind for a died-load report (the slot's name stays out of it)
-  const kind = !choice ? "unknown" : choice.game?.real ? "real network" : choice.newGame ? "new game" : choice.pending ? "file, backup or shared game" : "saved slot";
+  const kind = !choice ? "unknown" : choice.game?.real ? "real network" : choice.newGame ? "new game" : choice.pending ? "file, backup or shared game" : "saved slot"; // i18n-ignore: diagnostics, not shown to players
   setLoadFlag(true, kind);
+  if (choice?.slot) noteLoadSlot(choice.slot);
   if (choice?.game?.start) noteLoad("picked", { city: choice.game.start });
   wait ={ seq: wait.seq, since: performance.now(), key };
+  converting = null;
+  cardDismissed.value = false;
   gameReady.value = false;
   viewFigures.value = false;
   gameLoadSeq.value++;
 }
 
 /** A whole game was loaded or started (workers/clockClient.ts): hold the clock until its demand is done. */
-export function holdForGameLoad(key?: string) {
+export function holdForGameLoad(key?: string, quiet = false) {
   if (loadFailure.peek()) return; // no demand to wait for
   endCardFull(null);
+  cardDismissed.value = false;
   gameReady.value = false;
+  quietLoad.value = quiet;
   if (!holdArmed) { viewFigures.value = false; gameLoadSeq.value++; }
   wait = holdArmed ? { ...wait, key: key ?? wait.key } : { seq: wait.seq + 1, since: performance.now(), key: key ?? "last" };
   holdArmed = true;
@@ -150,8 +202,10 @@ export function loadComplete() {
   // T-742: the last game's hold ending after the next game loaded, before the demand client took
   // the next one's hold, ran the clock on the last game's demand (no fares) until the next final
   if (holdArmed) return;
+  endConverting();
   if (clock?.held.peek() && lastCardLoad && !cardEnding.peek()) endCardFull(lastCardLoad);
   lastCardLoad = null;
+  cardDismissed.value = false;
   clock?.setHeld(false);
   // T-1655: a chime for a wait over 30 s, once per game
   if (!gameReady.peek() && performance.now() - wait.since > LONG_LOAD_MS) onLoadChime?.();
@@ -175,7 +229,10 @@ export function networkInWithoutTrips() {
 
 /** T-757: demand stopped after startup (a worker failed mid-game: out of memory, an error), as the
  * player is told it in the notice at the top centre (ui/DemandStopped.tsx); the figures shown stay. */
-export const demandStopped = signal<"memory" | "error" | "graphics" | "updated" | null>(null);
+export const demandStopped = signal<"memory" | "error" | "updated" | null>(null);
+/** T-2794, T-2843: a lost WebGL context has stayed lost past GRAPHICS_BACK_MS and the game is paused for it; the same
+ * notice says so while demand has not stopped. Demand itself is fine: it goes on solving and its lines settle as usual. */
+export const graphicsLost = signal(false);
 
 /** T-2794: how long a lost WebGL context may stay lost before the player is told (phones lose one when
  * memory is short and often get it back within a second or two) */
@@ -193,8 +250,8 @@ export function watchGraphics(canvas: HTMLCanvasElement) {
     if (lostCanvases.size) return;
     if (graphicsTimer) { clearTimeout(graphicsTimer); graphicsTimer = 0; }
     // the notice was for a context that never came back: this one did, so undo what the notice did
-    if (demandStopped.peek() === "graphics" || (graphicsGone.peek() && !gameFailed.peek())) {
-      if (demandStopped.peek() === "graphics") demandStopped.value = null;
+    if (graphicsLost.peek() || (graphicsGone.peek() && !gameFailed.peek())) {
+      graphicsLost.value = false;
       graphicsGone.value = false;
       if (graphicsPaused) clock?.setRunning(true);
     }
@@ -224,15 +281,15 @@ function armGraphicsTimer() {
     const probe = webgl2State();
     if (probe.state !== "ok") {
       console.warn("graphics: the lost context did not come back and a new one was refused", probe.state === "refused" ? probe.reason : ""); // i18n-ignore
-      if (demandStopped.peek() === "graphics") demandStopped.value = null;
+      if (graphicsLost.peek()) graphicsLost.value = false;
       else graphicsPaused = !!clock?.running.peek();
       graphicsGone.value = true;
       clock?.setRunning(false);
       graphicsGoneSave();
       return;
     }
-    if (demandStopped.peek()) return;
-    demandStopped.value = "graphics";
+    if (graphicsLost.peek()) return;
+    graphicsLost.value = true;
     graphicsPaused = !!clock?.running.peek();
     clock?.setRunning(false);
   }, GRAPHICS_BACK_MS);
@@ -255,10 +312,12 @@ const LOAD_FLAG = "tw-load-started";
  * that ran out of memory may have cut them before the tab died), the slot the game is in once the page knows it
  * (`slot`), whether this load is itself the retry of one that died (`retry`), and whether the page saw its failure and
  * reloaded for the retry (`caught`). */
-interface LoadMark { kind: string; zones?: string; city?: string; stations?: number; lines?: number; step: string; ms: number; workers?: number; slot?: string; retry?: boolean; caught?: boolean }
+/** T-3933, T-4396: what an out-of-memory retry lowered for the next load */
+export type RetryKind = "cores" | "intercity" | "detail";
+interface LoadMark { kind: string; zones?: string; city?: string; stations?: number; lines?: number; step: string; ms: number; workers?: number; slot?: string; retry?: boolean | RetryKind; caught?: boolean }
 let mark: (LoadMark & { t0: number }) | null = null;
-/** T-3933: the next load to start is the retry of one that died (main.ts) */
-let nextIsRetry = false;
+/** T-3933, T-4396: the next load to start is the retry of one that died (main.ts) */
+let nextIsRetry: RetryKind | null = null;
 function writeMark() {
   try {
     if (!mark) { sessionStorage.removeItem(LOAD_FLAG); return; }
@@ -267,7 +326,7 @@ function writeMark() {
   } catch { /* storage unavailable */ }
 }
 function setLoadFlag(on: boolean, kind = "unknown") {
-  if (on) { mark = { kind, step: "picked", ms: 0, t0: Date.now(), ...(nextIsRetry ? { retry: true } : {}) }; nextIsRetry = false; }
+  if (on) { mark = { kind, step: "picked", ms: 0, t0: Date.now(), ...(nextIsRetry ? { retry: nextIsRetry } : {}) }; nextIsRetry = null; }
   else mark = null;
   writeMark();
 }
@@ -325,7 +384,7 @@ export function noteClockStep(step: string) {
 }
 export const clockStepNow = () => (clockStep ? `${clockStep.step}, ${Math.round((performance.now() - clockStep.at) / 1000)} s ago` : ""); // i18n-ignore
 /** T-3933: what a retry of the died load needs (null when none died, or an old flag) */
-let died: Pick<LoadMark, "workers" | "slot" | "retry"> | null = null;
+let died: { workers?: number; slot?: string; retry?: boolean } | null = null;
 export const diedLoad = () => died;
 /** Whether the last load in this tab never ended; the flag is cleared. */
 export function lastLoadDied(): boolean {
@@ -340,17 +399,19 @@ export function lastLoadDied(): boolean {
         diedLoadReport = [
           String(m.kind ?? "unknown").slice(0, 40),
           m.zones ? "zones " + String(m.zones).slice(0, 200) : "",
-          m.city ? "start city " + String(m.city).slice(0, 40) : "",
-          m.stations !== undefined ? `${m.stations} stations, ${m.lines ?? "?"} lines` : "counts not known yet",
-          m.workers !== undefined ? `up to ${m.workers} solving workers` : "",
-          m.retry ? "it was the retry with fewer workers" : "",
-          m.caught ? "a worker ran out of memory and the page reloaded to load it again" : "",
-          `last step: ${String(m.step ?? "?").slice(0, 80)}, ${secs(m.ms)} s after the pick`,
+          m.city ? "start city " + String(m.city).slice(0, 40) : "", // i18n-ignore: diagnostics, not shown to players
+          m.stations !== undefined ? `${m.stations} stations, ${m.lines ?? "?"} lines` : "counts not known yet", // i18n-ignore: diagnostics, not shown to players
+          m.workers !== undefined ? `up to ${m.workers} solving workers` : "", // i18n-ignore: diagnostics, not shown to players
+          m.retry === "intercity" ? "it was the retry without intercity trips" // i18n-ignore: diagnostics, not shown to players
+            : m.retry === "detail" ? "it was the retry in less detail" // i18n-ignore: diagnostics, not shown to players
+            : m.retry ? "it was the retry with fewer workers" : "", // i18n-ignore: diagnostics, not shown to players
+          m.caught ? "a worker ran out of memory and the page reloaded to load it again" : "", // i18n-ignore: diagnostics, not shown to players
+          `last step: ${String(m.step ?? "?").slice(0, 80)}, ${secs(m.ms)} s after the pick`, // i18n-ignore: diagnostics, not shown to players
         ].filter(Boolean).join("; ");
         died = {
           workers: Number.isInteger(m.workers) && m.workers! >= 1 ? m.workers : undefined,
           slot: typeof m.slot === "string" && m.slot ? m.slot : undefined,
-          retry: m.retry === true,
+          retry: Boolean(m.retry),
         };
         if (died.slot) setDiedSlot(died.slot);
       }
@@ -358,14 +419,14 @@ export function lastLoadDied(): boolean {
     return true;
   } catch { return false; }
 }
-/** T-3933: the load main.ts starts next retries one that died; the notice is up until a while after it is ready */
-export const loadRetried = signal(false);
-export function startRetry() {
-  nextIsRetry = true;
-  loadRetried.value = true;
+/** T-3933, T-4396: the load main.ts starts next retries one that died; the notice is up until a while after it is ready */
+export const loadRetried = signal<RetryKind | null>(null);
+export function startRetry(kind: RetryKind) {
+  nextIsRetry = kind;
+  loadRetried.value = kind;
 }
 /** T-3933: the load in hand, for a retry of it (null when none) */
-export const loadInHand = (): Pick<LoadMark, "workers" | "slot" | "retry"> | null => mark && { workers: mark.workers, slot: mark.slot, retry: mark.retry };
+export const loadInHand = (): { workers?: number; slot?: string; retry?: boolean } | null => mark && { workers: mark.workers, slot: mark.slot, retry: Boolean(mark.retry) };
 /** T-3933: the page is about to reload to open the load in hand again (it saves first), so its flag stays set for the
  * next page; `keepLoadForRetry(false)` lets it go after all */
 let leavingForRetry = false;
@@ -399,17 +460,22 @@ export function loadFailed(why: string, retried = false, updated = false) {
   if (!retried && mark && onLoadFail?.(why, isMemoryFailure(why))) { console.warn("load failed, opening it again:", why); return; } // i18n-ignore
   console.error("load failed:", why); // i18n-ignore
   loadFailure.value = why;
+  endConverting();
   loadProgress.value = null;
+  cardDismissed.value = false;
   holdArmed = false;
   gameReady.value = true;
+  // T-2843: no solve follows a failure, so the hover's "after freeing memory" line would stay for good
+  memoryResolve.value = false;
   if (startup.peek() === "loading") startup.value = "failed";
   // after startup; at a failed startup the player's choice releases it (every worker may report)
   else if (startup.peek() === "ready") {
     clock?.setHeld(false);
-    // (T-2849: a real failure replaces the graphics notice, which goes away when the context returns)
-    if (!demandStopped.peek() || demandStopped.peek() === "graphics") {
+    if (!demandStopped.peek()) {
       demandStopped.value = updated ? "updated" : isMemoryFailure(why) ? "memory" : "error";
       clock?.setRunning(false); // T-2657: paused once; the player may run it again
+      // (T-2843: the pause is demand's now, so graphics coming back do not run the clock again)
+      graphicsPaused = false;
     }
   }
 }
@@ -432,9 +498,9 @@ export const STALL_MS = Number(typeof location === "undefined" ? 0 : new URLSear
 export interface ZoneStep { step: string; leftMs: number | null; at: number }
 export const zoneSteps = signal<ReadonlyMap<CityId, ZoneStep>>(new Map());
 /** T-2524: the running whole solve's time still expected (a load's, or the same network solved again after
- * a cached result), as of `at`; null when no such solve runs or there is no estimate. T-4264: `bounded` when its
- * workers' units bound it (game/editLeft.ts `editLeftOf`), not the model's guess. */
-export const solveLeft = signal<{ version: number; leftMs: number; at: number; bounded?: boolean } | null>(null);
+ * a cached result), as of `at`; null when no such solve runs or there is no estimate. T-6202: `measured` when its
+ * passes measure it (game/loadBarCore.ts `passesLeft`), not the model's guess. */
+export const solveLeft = signal<{ version: number; leftMs: number; at: number; measured: boolean } | null>(null);
 /** The quiet since the last step, ms, once it is STALL_MS or more; else 0. */
 export const stalledMs = (now = performance.now()) => (now - stepAt >= STALL_MS ? now - stepAt : 0);
 /** T-2524: a load's hover lines after its name: the stage, then the time left counted down from `at`, or once
@@ -504,6 +570,7 @@ export function loadNoSimd() {
 
 /** Carry on without demand after a failed startup (the loading screen's second button). */
 export function continueWithoutDemand() {
+  cardDismissed.value = false;
   clock?.setHeld(false);
   gameReady.value = true;
   startup.value = "ready";

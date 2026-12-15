@@ -14,7 +14,7 @@ import { isRoutedTileJson, openMapTiles } from "./openMapTiles";
 
 /** The roads a bus or tram drives (T-3172: any road in the data): `DRIVE_CLASSES` (streets, service ways of
  * every kind, tracks, bus guideways), pedestrian streets, and motorways (T-2469: most long bridges and
- * tunnels are motorways, and their approaches too), which a click lands on only where no street is near. */
+ * tunnels are motorways, and their approaches too), which a click lands on when it is nearer the motorway than a street, not on a street under it (`RoadGraph.snapCost`). */
 const busRoad: RoadKeep = (cls, _brunnel, _service, _access, subclass) =>
   cls === "trunk" ? TRUNK : DRIVE_CLASSES.has(cls) || (cls === "path" && subclass === PEDESTRIAN) ? 1 : cls === "motorway" ? MOTORWAY : 0;
 
@@ -33,7 +33,7 @@ export const busRoadFilter = (motorways = true): unknown[] => [
   ["all", ["==", ["get", "class"], "path"], ["==", ["get", "subclass"], PEDESTRIAN]],
 ];
 
-/** T-3829: the roads a bus runs at highway speed (`RoadGraph.fastEdge`: trunk roads and motorways, their ramps
+/** T-3829: the roads a bus runs at highway speed (`RoadGraph.stretch`: trunk roads and motorways, their ramps
  * too, which the tiles class as the road itself), as a MapLibre expression; every other road takes its speed from
  * the place, not its class. */
 export const FAST_ROAD_CLASSES = ["trunk", "motorway"];
@@ -88,8 +88,8 @@ export interface Leg {
   ready: boolean;
   /** road metres (the straight line's length when it is straight) */
   m: number;
-  /** per stretch between points of `pts`, on a trunk road (T-2904); absent for none */
-  fast?: boolean[];
+  /** Saved trunk and busway bits per stretch between points. */
+  flags?: number[];
   /** ready but with no road: why, and `pts` is the straight line */
   refused?: BusRefusal;
 }
@@ -350,14 +350,27 @@ export class BusRoads {
     if (!this.need(x0, y0, x1, y1)) return none(false);
     this.fresh();
     const t0 = performance.now();
-    // the nearest streets by each end (the nearest alone can be a stub joined to nothing)
-    // (one a road: a segment touching one taken, as a curved road's next one does, is skipped)
+    // the nearest streets by each end (the nearest alone can be a stub joined to nothing);
+    // skip only a continuation of the same road at a shared node, keeping perpendicular cross-streets
+    const cosSame = Math.cos(minTurn);
     const near = (x: number, y: number) => {
-      const out: Snap[] = [], seen = new Set<number>(), g = this.graph;
+      const out: Snap[] = [], seen = new Map<number, [number, number][]>(), g = this.graph;
+      const sameAt = (n: number, ux: number, uy: number) =>
+        seen.get(n)?.some(([vx, vy]) => Math.abs(ux * vx + uy * vy) >= cosSame) ?? false;
+      const mark = (n: number, ux: number, uy: number) => {
+        const list = seen.get(n);
+        if (list) list.push([ux, uy]);
+        else seen.set(n, [[ux, uy]]);
+      };
       for (const s of g.snapsWithin(x, y, SNAP_M / mpu, !motorways)) {
-        const a = g.ea[s.edge], b = g.eb[s.edge], touches = seen.has(a) || seen.has(b);
-        seen.add(a).add(b);
-        if (touches) continue;
+        const a = g.ea[s.edge], b = g.eb[s.edge];
+        const dx = g.gx[b] - g.gx[a], dy = g.gy[b] - g.gy[a], l = Math.hypot(dx, dy);
+        if (l === 0) continue;
+        const ux = dx / l, uy = dy / l;
+        const same = sameAt(a, ux, uy) || sameAt(b, ux, uy);
+        mark(a, ux, uy);
+        mark(b, ux, uy);
+        if (same) continue;
         out.push(s);
         if (out.length >= TRAM_ALTS) break;
       }
@@ -380,7 +393,7 @@ export class BusRoads {
   }
 
   /** T-3378: the road a BRT station placed by `p` stands beside: the nearest road within `m` ground metres (a
-   * motorway counted further off, as for a click), as its nearest point and a point 10 m along it; null where there
+   * motorway weighed as for a click, `RoadGraph.snapCost`), as its nearest point and a point 10 m along it; null where there
    * is none, undefined while the tiles load. */
   kerb(p: Pt, m: number): { at: Pt; along: Pt } | null | undefined {
     if (!this.look(p)) return undefined;
@@ -442,7 +455,7 @@ export class BusRoads {
           const r: number[] = [];
           for (let i = got.pts.length - 2; i >= 0; i -= 2) r.push(got.pts[i], got.pts[i + 1]);
           got.pts = r;
-          got.fast?.reverse();
+          got.flags?.reverse();
         }
         path = got;
       } else if (!path && free) {
@@ -453,11 +466,11 @@ export class BusRoads {
         path = alts.length === 0 ? null : free === "b" ? this.graph.path(sa, sb, cap + SNAP_PEN * SNAP_M, alts, pen) : this.graph.path(sa, sb, cap + SNAP_PEN * SNAP_M, [], pen, alts);
       }
       if (path) {
-        const thinned = path.fast ? thinFlagged(path.pts, path.fast, THIN_M / mpu) : { pts: thin(path.pts, THIN_M / mpu), flags: undefined };
+        const thinned = path.flags ? thinFlagged(path.pts, path.flags, THIN_M / mpu) : { pts: thin(path.pts, THIN_M / mpu), flags: undefined };
         const pts = thinned.pts;
         const ll: number[] = [];
         for (let i = 0; i < pts.length; i += 2) ll.push(lngOf(pts[i]), latOf(pts[i + 1]));
-        out = { pts: ll, road: true, ready: true, m: path.m, fast: thinned.flags?.some(Boolean) ? thinned.flags : undefined };
+        out = { pts: ll, road: true, ready: true, m: path.m, flags: thinned.flags?.some(Boolean) ? thinned.flags : undefined };
       }
     }
     const ms = performance.now() - t0;

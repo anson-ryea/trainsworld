@@ -2,114 +2,241 @@
 
 use super::*;
 
-/// The first arrival on either side (and on either one), with the same tie order as a single hop.
-#[cfg(feature = "track-api")]
-pub(crate) struct PathTree {
-    arrivals: Vec<[u32; 3]>,
-    prev: Vec<u32>,
+/// A route search over track ends (T-4033): its states are path entries, held by derived edge (a part of a track,
+/// T-4037) and direction. Ties pop in app entry order (`app_entry`, then the entry), as when an entry named only a
+/// piece, so routes of equal time come out as they did.
+struct Search<'a> {
+    net: &'a Network,
+    buf: Buf,
 }
 
-#[cfg(feature = "track-api")]
-impl PathTree {
-    pub(crate) fn path(&self, to: u32, want: Option<u8>) -> Option<(Vec<u32>, u8)> {
-        let arrivals = self.arrivals[to as usize];
-        let end = arrivals[want.unwrap_or(2) as usize];
-        if end == u32::MAX {
-            return None;
+/// A search's tables, kept between searches (`POOL`) so each starts from clean ones without filling them again: a
+/// route search on a big network touches a few hundred of its states.
+#[derive(Default)]
+struct Buf {
+    dist: Vec<f64>,
+    /// The entry each state was reached from (`PathEntry::raw`), 0 for none.
+    prev: Vec<u64>,
+    touched: Vec<u32>,
+    heap: BinaryHeap<Step>,
+}
+
+thread_local! {
+    static POOL: std::cell::RefCell<Vec<Buf>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+impl Drop for Search<'_> {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        for &i in &buf.touched {
+            buf.dist[i as usize] = f64::INFINITY;
+            buf.prev[i as usize] = 0;
         }
-        Some((path_to(&self.prev, end), u8::from(end != arrivals[0])))
+        buf.touched.clear();
+        buf.heap.clear();
+        POOL.with(|p| p.borrow_mut().push(buf));
     }
 }
 
-fn path_to(prev: &[u32], mut edge: u32) -> Vec<u32> {
-    let mut path = vec![edge];
-    while prev[edge as usize] != u32::MAX {
-        edge = prev[edge as usize];
-        path.push(edge);
+/// A heap entry: the time, the tie order (app entry, then entry) and the state's index.
+struct Step(f64, u64, u32);
+impl PartialEq for Step {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
     }
-    path.reverse();
-    path
 }
+impl Eq for Step {}
+impl PartialOrd for Step {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Step {
+    fn cmp(&self, o: &Self) -> Ordering {
+        o.0.total_cmp(&self.0).then(o.1.cmp(&self.1))
+    }
+}
+
+impl<'a> Search<'a> {
+    fn new(net: &'a Network) -> Search<'a> {
+        let n = 2 * net.d_slots();
+        let mut buf = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+        if buf.dist.len() < n {
+            buf.dist.resize(n, f64::INFINITY);
+            buf.prev.resize(n, 0);
+        }
+        Search { net, buf }
+    }
+
+    #[inline]
+    fn index(&self, d: u32, p: PathEntry) -> usize {
+        self.net.d_slot(d) * 2 + path_dir(p) as usize
+    }
+
+    fn at(&self, p: PathEntry) -> Option<usize> {
+        self.net.entry_d(p).map(|d| self.index(d, p))
+    }
+
+    /// Entry `p` on derived edge `d` reached at `t` s from entry `from` (None at the start), where that is sooner
+    /// than before.
+    fn reach(&mut self, p: PathEntry, d: u32, t: f64, from: Option<PathEntry>) -> bool {
+        let i = self.index(d, p);
+        let b = &mut self.buf;
+        if t < b.dist[i] {
+            if b.dist[i] == f64::INFINITY {
+                b.touched.push(i as u32);
+            }
+            b.dist[i] = t;
+            b.prev[i] = from.map_or(0, |q| q.raw());
+            b.heap.push(Step(t, p.app_order(), i as u32));
+            return true;
+        }
+        false
+    }
+
+    /// `reach` for an entry whose derived edge is not known yet (a search's start), at its running time plus `extra`.
+    fn start(&mut self, p: PathEntry, extra: f64) {
+        if let Some(d) = self.net.entry_d(p) {
+            self.reach(p, d, self.net.entry_d_time(p, d) + extra, None);
+        }
+    }
+
+    /// The next entry to settle: its time, the entry and its derived edge.
+    fn pop(&mut self) -> Option<(f64, PathEntry, u32)> {
+        while let Some(Step(t, o, i)) = self.buf.heap.pop() {
+            if t <= self.buf.dist[i as usize] {
+                return Some((t, PathEntry::from_app_order(o), self.net.d_of_slot(i as usize / 2)));
+            }
+        }
+        None
+    }
+
+    fn path_to(&self, p: PathEntry) -> Vec<PathEntry> {
+        let mut out = vec![p];
+        let mut cur = p;
+        while let Some(q) = self.at(cur).map(|i| self.buf.prev[i]).filter(|&q| q != 0).map(PathEntry::from_raw) {
+            out.push(q);
+            cur = q;
+        }
+        out.reverse();
+        out
+    }
+}
+
 
 impl Network {
-    /// The constructed station or edge set is complete for a line: it can carry trains.
+    pub fn bus_busways(&self, l: u32, ways: impl FnOnce() -> std::sync::Arc<bus::busway::Busways>) -> Vec<u32> {
+        let Some(r) = self.line_bus.get(l as usize).and_then(|b| b.as_ref()) else { return vec![] };
+        if !r.kinds.iter().any(|k| k & bus::K_BUSWAY != 0) {
+            return vec![];
+        }
+        bus::route_busways(self, &ways(), &r.points, &r.kinds)
+    }
+
     pub fn line_constructed(&self, l: u32) -> bool {
+        self.line_constructed_with(l, || self.busways())
+    }
+
+    /// A bus service can reuse the grid it already looked up for speed.
+    pub fn line_constructed_with(&self, l: u32, ways: impl FnOnce() -> std::sync::Arc<bus::busway::Busways>) -> bool {
         if let Some(r) = self.line_bus.get(l as usize).and_then(|b| b.as_ref()) {
-            return r.built;
+            return r.built && self.bus_busways(l, ways).iter().all(|&e| self.edge_built[e as usize]);
         }
         if let Some(r) = self.line_ferry.get(l as usize).and_then(|f| f.as_ref()) {
-            return r.built && self.line_stops(l).iter().all(|&s| self.node_ok(s) && self.node_built[s as usize]);
+            return r.built && self.line_stops(l).iter().all(|&s| self.node_ok(s) && self.station_built(s));
         }
-        self.line_path(l).iter().all(|&p| self.edge_ok(path_edge(p)) && self.edge_built[path_edge(p) as usize])
-            && self.back_only_edges(l).iter().all(|&e| self.edge_ok(e) && self.edge_built[e as usize])
-            && self.line_stops(l).iter().all(|&s| self.node_ok(s) && self.node_built[s as usize])
+        self.line_path(l).iter().all(|&p| self.entry_built(p)) && self.back_built(l) && self.line_stops(l).iter().all(|&s| self.node_ok(s) && self.station_built(s) && self.stop_platforms_built(l, s))
     }
 
-    /// T-3474: the part of a rail line's plan its trains run. A constructed line runs all of it; one
-    /// that is not runs the longest stretch of consecutive constructed stops joined by constructed
-    /// track with a constructed way back (ties to more stops, then the earlier). None while no two
-    /// stops are joined so (the whole plan is previewed), and for buses and ferries. A built arc of
-    /// a loop is an open line, run both ways.
-    pub fn line_stretch(&self, l: u32) -> Option<Stretch> {
-        let i = l as usize;
-        if !self.line_ok(l) || self.line_bus[i].is_some() || self.line_ferry[i].is_some() {
-            return None;
+    /// T-5066: whether every stop line `l` makes at constructed station `s` can run on constructed platforms
+    /// (ignoring `face_blueprint` platforms, so an existing line passing a new blueprint platform keeps running
+    /// while a line that only stops or turns on one waits for Construct).
+    fn stop_platforms_built(&self, l: u32, s: u32) -> bool {
+        if !self.has_blueprint_platforms(s) {
+            return true;
         }
         let (stops, path) = (self.line_stops(l), self.line_path(l));
-        if stops.len() < 2 || path.is_empty() {
-            return None;
+        if path.is_empty() {
+            return true;
         }
-        if self.line_constructed(l) {
-            return Some(Stretch { stop0: 0, stop1: stops.len() as u32, path0: 0, path1: path.len() as u32 });
-        }
-        let built_stop = |s: u32| self.node_ok(s) && self.node_built[s as usize];
-        let built_edge = |e: u32| self.edge_ok(e) && self.edge_built[e as usize];
-        if stops.iter().filter(|&&s| built_stop(s)).count() < 2 {
-            return None;
-        }
+        let rules = self.line_rules(l);
+        let circle = stops_loop_kind(stops, self.line_balloon(l)) == LoopKind::Circle;
         let nodes: Vec<u32> = std::iter::once(self.path_nodes(path[0]).0).chain(path.iter().map(|&p| self.path_nodes(p).1)).collect();
-        let ones = self.line_ones(l);
-        let (pos, _) = self.match_run(&nodes, stops, &self.stop_reversals(path), ones, path)?;
-        let mut best: Option<(Stretch, f64, usize)> = None;
-        for a in 0..stops.len() {
-            if !built_stop(stops[a]) {
+        let fwd_stops = crate::track::runs::run_nodes(self.line_runs(l), stops, 0);
+        let turns = self.stop_reversals(&fwd_stops, path);
+        let Some((at, _)) = self.match_run(&nodes, &fwd_stops, &turns, rules, path) else { return true };
+        let idx: Vec<u32> = at.iter().map(|&k| k as u32).collect();
+        let fwd = self.run_passes_as(path, &idx, circle, true);
+        let rev = if self.line_runs_once(l) {
+            None
+        } else if let Some((rs, b)) = self.back_run(l) {
+            if b.is_empty() {
+                None
+            } else {
+                let rnodes: Vec<u32> = std::iter::once(self.path_nodes(b[0]).0).chain(b.iter().map(|&p| self.path_nodes(p).1)).collect();
+                self.match_run(&rnodes, &rs, &self.stop_reversals(&rs, &b), rules, &b).map(|(ra, _)| {
+                    let mut r = self.run_passes_as(&b, &ra.into_iter().map(|k| k as u32).collect::<Vec<_>>(), circle, true);
+                    r.reverse();
+                    r
+                })
+            }
+        } else {
+            None
+        };
+        let n = stops.len();
+        let pturns = self.path_reversals(path);
+        let asym = rev.as_ref().is_some_and(|r| r.len() != n) || self.exact_asymmetric(l);
+        for j in 0..n {
+            if stops[j] != s {
                 continue;
             }
-            let (mut end, mut len) = (pos[a], 0.0);
-            for b in a + 1..stops.len() {
-                let next = pos[b];
-                // a stop passed twice (a balloon, a loop back past its first stop) ends the stretch
-                if !built_stop(stops[b]) || next <= end || !path[end..next].iter().all(|&p| built_edge(path_edge(p))) {
-                    break;
+            let end = j == 0 || j + 1 == n || pturns.contains(&at[j]);
+            if asym {
+                if fwd[j] {
+                    return false;
                 }
-                len += path[end..next].iter().map(|&p| self.edge_len[path_edge(p) as usize]).sum::<f64>();
-                end = next;
-                let (ss, sp) = (&stops[a..=b], &path[pos[a]..end]);
-                let once = self.runs_once(l, ss, sp);
-                if !once && !self.back_run_of(ss, sp, ones).is_some_and(|(_, back)| back.iter().all(|&p| built_edge(path_edge(p)))) {
-                    continue;
-                }
-                let n = b - a + 1;
-                if best.map_or(true, |(_, been, m)| len > been + 1e-9 || ((len - been).abs() <= 1e-9 && n > m)) {
-                    best = Some((Stretch { stop0: a as u32, stop1: b as u32 + 1, path0: pos[a] as u32, path1: end as u32 }, len, n));
-                }
+                continue;
+            }
+            let passed = fwd[j] && rev.as_ref().map_or(true, |r| r[j]);
+            if passed || (end && (fwd[j] || rev.as_ref().is_some_and(|r| r[j]))) {
+                return false;
             }
         }
-        best.map(|b| b.0)
+        true
     }
 
-    /// T-3474: a line runs part of its plan only: its stretch is not the whole of it.
-    pub fn stretch_is_part(&self, l: u32, s: &Stretch) -> bool {
-        s.stop0 != 0 || s.stop1 as usize != self.line_stops(l).len() || s.path0 != 0 || s.path1 as usize != self.line_path(l).len()
+    /// Whether rail line `l`'s two runs share no common stop order (`runs::asymmetric`).
+    pub fn exact_asymmetric(&self, l: u32) -> bool {
+        let i = l as usize;
+        if !self.line_ok(l) || self.is_bus(l) || self.is_ferry(l) || self.line_runs_once(l) {
+            return false;
+        }
+        crate::track::runs::asymmetric(self, &self.line_runs[i], self.line_exact[i], self.line_stops(l), self.line_path(l), false)
+    }
+
+    /// Whether a rail line's return run is on constructed track and stations (its stored `line_back`).
+    fn back_built(&self, l: u32) -> bool {
+        self.line_runs_once(l)
+            || self.line_back.get(l as usize).and_then(|b| b.as_ref()).is_some_and(|b| {
+                b.path.iter().all(|&p| self.entry_built(p)) && b.stops.iter().all(|&s| self.node_ok(s) && self.station_built(s))
+            })
+    }
+
+    /// Stop places `(pos, end_of)` along `path` as path indices for line `l` run `r` (`0` forward, `1` return),
+    /// using `match_run` with run `r`'s stop rules.
+    pub(crate) fn stop_places(&self, l: u32, r: u8, stops: &[u32], path: &[PathEntry]) -> Option<(Vec<usize>, Vec<usize>)> {
+        let rules = if r == 0 { self.line_rules(l) } else { self.line_rules(l).for_run(1) };
+        let sn = self.stop_nodes_for(path, stops);
+        let (at, _) = self.match_run(&sn.nodes, stops, &self.stop_turns(&sn, path), rules, &sn.arr)?;
+        let pos = at.iter().map(|&k| sn.path_from(k)).collect();
+        let end_of = at.iter().map(|&k| sn.path_to(k)).collect();
+        Some((pos, end_of))
     }
 
     /// The edges only a rail line's return run takes, round one-way track such as a flyover's other
     /// leg (T-3422): they must be constructed for it to run, as its path's are.
     pub fn back_only_edges(&self, l: u32) -> Vec<u32> {
         let path = self.line_path(l);
-        if self.line_runs_once(l) || path.iter().all(|&p| self.dir_ok(p ^ 1)) {
-            return vec![];
-        }
         let Some(back) = self.back_path(l) else { return vec![] };
         let mut out: Vec<u32> = back.iter().map(|&p| path_edge(p)).filter(|e| !path.iter().any(|&p| path_edge(p) == *e)).collect();
         out.sort_unstable();
@@ -119,74 +246,53 @@ impl Network {
 
     /// The point of an edge nearest to (x, y): chainage and distance, m.
     pub fn project(&self, e: u32, x: f64, y: f64) -> (f64, f64) {
+        // T-4248: the copy of the point nearest the edge, whose pieces run on from its a end
+        let x = frame::near_x(x, self.node_x[self.edge_a[e as usize] as usize]);
         geom::project(self.edge_pieces(e), x, y)
     }
 
     // ---------------------------------------------------------------- routing
 
-    /// Whether a path entry (edge, direction) may run: a lane of the piece runs its way (not
-    /// against one-way single track, T-3094).
-    pub fn dir_ok(&self, p: u32) -> bool {
-        self.lane_of(p).is_some()
+    /// Whether a path entry (edge, direction) may run: a track of the piece runs its way (not
+    /// against one-way single track, T-3094), or it is a stub turn's wrong-way leg (T-5415).
+    pub fn dir_ok(&self, p: PathEntry) -> bool {
+        self.entry_track(p).is_some()
     }
 
-    /// A rail line whose trains run its path once round, one way: a loop set to run one way (T-2981),
-    /// or one whose track takes it round only one way (`runs_once`).
+    /// A rail line whose trains run its path once round, one way: a loop set to run one way (T-2981)
+    /// or a balloon (`runs_once`).
     pub fn line_runs_once(&self, l: u32) -> bool {
         self.runs_once(l, self.line_stops(l), self.line_path(l))
     }
 
-    /// Whether line `l` run over `stops` and `path` (its plan or the stretch it runs) is a loop that
-    /// runs once round, one way: set so (T-2981), or set both ways where its return run cannot go
-    /// round the other way as run 0 goes round (T-3835): one-way track sends it round again, or back
-    /// at a station partway, which no player means by a loop.
-    pub fn runs_once(&self, l: u32, stops: &[u32], path: &[u32]) -> bool {
-        self.loop_kind(stops, path) != LoopKind::None && (self.line_one_way.get(l as usize).copied().unwrap_or(false) || !self.back_laps(stops, path, self.line_ones(l)))
+    /// Whether line `l` run over `stops` and `path` is a loop set to run once round, one way (one way or balloon).
+    pub fn runs_once(&self, l: u32, stops: &[u32], path: &[PathEntry]) -> bool {
+        stops_closed(stops)
+            && !path.is_empty()
+            && (self.line_one_way.get(l as usize).copied().unwrap_or(false) || self.line_balloon(l))
     }
 
-    /// T-3835: a loop's return run goes round once as run 0 does: its path run backward runs, or the
-    /// way back `back_run_of` finds turns back no more often than run 0's path and passes the first
-    /// stop no more often (no second lap).
-    pub fn back_laps(&self, stops: &[u32], path: &[u32], ones: &[(u32, u8)]) -> bool {
-        if path.iter().all(|&p| self.dir_ok(p ^ 1)) {
-            return true;
+    /// Line `l`'s stored return path (`back_run`).
+    pub fn back_path(&self, l: u32) -> Option<Vec<PathEntry>> {
+        self.back_run(l).map(|r| r.1)
+    }
+
+    /// Return path for a line whose forward run is `(stops, path)` and stored return is `stored`:
+    /// `stored` when non-empty, otherwise `path` reversed entry by entry (`reverse_entry`) for an open line,
+    /// and empty for a closed loop with no stored return.
+    pub fn return_path(&self, stops: &[u32], path: &[PathEntry], stored: Option<&[PathEntry]>) -> Vec<PathEntry> {
+        if let Some(b) = stored.filter(|b| !b.is_empty()) {
+            return b.to_vec();
         }
-        let Some((_, back)) = self.back_run_of(stops, path, ones) else { return false };
-        let first = stops[0];
-        let passes = |p: &[u32]| p.iter().filter(|&&e| self.path_nodes(e).1 == first).count();
-        self.path_reversals(&back).len() <= self.path_reversals(path).len() && passes(&back) <= passes(path)
+        if stops_closed(stops) {
+            return vec![];
+        }
+        path.iter().rev().map(|&p| self.reverse_entry(p)).collect()
     }
 
-    /// T-4000: whether line `l` runs over `stops` and `path`, by `check_line`'s rules (a way back
-    /// included). A removal reroutes a line only onto such a path, else leaves it broken: a reroute
-    /// `check_line` refuses would refuse the removal.
-    pub fn route_runs(&self, l: u32, stops: &[u32], path: &[u32]) -> bool {
-        self.check_route(l, stops, path, self.runs_once(l, stops, path)).is_ok()
-    }
-
-    /// A loop set to run one way (T-2981), over `stops` and `path`, whatever its track allows.
-    pub(super) fn set_once(&self, l: u32, stops: &[u32], path: &[u32]) -> bool {
-        self.line_one_way.get(l as usize).copied().unwrap_or(false) && self.loop_kind(stops, path) != LoopKind::None
-    }
-
-    /// The path of a line's return run (T-3094): its path run backward, or where that runs against a
-    /// one-way track, the route back through its run 1 stops (`back_run_of`, T-3348). None when
-    /// there is no way back.
-    pub fn back_path_of(&self, stops: &[u32], path: &[u32], ones: &[(u32, u8)]) -> Option<Vec<u32>> {
-        self.back_run_of(stops, path, ones).map(|r| r.1)
-    }
-
-    pub fn back_path(&self, l: u32) -> Option<Vec<u32>> {
-        self.back_path_of(self.line_stops(l), self.line_path(l), self.line_ones(l))
-    }
-
-    /// Rail lines whose return run takes a way of its own, round one-way track: their tracks are not
-    /// all on `lines_on_edge`, so an edit rebuilds them whatever it touches.
-    pub fn back_lines(&self) -> Vec<u32> {
-        // T-3348: a run may stop at a station beside a stop whose platform is not on its way, which
-        // may leave the path, and an edit anywhere near may add or take one
-        let beside = |l: u32| self.line_stops(l).iter().any(|&s| self.node_ok(s) && self.way_limited(s));
-        if (0..self.edge_count() as u32).all(|e| self.edge_way(e) == 0) && !self.node_one.iter().any(|&o| o != 0) {
+    /// Rail lines whose kept return run (`line_back`) runs over any of `edges` (sorted).
+    pub fn back_over(&self, edges: &[u32]) -> Vec<u32> {
+        if edges.is_empty() {
             return vec![];
         }
         (0..self.line_count() as u32)
@@ -194,159 +300,99 @@ impl Network {
                 self.line_ok(l)
                     && self.line_bus.get(l as usize).map_or(true, |b| b.is_none())
                     && self.line_ferry.get(l as usize).map_or(true, |f| f.is_none())
-                    && (self.line_path(l).iter().any(|&p| !self.dir_ok(p ^ 1)) || beside(l))
-                    // (a loop run one way by its track stays: track built anywhere may give it a way back, T-3835)
-                    && !(self.set_once(l, self.line_stops(l), self.line_path(l)) && self.stretch_set_once(l))
+                    && self.line_back[l as usize].as_ref().is_some_and(|b| b.path.iter().any(|&p| edges.binary_search(&path_edge(p)).is_ok()))
             })
             .collect()
     }
 
-    /// T-3474: `line_runs_once` for the part of the plan its trains run: a loop's built arc runs
-    /// both ways.
-    pub fn stretch_runs_once(&self, l: u32) -> bool {
-        match self.line_stretch(l) {
-            Some(s) => self.runs_once(l, s.stops(self.line_stops(l)), s.path(self.line_path(l))),
-            None => self.line_runs_once(l),
+    /// T-3954: the rail lines an edit of the pieces `edges` (sorted) may change the return run of, beyond the lines
+    /// whose own path runs over them: those keeping a routed return over one of them (`line_back`), and those stopping
+    /// beside a one-way platform (`way_beside`).
+    pub fn back_watch(&self, edges: &[u32]) -> Vec<u32> {
+        let over = |l: u32| self.line_back[l as usize].as_ref().is_some_and(|b| b.path.iter().any(|&p| edges.binary_search(&path_edge(p)).is_ok()));
+        let any_one_way = self.any_one_way();
+        (0..self.line_count() as u32)
+            .filter(|&l| {
+                self.line_ok(l)
+                    && self.line_bus.get(l as usize).map_or(true, |b| b.is_none())
+                    && self.line_ferry.get(l as usize).map_or(true, |f| f.is_none())
+                    && (over(l) || (any_one_way && self.way_beside(l)))
+            })
+            .collect()
+    }
+
+    /// `back_watch`'s two reasons to look beyond the edited pieces, anywhere: a track with no partner (one-way single
+    /// track, a double running one way, the odd track of three: `partner_entry` gives none) or a station whose platform
+    /// serves one way (`way_limited`, so `way_beside`).
+    pub(crate) fn any_one_way(&self) -> bool {
+        #[cfg(test)]
+        crate::track::scans::note(crate::track::scans::Scan::AnyOneWay);
+        (0..self.edge_count() as u32).any(|e| self.edge_ok(e) && self.piece_tracks(e).any(|t| self.track(t).partner.is_none()))
+            || (0..self.node_count() as u32).any(|n| self.node_ok(n) && self.platform_len(n) > 0 && self.way_limited(n))
+    }
+
+    /// T-3348: line `l` stops at a station whose platform serves one way, or has a stand-in stop in its runs
+    /// (which an edit near may take away, `TrackWorld::pick_ops`), and an edit anywhere
+    /// near may add or take one: such a line's runs are rebuilt after every edit.
+    pub fn way_beside(&self, l: u32) -> bool {
+        self.line_runs(l).iter().flatten().any(|s| s.serves != s.node) || self.line_stops(l).iter().any(|&s| self.node_ok(s) && self.way_limited(s))
+    }
+
+    /// T-4036: the running time over chainage `s0..s1` of piece `e`, s: its share of `edge_time` by the speed limits
+    /// there.
+    pub fn piece_time(&self, e: u32, s0: f64, s1: f64) -> f64 {
+        let i = e as usize;
+        let len = self.edge_len[i];
+        if s0 <= 0.0 && s1 >= len {
+            return self.edge_time[i];
         }
-    }
-
-    /// `stretch_runs_once` by the line's setting alone.
-    pub(super) fn stretch_set_once(&self, l: u32) -> bool {
-        match self.line_stretch(l) {
-            Some(s) => self.set_once(l, s.stops(self.line_stops(l)), s.path(self.line_path(l))),
-            None => self.set_once(l, self.line_stops(l), self.line_path(l)),
+        let lims = self.edge_limits(e, self.v_cap(e));
+        let over = |a: f64, b: f64| lims.iter().map(|l| (l.s1.min(b) - l.s0.max(a)).max(0.0) / l.v.max(1e-6)).sum::<f64>();
+        let all = over(0.0, len);
+        if all <= 0.0 {
+            return self.edge_time[i] * (s1 - s0).max(0.0) / len.max(1e-9);
         }
+        self.edge_time[i] * over(s0, s1) / all
     }
 
-    /// Fastest path from `from` to `to` over valid moves, by speed-limit running time. `arrived`
-    /// is the side the train came in on at `from`, or None at a line's first stop. It leaves on
-    /// the other side, or turns back there at `REVERSAL_SEARCH_S` extra; on the way it may turn
-    /// back at a track end at the same cost, a station there or not (T-797, T-3595: never at a
-    /// through station it passes or a junction). Returns the path and the side it arrives on at `to`.
-    /// Tram track only for a hop to or from a tram stop (T-3889).
-    pub fn find_path(&self, from: u32, to: u32, arrived: Option<u8>) -> Option<(Vec<u32>, u8)> {
-        self.find_path_side(from, to, arrived, None, self.tram_stop(from) || self.tram_stop(to))
-    }
-
-    /// `find_path` arriving at `to` on the side `want` when given (T-798: a loop's closing hop
-    /// arrives so the train carries on round). `tram`: the hop is a tram line's, which may run on
-    /// any track; else it keeps off tram track (T-3889).
-    pub fn find_path_side(&self, from: u32, to: u32, arrived: Option<u8>, want: Option<u8>, tram: bool) -> Option<(Vec<u32>, u8)> {
-        let (prev, hit) = self.search_paths(from, arrived, tram, |node, _, side| node == to && want.map_or(true, |w| w == side));
-        hit.map(|(edge, side)| (path_to(&prev, edge), side))
-    }
-
-    #[cfg(feature = "track-api")]
-    pub(crate) fn path_tree(&self, from: u32, arrived: Option<u8>, tram: bool) -> PathTree {
-        let mut arrivals = vec![[u32::MAX; 3]; self.node_count()];
-        let (prev, _) = self.search_paths(from, arrived, tram, |node, edge, side| {
-            let at = &mut arrivals[node as usize];
-            if at[side as usize] == u32::MAX {
-                at[side as usize] = edge;
-            }
-            if at[2] == u32::MAX {
-                at[2] = edge;
-            }
-            false
-        });
-        PathTree { arrivals, prev }
-    }
-
-    fn search_paths(
-        &self, from: u32, arrived: Option<u8>, tram: bool,
-        mut done: impl FnMut(u32, u32, u8) -> bool,
-    ) -> (Vec<u32>, Option<(u32, u8)>) {
-        let barred = |e: u32| self.edge_barred(e, tram);
-        let ne = self.edge_count();
-        let mut dist = vec![f64::INFINITY; 2 * ne];
-        let mut prev = vec![u32::MAX; 2 * ne];
-        let mut heap = BinaryHeap::new();
-        let p = &self.node_ports[from as usize];
-        for (k, &c) in p.ends().iter().enumerate() {
-            let turn = if arrived == Some(p.side[k]) { REVERSAL_SEARCH_S } else { 0.0 };
-            let (e, which) = (c >> 1, c & 1);
-            let st = e << 1 | which; // leaving from end a = direction 0
-            if !self.dir_ok(st) || barred(e) {
-                continue;
-            }
-            dist[st as usize] = self.edge_time[e as usize] + turn;
-            heap.push(Key(dist[st as usize], st));
+    /// Where a run leaving on `path` stands at its first stop, as every stop's `(side, place)` reads: the side it
+    /// arrived from and, where platforms name their tracks, the platform on the track it arrived on. `prev_last` is
+    /// the hop the train came in on (the other run's last; None on a loop or with no such run). Where that hop
+    /// stops at `path`'s first node, the train stands there as it arrived, whether it then turns at the platform or
+    /// runs on past it to turn (T-5467); else it turned at the platform, so it stands on the side it leaves by, on the
+    /// track a train turning into `path[0]` arrives on (`first_stop_point`).
+    pub fn start_stand(&self, prev_last: Option<PathEntry>, path: &[PathEntry]) -> Option<(u8, Option<u8>)> {
+        let &p0 = path.first()?;
+        let n = self.path_nodes(p0).0;
+        if let Some(arrived) = self.arrive_stand(prev_last, n) {
+            return Some(arrived);
         }
-        while let Some(Key(d, st)) = heap.pop() {
-            if d > dist[st as usize] {
-                continue;
-            }
-            let (node, arr, mut on) = self.moves_after(st);
-            let p = &self.node_ports[node as usize];
-            let arr_side = arr.map_or(0, |i| p.side[i]);
-            if done(node, st, arr_side) {
-                return (prev, Some((st, arr_side)));
-            }
-            // a train may turn back at a track end (T-797 B3, T-3595), the way it came
-            let back = if self.turn_end(node) { arr.or(Some(0)) } else { None };
-            if let Some(i) = back {
-                on |= (self.dir_ok(p.end[i]) as u8) << i;
-            }
-            for k in ends_in(on) {
-                let nst = p.end[k];
-                let e = nst >> 1;
-                if barred(e) {
-                    continue;
-                }
-                let nd = d + self.edge_time[e as usize] + if back == Some(k) { REVERSAL_SEARCH_S } else { 0.0 };
-                if nd < dist[nst as usize] {
-                    dist[nst as usize] = nd;
-                    prev[nst as usize] = st;
-                    heap.push(Key(nd, nst));
-                }
-            }
+        let side = self.leave_side(p0)?;
+        let by_track = self.node_ok(n) && self.by_track(n);
+        let place = if by_track { self.first_stop_point(n, p0).and_then(|sp| self.platform_place(n, sp.platform)) } else { None };
+        Some((side, place))
+    }
+
+    /// `start_stand` at stop `n` where the hop `prev_last` stops there as it arrives, else None.
+    pub(crate) fn arrive_stand(&self, prev_last: Option<PathEntry>, n: u32) -> Option<(u8, Option<u8>)> {
+        let p = prev_last.filter(|&p| self.path_nodes(p).1 == n)?;
+        let (side, t) = (self.arrive_side(p)?, self.entry_track(p)?);
+        self.stop_point(n, side, t)?;
+        Some((side, if self.node_ok(n) && self.by_track(n) { self.arrive_place(n, side, t) } else { None }))
+    }
+
+    /// Fill in a re-closed loop's cleared first stop (`side == EXACT_ONLY`) from where its routed `path` stands first
+    /// (`start_stand`, `prev_last` the hop it came in on).
+    pub fn fill_first_exact_stop(&self, run: &mut [RunStop], prev_last: Option<PathEntry>, path: &[PathEntry]) {
+        let Some(first) = run.first_mut() else { return };
+        if first.side != EXACT_ONLY {
+            return;
         }
-        (prev, None)
-    }
-
-    /// Fastest path through a list of stops, hop by hop; it may turn back at a stop.
-    pub fn route(&self, stops: &[u32], ones: &[(u32, u8)]) -> Option<Vec<u32>> {
-        if stops.iter().any(|&s| !self.node_ok(s) || self.node_platform[s as usize] == 0) { return None; }
-        self.route_hops(stops, ones).ok()
-    }
-
-    /// `route` over stops that are all stations, or the first hop with no path (T-2895: hop k runs
-    /// from stop k to stop k + 1). Past a one-way station on the way back's track (T-3565,
-    /// `route_legs`), and a one-way stop the player set (`ones`, T-3711) the other way.
-    pub fn route_hops(&self, stops: &[u32], ones: &[(u32, u8)]) -> Result<Vec<u32>, usize> {
-        self.route_hops_t(stops, ones, self.stops_tram(stops))
-    }
-
-    /// `route_hops` for a tram line's stops or a train line's (`tram`, T-3889: the whole line's, which
-    /// `stops` may be only part of).
-    pub fn route_hops_t(&self, stops: &[u32], ones: &[(u32, u8)], tram: bool) -> Result<Vec<u32>, usize> {
-        if let Some(p) = self.route_legs_t(stops, ones, tram) {
-            return Ok(p);
+        let Some((side, place)) = self.start_stand(prev_last, path) else { return };
+        first.side = side;
+        if self.by_track(first.node) {
+            first.place = place;
         }
-        self.route_hops_plain_t(stops, tram)
-    }
-
-    /// `route_hops` through every stop.
-    pub fn route_hops_plain(&self, stops: &[u32]) -> Result<Vec<u32>, usize> {
-        self.route_hops_plain_t(stops, self.stops_tram(stops))
-    }
-
-    pub fn route_hops_plain_t(&self, stops: &[u32], tram: bool) -> Result<Vec<u32>, usize> {
-        let mut path: Vec<u32> = vec![];
-        let mut side = None;
-        let closes = stops.len() >= 3 && stops[0] == stops[stops.len() - 1];
-        for (k, w) in stops.windows(2).enumerate() {
-            let want = if closes && k + 2 == stops.len() { self.carry_on_side(&path) } else { None };
-            let carry = want.and_then(|_| self.find_path_side(w[0], w[1], side, want, tram));
-            let plain = self.find_path_side(w[0], w[1], side, None, tram);
-            let (p, s) = match (carry, plain) {
-                (Some(c), Some(p)) => if self.carry_worth(&path, &c.0, &p.0) { c } else { p },
-                (c, p) => c.or(p).ok_or(k)?,
-            };
-            path.extend(p);
-            side = Some(s);
-        }
-        Ok(path)
     }
 
     /// Whether any track joins two nodes, whatever way a train would have to turn on it (T-2895).
@@ -355,19 +401,30 @@ impl Network {
     }
 
     /// `joined`, over rail track only unless `tram` (T-3889).
+    /// An anchor (T-4036) is joined to what its piece's ends are.
     pub fn joined_by(&self, a: u32, b: u32, tram: bool) -> bool {
+        let ends = |n: u32| match self.anchor_of(n).filter(|x| !self.edge_barred(x.0, tram)) {
+            Some((e, _)) => vec![self.edge_a[e as usize], self.edge_b[e as usize]],
+            None => vec![n],
+        };
+        let (from, to) = (ends(a), ends(b));
+        if self.anchor_of(a).is_some() && self.anchor_of(a).map(|x| x.0) == self.anchor_of(b).map(|x| x.0) {
+            return true;
+        }
         let mut seen = vec![false; self.node_count()];
-        let mut queue = vec![a];
-        seen[a as usize] = true;
+        let mut queue = from.clone();
+        for &n in &from {
+            seen[n as usize] = true;
+        }
         while let Some(n) = queue.pop() {
-            if n == b {
+            if to.contains(&n) {
                 return true;
             }
             for &c in self.node_ports[n as usize].ends() {
                 if self.edge_barred(c >> 1, tram) {
                     continue;
                 }
-                let m = self.path_nodes(c).1;
+                let m = self.end_node(c >> 1, 1 - (c & 1));
                 if !seen[m as usize] {
                     seen[m as usize] = true;
                     queue.push(m);
@@ -377,47 +434,24 @@ impl Network {
         false
     }
 
-    /// The side a path ending at its first node must arrive on to carry straight on into its first
-    /// entry (T-798: a circle line).
-    pub fn carry_on_side(&self, path: &[u32]) -> Option<u8> {
-        let &p0 = path.first()?;
-        self.port_side(path_edge(p0), path_dir(p0)).map(|s| 1 - s)
-    }
-
-    /// Whether a loop's closing hop that carries on round (`carry`) is taken over the plain one,
-    /// which may turn back at the first stop (`plain`), both leaving the end of `before`: when it is
-    /// at most `CARRY_SLACK_S` slower, so a closing never runs a long way round the network to avoid a
-    /// turn (T-3021). A plain hop that turns back on the way more often (where it leaves, or at a track
-    /// end) goes back over the line's own track and makes no loop at all: the carry is taken however
-    /// long, as a long stretch with no stops before the first stop would otherwise never close (T-4223).
-    pub fn carry_worth(&self, before: &[u32], carry: &[u32], plain: &[u32]) -> bool {
-        let turns = |hop: &[u32]| {
-            let mut p: Vec<u32> = before.last().copied().into_iter().collect();
-            p.extend_from_slice(hop);
-            self.path_reversals(&p).len()
-        };
-        let t = |p: &[u32]| p.iter().map(|&x| self.edge_time[path_edge(x) as usize]).sum::<f64>();
-        turns(plain) > turns(carry) || t(carry) <= t(plain) + CARRY_SLACK_S
-    }
-
     /// T-3021: the quickest way on from a path's last node, round a loop of track and back onto the
     /// path itself, never turning back, within `budget` s of track time: its entries and the index k
     /// into the path's node list where it rejoins. `back`: headed back toward the path's start (the
     /// train leaves node k over `path[k - 1]` the other way, k >= 1, the latest k where several
     /// fit); else carrying on along `path[k]` (a balloon's first pass, k <= `limit`, the earliest).
     /// Over tram track only for a tram line (`tram`, T-3889).
-    pub fn loop_back(&self, path: &[u32], back: bool, limit: usize, budget: f64, tram: bool) -> Option<(Vec<u32>, usize)> {
-        let barred = |c: u32| self.edge_barred(c >> 1, tram);
+    pub fn loop_back(&self, path: &[PathEntry], back: bool, limit: usize, budget: f64, tram: bool) -> Option<(Vec<PathEntry>, usize)> {
+        let barred = |p: PathEntry| self.edge_barred(path_edge(p), tram);
         let &last = path.last()?;
         let mut nodes = vec![self.path_nodes(path[0]).0];
         nodes.extend(path.iter().map(|&p| self.path_nodes(p).1));
-        self.port_side(path_edge(last), 1 - path_dir(last))?;
+        self.arrive_side(last)?;
         // per node of the path, the rejoins there: (k, the entry the train carries on into)
-        let mut want: std::collections::HashMap<u32, Vec<(usize, u32)>> = Default::default();
+        let mut want: std::collections::HashMap<u32, Vec<(usize, PathEntry)>> = Default::default();
         for k in 0..nodes.len().min(limit + 1) {
             let entry = if back {
                 if k == 0 { continue; }
-                path[k - 1] ^ 1
+                self.reverse_entry(path[k - 1])
             } else if k < path.len() {
                 path[k]
             } else {
@@ -425,63 +459,68 @@ impl Network {
             };
             want.entry(nodes[k]).or_default().push((k, entry));
         }
-        let ne = self.edge_count();
-        let mut dist = vec![f64::INFINITY; 2 * ne];
-        let mut prev = vec![u32::MAX; 2 * ne];
-        let mut heap = BinaryHeap::new();
-        let (node, _, on) = self.moves_after(last);
-        let p = &self.node_ports[node as usize];
-        for i in ends_in(on) {
-            let c = p.end[i];
-            if barred(c) {
-                continue;
+        let mut s = Search::new(self);
+        for (st, _) in self.moves_from(last) {
+            if !barred(st) {
+                s.start(st, 0.0);
             }
-            dist[c as usize] = self.edge_time[(c >> 1) as usize];
-            heap.push(Key(dist[c as usize], c));
         }
-        while let Some(Key(d, st)) = heap.pop() {
+        while let Some((d, st, t)) = s.pop() {
             if d > budget {
                 return None;
             }
-            if d > dist[st as usize] {
-                continue;
-            }
-            let (node, _, on) = self.moves_after(st);
-            let p = &self.node_ports[node as usize];
+            let (node, _) = self.arrive_at(st);
             if let Some(ks) = want.get(&node) {
-                let goes = |x: &&(usize, u32)| p.find(path_edge(x.1), path_dir(x.1)).is_some_and(|j| on >> j & 1 != 0);
+                let goes = |x: &&(usize, PathEntry)| self.table_from(st, t, false).chain(self.cut_from(st, t, false)).any(|m| m.0 == x.1);
                 let hit = if back { ks.iter().rev().find(goes) } else { ks.iter().find(goes) };
                 if let Some(&(k, _)) = hit {
-                    let mut out = vec![st];
-                    let mut cur = st;
-                    while prev[cur as usize] != u32::MAX {
-                        cur = prev[cur as usize];
-                        out.push(cur);
-                    }
-                    out.reverse();
-                    return Some((out, k));
+                    return Some((s.path_to(st), k));
                 }
             }
-            for i in ends_in(on) {
-                let c = p.end[i];
-                if barred(c) {
-                    continue;
-                }
-                let nd = d + self.edge_time[(c >> 1) as usize];
-                if nd < dist[c as usize] {
-                    dist[c as usize] = nd;
-                    prev[c as usize] = st;
-                    heap.push(Key(nd, c));
+            for (nst, _, nt) in self.table_from(st, t, false).chain(self.cut_from(st, t, false)) {
+                if !barred(nst) {
+                    s.reach(nst, nt, d + self.entry_d_time(nst, nt), Some(st));
                 }
             }
         }
         None
     }
 
+    /// Chainage spans of edge `e` that lie on a ramp (the height changes along them), as the edge is fitted now.
+    pub fn ramp_spans(&self, e: u32) -> Vec<(f64, f64)> {
+        let f = geom::with_ramps(self.edge_ramps(e), || self.fit(&self.edge_vertices(e)));
+        f.vert.windows(2).filter(|w| w[0][1] != w[1][1]).map(|w| (w[0][0], w[1][0])).collect()
+    }
+
+    /// Store the wanted fitted radius on any interior corner whose radius re-fitting would shift
+    /// (by more than 1 cm), repeating until no corner changes (at most one transition per corner).
+    pub(crate) fn keep_radii(&self, pis: &mut [Pi], want: &[f64]) {
+        debug_assert_eq!(pis.len(), want.len());
+        if pis.len() < 3 {
+            return;
+        }
+        loop {
+            let f = self.fit(pis);
+            let mut changed = false;
+            for j in 1..pis.len() - 1 {
+                if want[j] > 0.0 && (f.radius[j] - want[j]).abs() > 0.01 {
+                    let q = quant(want[j]);
+                    if pis[j].radius != q {
+                        pis[j].radius = q;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     /// Where to split an edge at chainage `s` without changing its geometry (notes/T-008.md 4.1):
     /// the new node, the first part (keeps the edge's id) and the second part. A split inside an
-    /// arc gets a new PI on each side with the arc's radius; the neighbouring PIs whose legs
-    /// change keep their current radius as a set one.
+    /// arc stores each half's radius at its own midpoint scale. Kept corners retain their fitted
+    /// radii except where the millimetre grid leaves too little room (T-1895).
     pub fn split_plan(&self, e: u32, s: f64) -> Result<(NodeData, EdgeData, EdgeData), Issue> {
         if !self.edge_ok(e) {
             return Err(Issue::NoSuchEdge { edge: e });
@@ -490,13 +529,11 @@ impl Network {
     }
 
     pub(super) fn split_plan_in(&self, e: u32, s: f64) -> Result<(NodeData, EdgeData, EdgeData), Issue> {
-        if self.edge_crossover[e as usize] {
-            return Err(Issue::Crossover { edge: e });
-        }
         let v = self.edge_vertices(e);
         let f = self.fit(&v);
         let mut s = s;
-        if s < SPLIT_ROOM || s > f.len - SPLIT_ROOM {
+        let room = SPLIT_ROOM..=f.len - SPLIT_ROOM;
+        if !room.contains(&s) {
             return Err(Issue::SplitPoint { edge: e });
         }
         // Snap to a piece boundary within 2 m, so new PIs are never a hair from the node.
@@ -516,57 +553,51 @@ impl Network {
         let piece = f.pieces[j];
         let (x, y, th) = piece.at(s - piece.s0);
         let node = NodeData { x: quant(x), y: quant(y), level, flying: false };
-        let freeze = |vv: &mut Vec<Pi>, k: usize, src: usize| {
-            if k > 0 && k < vv.len() - 1 && vv[k].radius == 0.0 && f.radius[src] > 0.0 {
-                vv[k].radius = quant(f.radius[src]);
-            }
-        };
         let marker = Pi::new(node.x, node.y, 0.0, level);
         let (mut p1, mut p2): (Vec<Pi>, Vec<Pi>);
+        let (mut w1, mut w2): (Vec<f64>, Vec<f64>);
         let inside_arc = piece.k != 0.0 && s > piece.s0 + 1e-9 && s < piece.s0 + piece.len - 1e-9;
         if inside_arc {
             let m = f.piece_at_vertex[j] as usize;
-            // `r` is the ground radius the new PIs are given; the tangents are plane geometry.
             let scaled = self.frame.scaled();
-            let r = quant(piece.ground_radius());
-            let rt = if scaled { piece.radius() } else { r };
-            let (d1, d2) = if scaled {
-                let d1 = piece.plane_d(s - piece.s0);
-                (d1, piece.plen - d1)
-            } else {
-                (s - piece.s0, piece.s0 + piece.len - s)
-            };
+            let rt = piece.radius();
+            let ds = s - piece.s0;
+            let d1 = piece.plane_d(ds);
+            let d2 = piece.plen - d1;
             let t1 = rt * (d1 * piece.k.abs() / 2.0).tan();
             let t2 = rt * (d2 * piece.k.abs() / 2.0).tan();
-            let mut pi1 = Pi::new(quant(x - t1 * th.cos()), quant(y - t1 * th.sin()), r, v[m].level);
-            let mut pi2 = Pi::new(quant(x + t2 * th.cos()), quant(y + t2 * th.sin()), r, v[m].level);
+            let mut pi1 = Pi::new(quant(x - t1 * th.cos()), quant(y - t1 * th.sin()), 0.0, v[m].level);
+            let mut pi2 = Pi::new(quant(x + t2 * th.cos()), quant(y + t2 * th.sin()), 0.0, v[m].level);
             // On the millimetre grid a new PI a few metres from the node turns by a slightly
             // different angle than the arc did, and at the arc's radius its curve would overrun
             // the leg to the node ("does not fit", T-258). Each takes the radius that ends its
             // curve at the node; that is the arc's to well under 1% unless the PI is within a few
-            // metres of the node, and then the split goes to the arc's end instead.
+            // metres of the node. Prefer the arc's end then, provided it is a legal cut.
             // the radius at `p` (between `a` and `b`) whose tangent is `leg` long
             let fits = |a: (f64, f64), p: &Pi, b: (f64, f64), leg: f64| -> f64 {
                 let half = geom::wrap((b.1 - p.y).atan2(b.0 - p.x) - (p.y - a.1).atan2(p.x - a.0)).abs() / 2.0;
                 if half < 1e-12 { f64::INFINITY } else { leg / half.tan() }
             };
             let to_node = |p: &Pi| (node.x - p.x).hypot(node.y - p.y);
-            // In ground metres (plane radius over k at the PI; k is 1 unscaled).
-            let r1 = fits((v[m - 1].x, v[m - 1].y), &pi1, (node.x, node.y), to_node(&pi1)) / self.k_at(pi1.y);
-            let r2 = fits((node.x, node.y), &pi2, (v[m + 1].x, v[m + 1].y), to_node(&pi2)) / self.k_at(pi2.y);
-            if r1.min(r2) < 0.99 * r {
-                let end = if s - piece.s0 < piece.s0 + piece.len - s { piece.s0 } else { piece.s0 + piece.len };
+            let r1 = fits((v[m - 1].x, v[m - 1].y), &pi1, (node.x, node.y), to_node(&pi1));
+            let r2 = fits((node.x, node.y), &pi2, (v[m + 1].x, v[m + 1].y), to_node(&pi2));
+            let end = if s - piece.s0 < piece.s0 + piece.len - s { piece.s0 } else { piece.s0 + piece.len };
+            if r1.min(r2) < 0.99 * rt && room.contains(&end) {
                 return self.split_plan(e, end);
             }
-            pi1.radius = r.min((r1 * 0.99999 / QUANT).floor() * QUANT);
-            pi2.radius = r.min((r2 * 0.99999 / QUANT).floor() * QUANT);
+            let radius = |fit: f64, a, b| floor_mm(rt.min(fit) / piece.scale_mid(a, b, scaled));
+            pi1.radius = radius(r1, 0.0, ds);
+            pi2.radius = radius(r2, ds, piece.len);
             p1 = v[..m].to_vec();
             p1.push(pi1);
             p1.push(marker);
+            w1 = f.radius[..m].to_vec();
+            w1.push(pi1.radius);
+            w1.push(0.0);
             p2 = vec![marker, pi2];
             p2.extend_from_slice(&v[m + 1..]);
-            freeze(&mut p1, m - 1, m - 1);
-            freeze(&mut p2, 2, m + 1);
+            w2 = vec![0.0, pi2.radius];
+            w2.extend_from_slice(&f.radius[m + 1..]);
         } else {
             // On the straight of leg i (a boundary snap lands on a straight's leg too).
             let i = if piece.k == 0.0 {
@@ -582,14 +613,12 @@ impl Network {
             let drop_next = i + 1 < v.len() - 1 && at_node(&v[i + 1]);
             p1 = v[..i + !drop_prev as usize].to_vec();
             p1.push(marker);
+            w1 = f.radius[..i + !drop_prev as usize].to_vec();
+            w1.push(0.0);
             p2 = vec![marker];
             p2.extend_from_slice(&v[i + 1 + drop_next as usize..]);
-            if !drop_prev {
-                freeze(&mut p1, i, i);
-            }
-            if !drop_next {
-                freeze(&mut p2, 1, i + 1);
-            }
+            w2 = vec![0.0];
+            w2.extend_from_slice(&f.radius[i + 1 + drop_next as usize..]);
             // T-622: a ramp is centred between the two vertices of the leg, so cutting the leg
             // would move it. Where the ramp lies on one straight, a vertex at each end of it (on
             // the track, no turn) holds it where it was, on whichever side of the cut it is.
@@ -600,41 +629,32 @@ impl Network {
                 let (r0, r1) = match (f.vert.get(1 + 2 * m), f.vert.get(2 + 2 * m)) {
                     (Some(a), Some(b)) => (a[0] - 0.01, b[0] + 0.01),
                     _ => {
-                        let half = geom::ramps().per_level * (l1 as f64 - l0 as f64).abs() / 2.0 + 0.01;
+                        let half = geom::ramps().per_level * l1.diff(l0) / 2.0 + 0.01;
                         let c = (f.vert_s[i] + f.vert_s[i + 1]) / 2.0;
                         (c - half, c + half)
                     }
                 };
                 let (j0, j1) = (geom::piece_at(&f.pieces, r0), geom::piece_at(&f.pieces, r1));
                 if r0 > 0.5 && r1 < f.len - 0.5 && j0 == j1 && f.pieces[j0].k == 0.0 {
-                    let at = |r: f64, level: i8| {
+                    let at = |r: f64, level: Lv| {
                         let (x, y, _) = geom::pos_at(&f.pieces, r);
                         Pi::new(quant(x), quant(y), 0.0, level)
                     };
                     let ramp = [at(r0, l0), at(r1, l1)];
                     if r1 < s {
-                        p1.splice(p1.len() - 1..p1.len() - 1, ramp);
+                        let at = p1.len() - 1;
+                        p1.splice(at..at, ramp);
+                        w1.splice(at..at, [0.0, 0.0]);
                     } else if r0 > s {
                         p2.splice(1..1, ramp);
+                        w2.splice(1..1, [0.0, 0.0]);
                     }
                 }
             }
         }
-        // T-622: two curves back to back (a joined pair of tangent arcs) have no straight between
-        // them to spare, and the new node and PIs sit on the millimetre grid, which turns the
-        // legs by a hair (a 1,796 m curve's tangent grew 24.413 to 24.426 m). A curve with a set
-        // radius that no longer fits gives up 0.05% of it until it does.
-        for part in [&mut p1, &mut p2] {
-            for _ in 0..10 {
-                let bad = self.fit(part).clamped;
-                if bad.is_empty() {
-                    break;
-                }
-                for j in bad {
-                    part[j].radius = (part[j].radius * 0.9995 / QUANT).floor() * QUANT;
-                }
-            }
-        }
+        // Keep every corner at its fitted radius (after any ramp splice, which shortens its leg).
+        self.keep_radii(&mut p1, &w1);
+        self.keep_radii(&mut p2, &w2);
         // T-4112: a ramp is centred between its two vertices, and a cut moves any vertex it changes: cut inside an arc,
         // each part's PI sits at the middle of its own part of the arc, so a ramp that PI held slides along (225 m, onto
         // water, for a station 5 km away). A ramp the cut moved is held where it was, as a bridge holds its ramps.
@@ -649,7 +669,7 @@ impl Network {
             }
         }
         let i = e as usize;
-        let (tracks, built, off, kind, sep, oneway) = (self.edge_tracks[i], self.edge_built[i], self.edge_off[i], self.edge_kind[i], self.edge_sep[i], self.edge_oneway[i]);
+        let (built, off, kind, sep) = (self.edge_built[i], self.edge_off[i], self.edge_kind[i], self.edge_sep[i]);
         // A T-079 edge's clicked points go with the half they lie on; one at the split is the
         // node now.
         let (mut t1, mut t2) = (vec![], vec![]);
@@ -661,9 +681,9 @@ impl Network {
                 t2.push(*p);
             }
         }
-        let (join, limit, ramp) = (self.edge_join[i], self.edge_limit[i], self.edge_ramp[i]);
-        let a = EdgeData { a: self.edge_a[i], b: u32::MAX, tracks, pis: p1[1..p1.len() - 1].to_vec(), built, off, thru: t1, crossover: false, kind, sep, day: self.edge_day[i], oneway, join: [join[0], 0], limit, ramp };
-        let b = EdgeData { a: u32::MAX, b: self.edge_b[i], tracks, pis: p2[1..p2.len() - 1].to_vec(), built, off, thru: t2, crossover: false, kind, sep, day: self.edge_day[i], oneway, join: [0, join[1]], limit, ramp };
+        let (tracks, limit, ramp) = (&self.edge_recs[i], self.edge_limit[i], self.edge_ramp[i]);
+        let a = EdgeData { a: self.edge_a[i], b: u32::MAX, tracks: tracks.cleared_at(1), pis: p1[1..p1.len() - 1].to_vec(), built, off, thru: t1, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i] };
+        let b = EdgeData { a: u32::MAX, b: self.edge_b[i], tracks: tracks.cleared_at(0), pis: p2[1..p2.len() - 1].to_vec(), built, off, thru: t2, kind, sep, day: self.edge_day[i], limit, ramp, bundle: self.edge_bundle[i] };
         Ok((node, a, b))
     }
 }

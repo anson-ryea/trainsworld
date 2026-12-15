@@ -25,7 +25,7 @@
 //              money, notes (the tool notes and notice), status, toolbar
 //   g.state.*  named game-state reads for asserts the screen can't answer (counts, lines, stations, edgesFrom,
 //              drawing, demand, selection, view); a check's own probes stay in the check, through `g.page`
-//   g.toScreen([[lng, lat]]) / g.toLngLat([[x, y]]) page px both ways; a press where a panel covers the map throws.
+//   g.toScreen([[lng, lat]]) / g.toLngLat([[x, y]]) page px both ways. Map actions retry covered targets after a pan.
 // Options of openGame: url; city (a new game there, `?new=1&city=`) or save (a .save file, opened through the Saved
 // games panel's Open a file; `saveVia: 'post'` posts it as smoke does, faster); mode ('sandbox'); paused (true);
 // ui (the trainworld-ui localStorage object, verbatim); query (more URL parameters); size ([1400, 900]); touch (a
@@ -34,12 +34,12 @@
 // the Chrome and its profile go at close() or when the process exits. Several games in one Chrome: launchGames().
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { ARTIFACTS, collectErrors, demandFinal, importSave, launchChrome } from '../lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, demandFinal, importSave, launchChrome } from '../lib.mjs';
 import { actions } from './actions.mjs';
-import { SEE, STATE } from './reads.mjs';
+import { SEE, STATE, formatInvariant } from './reads.mjs';
 
 /** the Playwright driver under the action layer (lib/actions.mjs lists what a driver has) */
-function playwrightDriver(page, input) {
+export function playwrightDriver(page, input = 'mouse') {
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // an exact name, else the same name followed by a button's key hint ("New line" is named "New lineN")
   const locate = async (t) => {
@@ -64,23 +64,45 @@ function playwrightDriver(page, input) {
     state: (name, arg) => page.evaluate(STATE[name], arg ?? null),
     // whole pixels: Chrome floors an event's fractional px, so a rounded one is within half a pixel of the point
     move: (x, y, { steps = 1 } = {}) => page.mouse.move(Math.round(x), Math.round(y), { steps }),
-    async press(x, y, { shift = false, ctrl = false, double = false } = {}) {
+    async press(x, y, { shift = false, ctrl = false, double = false, button = 'left' } = {}) {
       if (shift) await page.keyboard.down('Shift');
       if (ctrl) await page.keyboard.down('Control');
-      try { await page.mouse.click(Math.round(x), Math.round(y), { clickCount: double ? 2 : 1 }); } finally {
+      try { await page.mouse.click(Math.round(x), Math.round(y), { clickCount: double ? 2 : 1, button }); } finally {
+        if (ctrl) await page.keyboard.up('Control');
+        if (shift) await page.keyboard.up('Shift');
+      }
+    },
+    async drag(x0, y0, x1, y1, { steps = 12, shift = false, ctrl = false, button = 'left', holdMs = 80 } = {}) {
+      if (shift) await page.keyboard.down('Shift');
+      if (ctrl) await page.keyboard.down('Control');
+      try {
+        await page.mouse.move(Math.round(x0), Math.round(y0), { steps: 3 });
+        await page.mouse.down({ button });
+        await page.mouse.move(Math.round(x1), Math.round(y1), { steps });
+        if (holdMs > 0) await page.waitForTimeout(holdMs);
+        await page.mouse.up({ button });
+      } finally {
         if (ctrl) await page.keyboard.up('Control');
         if (shift) await page.keyboard.up('Shift');
       }
     },
     tap: (x, y) => page.touchscreen.tap(Math.round(x), Math.round(y)),
+    async box(t) {
+      const el = await one(t);
+      const b = await el.boundingBox({ timeout: 10000 }).catch(() => null);
+      if (!b) throw new Error(`can't find box of ${describe(t)}`);
+      return b;
+    },
     async control(t, how = {}) {
       const el = await one(t);
       try {
         if (how.file) {
           const [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 10000 }), el.click({ timeout: 10000 })]);
           await chooser.setFiles(how.file);
+        } else if (how.hover) {
+          await el.hover({ timeout: 10000 });
         } else if (input === 'touch') await el.tap({ timeout: 10000 });
-        else await el.click({ timeout: 10000 });
+        else await el.click({ timeout: 10000, modifiers: [...(how.shift ? ['Shift'] : []), ...(how.ctrl ? ['Control'] : [])] });
       } catch (e) { throw new Error(`can't press ${describe(t)}: ${e.message.split('\n')[0]}`); }
     },
     async fill(t, text) {
@@ -103,7 +125,7 @@ function playwrightDriver(page, input) {
 const READY_MS = Number(process.env.TW_READY_MS) || 300000;
 
 /** a game in a new tab of `chrome` (launchChrome's); see openGame for the options */
-async function openIn(chrome, { url, city = null, save = null, saveVia = 'panel', mode = null, paused = true, ui = null, query = '', touch = false, lang = 'en', errorsIgnore } = {}) {
+async function openIn(chrome, { url, city = null, save = null, saveVia = 'panel', mode = null, paused = true, ui = null, query = '', touch = false, lang = 'en', errorsIgnore, failOnInvariant = true } = {}) {
   if (!url) throw new Error('openGame wants a url (your own Vite, e.g. http://localhost:6139/)');
   const page = await chrome.ctx.newPage();
   const errors = [];
@@ -116,8 +138,35 @@ async function openIn(chrome, { url, city = null, save = null, saveVia = 'panel'
   if (!save || saveVia === 'panel' || saveVia === 'post') { q.set('new', '1'); if (city) q.set('city', city); }
   if (mode) q.set('mode', mode);
   q.set('v', String(Date.now()));
-  await page.goto(`${url}${url.includes('?') ? '&' : '?'}${q}`);
-  await page.waitForFunction(STATE.ready, undefined, { timeout: READY_MS });
+  await page.goto(`${url}${url.includes('?') ? '&' : '?'}${q}`, GAME_NAVIGATION).catch((e) => {
+    const fatal = errors.find((x) => /^pageerror:|^load failed:/i.test(x));
+    throw fatal ? new Error(`startup failed: ${fatal}`) : e;
+  });
+  // T-5133: abort waiting for STATE.ready on fatal boot errors (shader link, WASM init, unhandled exception)
+  // instead of hanging until READY_MS / play.mjs --timeout.
+  let failStartup = null, errTimer = null;
+  const startupFail = new Promise((_, rej) => { failStartup = rej; });
+  const onCrash = () => failStartup(new Error('page crashed during startup'));
+  const onBootErr = (e) => {
+    const msg = `startup pageerror: ${e.message}`;
+    errTimer ??= setTimeout(() => failStartup(new Error(msg)), 500);
+  };
+  const onBootConsole = (m) => {
+    if (m.type() === 'error' && /^load failed:/i.test(m.text())) failStartup(new Error(`startup ${m.text().split('\n')[0]}`));
+  };
+  page.on('crash', onCrash);
+  page.on('pageerror', onBootErr);
+  page.on('console', onBootConsole);
+  const alreadyFatal = errors.find((x) => /^pageerror:|^load failed:/i.test(x));
+  if (alreadyFatal) errTimer = setTimeout(() => failStartup(new Error(`startup ${alreadyFatal.split('\n')[0]}`)), 500);
+  try {
+    await Promise.race([page.waitForFunction(STATE.ready, undefined, { timeout: READY_MS }), startupFail]);
+  } finally {
+    if (errTimer) clearTimeout(errTimer);
+    page.off('crash', onCrash);
+    page.off('pageerror', onBootErr);
+    page.off('console', onBootConsole);
+  }
   const d = playwrightDriver(page, touch ? 'touch' : 'mouse');
   const g = actions(d);
   if (save) {
@@ -132,6 +181,38 @@ async function openIn(chrome, { url, city = null, save = null, saveVia = 'panel'
       await page.waitForFunction(() => window.tw?.client?.lastLoad?.from === 'file' && window.tw.world.value?.save.lines.length > 0 && window.tw.tools, undefined, { timeout: READY_MS });
     }
   }
+  // T-6096: watch shown red invariant banners through SEE.invariants, printing each once when it appears and failing at close
+  const seenInvariants = [];
+  const seenInvariantSet = new Set();
+  let invInFlight = null, closed = false;
+  async function pollInvariants() {
+    if (invInFlight) return invInFlight;
+    if (page.isClosed()) return seenInvariants.slice();
+    invInFlight = (async () => {
+      try {
+        const breaks = await page.evaluate(SEE.invariants).catch(() => []);
+        for (const b of breaks) {
+          const text = formatInvariant(b);
+          if (text && !seenInvariantSet.has(text)) {
+            seenInvariantSet.add(text);
+            seenInvariants.push(text);
+            const { line, name, detail } = b.worst;
+            const where = line == null ? '' : `line ${line} ${name} `;
+            console.error(`RED INVARIANT BANNER: ${text}: ${b.count} places, worst ${where}${detail}`);
+          }
+        }
+      } finally { invInFlight = null; }
+      return seenInvariants.slice();
+    })();
+    return invInFlight;
+  }
+  async function checkInvariants() {
+    if (invInFlight) await invInFlight;
+    return pollInvariants();
+  }
+  await pollInvariants();
+  const invTimer = setInterval(() => { void pollInvariants(); }, 500);
+  invTimer.unref();
   return {
     page, errors, driver: d, ...g,
     /** wait for demand's final result (lib.mjs demandFinal: strict, `after`, `held`, `lines`, `timeout`) */
@@ -150,7 +231,22 @@ async function openIn(chrome, { url, city = null, save = null, saveVia = 'panel'
     },
     /** page and console errors so far (the basemap's offline noise left out) */
     pageErrors: () => errors.slice(),
-    close: () => page.close(),
+    /** red invariant banners seen so far */
+    invariants: () => seenInvariants.slice(),
+    /** fresh read of red invariant banners; prints any newly appeared ones */
+    checkInvariants,
+    async close() {
+      if (closed) return;
+      closed = true;
+      clearInterval(invTimer);
+      if (!page.isClosed()) await checkInvariants();
+      await page.close().catch(() => {});
+      if (failOnInvariant && seenInvariants.length) {
+        const msg = `red invariant banner (${seenInvariants.length}):\n  ${seenInvariants.join('\n  ')}`;
+        console.error(`FAIL: ${msg}`);
+        throw new Error(msg);
+      }
+    },
   };
 }
 
@@ -160,10 +256,18 @@ async function openIn(chrome, { url, city = null, save = null, saveVia = 'panel'
  */
 export async function launchGames({ size = [1400, 900], touch = false, prefix = 'tw-play-', ...options } = {}) {
   const chrome = await launchChrome({ prefix, size, deviceScaleFactor: 1, ...(touch ? { hasTouch: true } : {}), ...options });
+  const opened = [];
   return {
     chrome,
-    open: (opts) => openIn(chrome, { touch, ...opts }),
-    close: () => chrome.close(),
+    open: async (opts) => { const g = await openIn(chrome, { touch, ...opts }); opened.push(g); return g; },
+    close: async () => {
+      let invErr = null;
+      for (const g of opened) {
+        try { await g.close(); } catch (e) { invErr ??= e; }
+      }
+      await chrome.close();
+      if (invErr) throw invErr;
+    },
   };
 }
 
@@ -171,10 +275,10 @@ export async function launchGames({ size = [1400, 900], touch = false, prefix = 
 export async function openGame({ size, prefix, chromeOptions, ...opts } = {}) {
   const games = await launchGames({ size, touch: opts.touch, prefix, ...chromeOptions });
   try {
-    const g = await openIn(games.chrome, { touch: opts.touch, ...opts });
+    const g = await games.open({ touch: opts.touch, ...opts });
     return { ...g, chrome: games.chrome, close: () => games.close() };
   } catch (e) {
-    await games.close();
+    await games.close().catch(() => {});
     throw e;
   }
 }

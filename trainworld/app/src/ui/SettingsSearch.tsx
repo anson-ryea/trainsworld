@@ -4,7 +4,7 @@
 // `.slider { display: flex }` beats `[hidden]`).
 
 import { FindInput, SearchIcon } from "./FindInput";
-import { composing } from "./keys";
+import { composing } from "../game/keys";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useState } from "preact/hooks";
 import { normalise } from "../game/search";
@@ -21,7 +21,6 @@ const ALIASES: [MessageKey, MessageKey][] = [
   ["settingsTab.colors", "settingsSearch.aliasColors"],
   ["settingsTab.mapLabels", "settingsSearch.aliasMapLabels"],
   ["settingsTab.terrain", "settingsSearch.aliasTerrain"],
-  ["settingsTab.showLevels", "settingsSearch.aliasLevels"],
   ["settingsTab.game", "settingsSearch.aliasGame"],
   ["settingsTab.realNetwork", "settingsSearch.aliasRealNetwork"],
   ["settingsTab.sound", "settingsSearch.aliasSound"],
@@ -49,7 +48,7 @@ const norm = (s: string) => normalise(s.normalize("NFKC"));
 const OUT = "data-search-out";
 const FIRST = "data-search-first";
 /** Containers whose children are the rows; `data-search-alone` also keeps its rows out of the section above. */
-const GROUP = ".checks, .stack, .shape-grid, [data-search-group]";
+const GROUP = ".checks, .stack, .shape-grid, [data-search-group]"; // i18n-ignore: CSS selector
 
 /** The text a reader sees in `el`, its pieces spaced apart, with the names of icon buttons and selects. */
 function shownText(el: Element): string {
@@ -76,7 +75,12 @@ export function filterSettings(list: HTMLElement, query: string): boolean {
       const a = e.getAttribute("aria-label");
       if (a) labels.add(norm(a));
     }
-    return [norm(shownText(el)), ...aliases.filter(([label]) => labels.has(label)).map(([, words]) => words)].join(" ");
+    const aliasKey = el.getAttribute("data-search-alias") as MessageKey | null;
+    return [
+      norm(shownText(el)),
+      aliasKey ? norm(`${t(aliasKey)} ${en[aliasKey]}`) : "",
+      ...aliases.filter(([label]) => labels.has(label)).map(([, words]) => words),
+    ].join(" ");
   };
   const found = (text: string) => words.every((w) => text.includes(w));
   /** Filters one run of rows under a heading's text; says whether any is shown. A `data-search-follow` row

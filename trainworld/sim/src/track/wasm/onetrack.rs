@@ -18,21 +18,24 @@ impl TrackApi {
             return 0;
         }
         if !one {
-            return self.station_one_op(node, StationData { one: 0, ..old });
+            return self.station_one_op(node, self.station_for_one(node, &old, 0));
         }
         if !self.one_fits(node) {
             return self.refuse(Issue::OneTrackHere { node });
         }
-        let d = StationData { upgrades: old.upgrades & !(upgrades::TERMINAL | upgrades::PASSING), ..old };
+        if self.joined_keeps_both(node, &old) {
+            return self.refuse(Issue::OneTrackJoined { node });
+        }
+        let d = StationData { upgrades: old.upgrades & !upgrades::TERMINAL, ..old };
         if self.w.net.node_tracks(node) == 1 {
-            return self.station_one_op(node, StationData { one: 1, ..d });
+            return self.station_one_op(node, self.station_for_one(node, &d, 1));
         }
         // the way a trial takes without refusal, else the first way's refusal
-        let first = StationData { one: 1, ..d.clone() };
+        let first = self.station_for_one(node, &d, 1);
         if self.w.trial(Op::Station { node, data: Some(first.clone()) }).is_ok() {
             return self.station_one_op(node, first);
         }
-        let second = StationData { one: 2, ..d };
+        let second = self.station_for_one(node, &d, 2);
         if self.w.trial(Op::Station { node, data: Some(second.clone()) }).is_ok() {
             return self.station_one_op(node, second);
         }
@@ -44,14 +47,15 @@ impl TrackApi {
     /// `set_station_tracks` is. A line stopping there that cannot take it refuses the change.
     pub fn set_station_way(&mut self, node: u32, heading: f64) -> u32 {
         let Some(old) = self.w.net.station_data(node).filter(|d| d.berth.is_none() && d.road.is_none()) else { return self.refuse(Issue::NoSuchNode { node }) };
-        if !self.one_fits(node) || self.w.net.node_tracks(node) != 2 {
-            return self.refuse(Issue::OneTrackHere { node });
+        if let Some(issue) = self.way_refusal(node, &old) {
+            return self.refuse(issue);
         }
         let way = crate::track::net::one_for_travel(heading);
         if old.one == way {
             return 0;
         }
-        self.station_one_op(node, StationData { one: way, upgrades: old.upgrades & !(upgrades::TERMINAL | upgrades::PASSING), ..old })
+        let d = StationData { upgrades: old.upgrades & !upgrades::TERMINAL, ..old };
+        self.station_one_op(node, self.station_for_one(node, &d, way))
     }
 
     /// T-3332: turn a one-track station on double track round: its platform to the other track, so its
@@ -62,7 +66,8 @@ impl TrackApi {
         if self.w.net.one_side(node).is_none() {
             return 0;
         }
-        self.station_one_op(node, StationData { one: 3 - old.one, ..old })
+        let way = 3 - old.one;
+        self.station_one_op(node, self.station_for_one(node, &old, way))
     }
 
     /// T-3332: what a constructed one-track station pays, US$M, going to platforms on both tracks (the
@@ -74,8 +79,9 @@ impl TrackApi {
         }
         let i = node as usize;
         let wet = net.water_mask.is_water(net.node_x[i], net.node_y[i]);
-        let price = |tracks: u8| crate::track::cost::station_cost_k(net.node_kind(node), net.node_level[i], net.node_platform[i], tracks, wet);
-        (price(net.node_tracks(node)) - price(1)).max(0.0)
+        let price = |tracks: u8| crate::track::cost::station_cost_k(net.node_kind(node), net.node_level[i], net.platform_len(i as u32), tracks, wet);
+        // on a passing loop both platforms are priced as the one-track station (`priced_tracks`): going back to both is free
+        (price(net.priced_tracks(i, net.node_tracks(node), true)) - price(1)).max(0.0)
     }
 
     /// T-3332: the station's platforms are on one track: 0 both, 1 one track on double track
@@ -90,6 +96,12 @@ impl TrackApi {
     pub fn station_one_heading(&self, node: u32) -> f64 {
         let net = &self.w.net;
         net.one_side(node).map_or(f64::NAN, |s| net.node_heading[node as usize] + if s == 0 { 0.0 } else { std::f64::consts::PI })
+    }
+
+    /// T-4037: the piece an anchor stands on and its platforms' middle there, m; empty for any other node. The map
+    /// draws its platform along that piece.
+    pub fn station_anchor(&self, node: u32) -> Vec<f64> {
+        self.w.net.anchor_of(node).map_or(vec![], |(e, mid)| vec![e as f64, mid])
     }
 
     /// The constructed-or-not stations with one platform track (`Network::one_platform`), for the
@@ -107,11 +119,181 @@ impl TrackApi {
 }
 
 impl TrackApi {
+    /// `old` with its platforms set for `one` (0 both tracks, 1 along axis, 2 against it): home-piece stations re-lay via
+    /// `anchor_laid` keeping surviving faces; by-axis stations set `one`.
+    fn station_for_one(&self, node: u32, old: &StationData, one: u8) -> StationData {
+        if let Some((e, w)) = self.w.net.home_of(node) {
+            let mut at = self.w.net.anchor_laid(e, w, one, false);
+            crate::track::net::Network::keep_faces(&old.at, &mut at);
+            return StationData { one, at, ..old.clone() };
+        }
+        StationData { one, ..old.clone() }
+    }
+
     /// A station change from the panel: charged when constructed (going to both tracks costs the
-    /// difference; to one, nothing back).
+    /// difference; to one, nothing back). T-5249: removing a platform adjusts or drops affected stops cleanly.
     fn station_one_op(&mut self, node: u32, d: StationData) -> u32 {
+        if d.one != 0 {
+            return self.run_station_platform_edit(node, d, false);
+        }
         let op = Op::Station { node, data: Some(d.clone()) };
-        if d.built { self.run_charged(op) } else { self.run(op) }
+        // T-3971: a platform each way on two-way single track takes its passing loop in the edit
+        let (ops, fresh) = self.with_loops(vec![op], &[node]);
+        let op = Op::Batch(ops);
+        let r = if d.built { self.commit(op, EditMode::charged()) } else { self.run(op) };
+        if r != 0 {
+            self.release(&fresh.0, &fresh.1);
+        }
+        r
+    }
+
+    /// T-5249: apply a station platform edit (`Op::Station { node, data: Some(d) }`) together with any
+    /// line stop adjustments needed so removing or moving a platform with stopping lines succeeds and
+    /// undoes as one atomic edit.
+    pub(super) fn run_station_platform_edit(&mut self, node: u32, d: StationData, charged: bool) -> u32 {
+        let station_op = Op::Station { node, data: Some(d) };
+        let line_ops = self.adjust_lines_for_platform_change(node, &station_op);
+        let op = if line_ops.is_empty() {
+            station_op
+        } else {
+            let mut batch = Vec::with_capacity(1 + line_ops.len());
+            batch.push(station_op);
+            batch.extend(line_ops);
+            Op::Batch(batch)
+        };
+        if charged { self.commit(op, EditMode::charged()) } else { self.run(op) }
+    }
+
+    /// T-5249: sketch `station_op` on `node` and compute ops for affected rail lines: re-assigning to
+    /// another platform at `node` when a valid route exists, otherwise dropping `node` (and leaving the
+    /// line broken with an empty path if no route remains).
+    fn adjust_lines_for_platform_change(&mut self, node: u32, station_op: &Op) -> Vec<Op> {
+        let affected: Vec<(u32, LineData)> = {
+            let net = &self.w.net;
+            (0..net.line_count() as u32)
+                .filter(|&l| {
+                    net.line_ok(l)
+                        && !net.line_broken[l as usize]
+                        && !net.is_bus(l)
+                        && !net.is_ferry(l)
+                        && (net.line_stops(l).contains(&node)
+                            || net.line_runs(l).iter().any(|r| r.iter().any(|s| s.node == node || s.serves == node))
+                            || net.line_back.get(l as usize).and_then(|b| b.as_ref()).is_some_and(|b| b.stops.contains(&node)))
+                })
+                .filter_map(|l| net.line_data(l).map(|d| (l, d)))
+                .collect()
+        };
+        if affected.is_empty() {
+            return vec![];
+        }
+        let Ok(inv) = self.w.sketch(station_op.clone(), false) else {
+            return vec![];
+        };
+        let mut ops = vec![];
+        let cx = crate::track::complexes::ComplexesOnce::new();
+        for (l, mut d) in affected {
+            let net = &self.w.net;
+            // Q1 (notes/T-5416.md §2.3): a stop whose run's arrival side has no platform left leaves that run, Auto or
+            // Pinned; a Pinned stop also goes with its own platform, while an Auto one is settled again (stale place cleared).
+            let stop_valid = |rs: &crate::track::runs::RunStop| -> bool {
+                if rs.node != node {
+                    return true;
+                }
+                if !net.node_ok(node) || !net.is_station(node) {
+                    return false;
+                }
+                if rs.side >= 2 {
+                    return true;
+                }
+                if net.by_track(node) {
+                    let sp = net.reachable_places(node, rs.side);
+                    !sp.is_empty() && (!rs.is_pinned() || rs.place.map_or(true, |p| sp.contains(&p)))
+                } else {
+                    net.one_side(node).map_or(true, |w| w == rs.side)
+                }
+            };
+            // a simple line whose route still holds keeps it and its return run: only its runs settle again, as after
+            // a track edit (`plat_ops`), where re-routing would lose the turn it already has
+            let pinned_ok = d.runs.iter().all(|r| r.iter().all(|s| (!s.is_pinned() && !s.one) || stop_valid(s)));
+            if pinned_ok && super::platforms::routes_simply(&d) && !d.path.is_empty() {
+                let once = net.runs_once(l, &d.stops, &d.path);
+                let back = net.line_back[l as usize].as_ref();
+                let old_runs = d.runs.clone();
+                let next_runs = crate::track::runs::autofill_in(net, &d.runs, &d.stops, d.one_way, Some(crate::track::runs::PathHint::Run0(&d.path)), &cx);
+                if net.check_route_with(l, &d.stops, &d.path, once, back, net.line_rules(l), &next_runs).is_ok() {
+                    d.runs = next_runs;
+                    d.sync_stops(net);
+                    let balloon = d.balloon();
+                    let back_path = net.back_path(l).unwrap_or_default();
+                    crate::track::runs::settle_auto(net, &mut d.runs, &[d.path.clone(), back_path.clone()], balloon, d.exact, &d.vias);
+                    if !net.runs_off_path(&d.runs, [&d.path, &back_path], balloon) {
+                        if d.runs != old_runs {
+                            ops.push(Op::Line { id: l, data: Some(d) });
+                        }
+                        continue;
+                    }
+                }
+            }
+            crate::track::runs::drop_station(&mut d.runs, stop_valid);
+            for run in &mut d.runs {
+                for rs in run.iter_mut() {
+                    if rs.node == node && !rs.is_pinned() && rs.side < 2 {
+                        let stale = if net.by_track(node) {
+                            let sp = net.reachable_places(node, rs.side);
+                            sp.is_empty() || rs.place.is_some_and(|p| !sp.contains(&p))
+                        } else {
+                            net.one_side(node).is_some_and(|w| w != rs.side)
+                        };
+                        if stale {
+                            if rs.pin == crate::track::runs::Pin::Auto {
+                                rs.side = crate::track::runs::EXACT_ONLY;
+                            }
+                            rs.place = None;
+                        }
+                    }
+                }
+            }
+            let mut planned = self.plan_removal_ops(l, d.clone());
+            // If an Auto stop at `node` made the line unroutable or fail `check_route_with` (e.g. `OneTrackStop`
+            // after removing its only serving platform), drop it and re-plan.
+            let plan_bad = {
+                let ld_opt = planned.iter().rev().find_map(|op| match op {
+                    Op::Line { data: Some(ld), .. } => Some(ld),
+                    _ => None,
+                });
+                match ld_opt {
+                    None => true,
+                    Some(ld) if ld.path.is_empty() => true,
+                    Some(ld) => {
+                        let once = net.runs_once(l, &ld.stops, &ld.path);
+                        let rr = ld.run_rules(net);
+                        net.check_route_with(l, &ld.stops, &ld.path, once, ld.back.as_ref(), ld.rules(&rr, l), &ld.runs).is_err()
+                    }
+                }
+            };
+            let auto_here = |s: &crate::track::runs::RunStop| s.node == node && s.pin == crate::track::runs::Pin::Auto;
+            if plan_bad && d.runs.iter().flatten().any(auto_here) && crate::track::runs::drop_station(&mut d.runs, |s| !auto_here(s)) {
+                planned = self.plan_removal_ops(l, d);
+            }
+            ops.extend(planned);
+        }
+        self.w.unsketch(inv);
+        ops
+    }
+
+    /// T-3964: a station of several stop nodes with a terminal, which every stop node shares: one going to one track
+    /// would take it from the others too.
+    fn joined_keeps_both(&self, node: u32, d: &StationData) -> bool {
+        d.upgrades & upgrades::TERMINAL != 0 && self.w.net.station_of(node).is_some_and(|s| self.w.net.station_nodes(s).len() > 1)
+    }
+
+    /// Why station `node` (its data `d`) cannot serve one way of its double track (`set_station_way`), None where it can;
+    /// the platform picture offers a one-track station's platform the other track by it too (`platforms_move`).
+    pub(super) fn way_refusal(&self, node: u32, d: &StationData) -> Option<Issue> {
+        if !self.one_fits(node) || self.w.net.node_tracks(node) != 2 {
+            return Some(Issue::OneTrackHere { node });
+        }
+        self.joined_keeps_both(node, d).then_some(Issue::OneTrackJoined { node })
     }
 
     /// A one-track station can go on node `node`: through track with the same tracks both sides
@@ -119,6 +301,10 @@ impl TrackApi {
     /// the end of single track.
     pub(super) fn one_fits(&self, node: u32) -> bool {
         let net = &self.w.net;
+        // T-4037: an anchor lies inside one piece, the same tracks both sides
+        if let Some((e, _)) = net.anchor_of(node) {
+            return matches!(net.edge_tracks[e as usize], 1 | 2);
+        }
         let p = &net.node_ports[node as usize];
         // the end of single track is a one-platform stop too (T-3411)
         if p.n == 1 {

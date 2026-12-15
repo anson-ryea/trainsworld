@@ -2,6 +2,8 @@
 // with its height over the ground, its stops along it, and where other lines' track crosses it.
 
 import type { TrackApi } from "../wasm/track/sim";
+import { EARTH_R } from "../game/frame";
+import { EDGE_COL, EDGE_INFO_STRIDE, LINE_INFO_STRIDE, NODE_COL, NODE_INFO_STRIDE } from "./infoRows";
 
 /** grid cell for finding crossings, m */
 const CELL = 250;
@@ -16,12 +18,44 @@ const SHALLOW_SIN = 0.2;
 const SLICE_MS = 6;
 
 /** how often along the line the water masks are read, m */
-const WATER_STEP_M = 20;
-const EARTH_R = 6371008.8, RAD = Math.PI / 180;
+export const WATER_STEP_M = 20;
+const RAD = Math.PI / 180;
+
+/** a zone's water depth as its pack has it: metres under the water's surface on a coarse grid in the pack's frame,
+ * row 0 south, 0 where not known (land, or water no source measured), 255 for 255 m or more */
+export interface WaterDepth { cell: number; x0: number; y0: number; w: number; h: number; m: Uint8Array }
 
 /** a zone's water mask as its pack has it (the clock worker's `WaterRaster`): row runs of water cells,
- * row 0 south, in the pack's own frame at (lon, lat) */
-export interface WaterMaskRows { cell: number; x0: number; y0: number; w: number; h: number; rows: Uint32Array; runs: Uint16Array; lon: number; lat: number }
+ * row 0 south, in the pack's own frame at (lon, lat); its depth when the pack has one */
+export interface WaterMaskRows { cell: number; x0: number; y0: number; w: number; h: number; rows: Uint32Array; runs: Uint16Array; lon: number; lat: number; depth?: WaterDepth }
+
+/** A place in a pack's own frame, m east and north of its origin. */
+function packXY(m: WaterMaskRows, lng: number, lat: number): [number, number] {
+  return [EARTH_R * RAD * Math.cos(m.lat * RAD) * (lng - m.lon), EARTH_R * (lat - m.lat) * RAD];
+}
+
+/** Metres under the water's surface at a place, from the first mask's depth grid that knows it (bilinear over
+ * the known cells around it), else 0. */
+function depthAt(masks: WaterMaskRows[], lng: number, lat: number): number {
+  for (const m of masks) {
+    const d = m.depth;
+    if (!d) continue;
+    const [x, y] = packXY(m, lng, lat);
+    const fr = (y - d.y0) / d.cell - 0.5, fc = (x - d.x0) / d.cell - 0.5;
+    const r0 = Math.floor(fr), c0 = Math.floor(fc), tr = fr - r0, tc = fc - c0;
+    let sum = 0, wt = 0;
+    for (let dr = 0; dr < 2; dr++) for (let dc = 0; dc < 2; dc++) {
+      const r = r0 + dr, c = c0 + dc;
+      if (r < 0 || r >= d.h || c < 0 || c >= d.w) continue;
+      const v = d.m[r * d.w + c];
+      if (!v) continue;
+      const k = (dr ? tr : 1 - tr) * (dc ? tc : 1 - tc);
+      sum += v * k, wt += k;
+    }
+    if (wt > 0) return sum / wt;
+  }
+  return 0;
+}
 
 /** A cell of a mask: 1 water, 0 land; a cell off the raster repeats the nearest one */
 function cellWater(m: WaterMaskRows, r: number, c: number): number {
@@ -42,8 +76,8 @@ const WATER_READ = 0.8;
 function waterAt(masks: WaterMaskRows[], lng: number, lat: number): number {
   let covered = false;
   for (const m of masks) {
-    const fr = (EARTH_R * (lat - m.lat) * RAD - m.y0) / m.cell;
-    const fc = (EARTH_R * RAD * Math.cos(m.lat * RAD) * (lng - m.lon) - m.x0) / m.cell;
+    const [x, y] = packXY(m, lng, lat);
+    const fr = (y - m.y0) / m.cell, fc = (x - m.x0) / m.cell;
     if (fr < 0 || fr >= m.h || fc < 0 || fc >= m.w) continue;
     covered = true;
     const r0 = Math.floor(fr - 0.5), c0 = Math.floor(fc - 0.5);
@@ -56,9 +90,10 @@ function waterAt(masks: WaterMaskRows[], lng: number, lat: number): number {
 }
 
 /**
- * One Float64Array: counts nP, nS, nC, nW; then nP points (s m along the line, lng, lat, track height
+ * One Float64Array: counts nP, nS, nC, nW, nD; then nP points (s m along the line, lng, lat, track height
  * over the ground m); nS stops (s, node); nC crossings (s, the other track's height m, n, n line ids);
- * nW stretches (s from, s to, 1 water or -1 no mask known). Empty for a line with no path, or when
+ * nW stretches (s from, s to, 1 water or -1 no mask known); nD depths from the packs (s, m under the
+ * water's surface), at the masks' water where a pack knows it. Empty for a line with no path, or when
  * `current` turns false (a new track model) part way. Worked in slices with the worker's other messages
  * between them, so it never delays an answer. `masksUnder` gives the water masks of the zones under
  * world x, y pairs.
@@ -100,7 +135,7 @@ export async function lineProfile(api: TrackApi, line: number, lngLat: (x: numbe
   // stops: each placed at the nearest point of the line past the stop before
   const nodes = api.nodes_info();
   const nodeXY = new Map<number, [number, number]>();
-  for (let i = 0; i < nodes.length; i += 10) nodeXY.set(nodes[i], [nodes[i + 1], nodes[i + 2]]);
+  for (let i = 0; i < nodes.length; i += NODE_INFO_STRIDE) nodeXY.set(nodes[i], [nodes[i + NODE_COL.x], nodes[i + NODE_COL.y]]);
   const stops: number[] = [];
   let from = 0;
   for (const node of api.line_stops(line)) {
@@ -121,10 +156,10 @@ export async function lineProfile(api: TrackApi, line: number, lngLat: (x: numbe
   // crossings: other rail lines' edges off this line's path
   const linesOf = new Map<number, number[]>();
   const info = api.lines_info();
-  for (let i = 0; i < info.length; i += 22) {
+  for (let i = 0; i < info.length; i += LINE_INFO_STRIDE) {
     const id = info[i];
     if (!(await pause())) return none;
-    if (id === line || api.is_bus(id)) continue;
+    if (api.is_bus(id) || id === line) continue;
     for (const p of api.line_path(id)) {
       const e = p >> 1;
       if (own.has(e)) continue;
@@ -148,10 +183,10 @@ export async function lineProfile(api: TrackApi, line: number, lngLat: (x: numbe
       }
     }
     const edges = api.edges_info();
-    for (let i = 0; i < edges.length; i += 10) {
+    for (let i = 0; i < edges.length; i += EDGE_INFO_STRIDE) {
       const e = edges[i], lines = linesOf.get(e);
       if (!lines) continue;
-      const a = nodeXY.get(edges[i + 1]), len = edges[i + 5];
+      const a = nodeXY.get(edges[i + EDGE_COL.a]), len = edges[i + EDGE_COL.length];
       if (!a || a[0] < x0 - len || a[0] > x1 + len || a[1] < y0 - len || a[1] > y1 + len) continue;
       if (!(await pause())) return none;
       const r = api.edge_render(e), n = r.length / 3;
@@ -192,7 +227,7 @@ export async function lineProfile(api: TrackApi, line: number, lngLat: (x: numbe
   for (let i = 0; i < nP; i++) xy.push(xs[i], ys[i]);
   const masks = await masksUnder(xy).catch(() => []);
   if (!current()) return none;
-  const wet: number[] = [];
+  const wet: number[] = [], deep: number[] = [];
   let runKind = 0, runFrom = 0, i = 0;
   const len = nP ? s[nP - 1] : 0;
   for (let at = 0; nP >= 2 && at <= len + WATER_STEP_M / 2; at += WATER_STEP_M) {
@@ -202,6 +237,10 @@ export async function lineProfile(api: TrackApi, line: number, lngLat: (x: numbe
     const t = s[i + 1] > s[i] ? (a - s[i]) / (s[i + 1] - s[i]) : 0;
     const [lng, lat] = lngLat(xs[i] + t * (xs[i + 1] - xs[i]), ys[i] + t * (ys[i + 1] - ys[i]));
     const kind = waterAt(masks, lng, lat);
+    if (kind === 1) {
+      const d = depthAt(masks, lng, lat);
+      if (d > 0) deep.push(a, d);
+    }
     if (kind !== runKind) {
       if (runKind) wet.push(runFrom, a, runKind);
       runKind = kind, runFrom = a;
@@ -209,16 +248,14 @@ export async function lineProfile(api: TrackApi, line: number, lngLat: (x: numbe
   }
   if (runKind) wet.push(runFrom, len, runKind);
 
-  const out = new Float64Array(4 + nP * 4 + stops.length + crosses.length + wet.length);
-  out[0] = nP, out[1] = stops.length / 2, out[2] = nC, out[3] = wet.length / 3;
-  let k = 4;
+  const out = new Float64Array(5 + nP * 4 + stops.length + crosses.length + wet.length + deep.length);
+  out[0] = nP, out[1] = stops.length / 2, out[2] = nC, out[3] = wet.length / 3, out[4] = deep.length / 2;
+  let k = 5;
   for (let q = 0; q < nP; q++) {
     const [lng, lat] = lngLat(xs[q], ys[q]);
     out[k++] = s[q], out[k++] = lng, out[k++] = lat, out[k++] = hs[q];
   }
-  out.set(stops, k);
-  out.set(crosses, k + stops.length);
-  out.set(wet, k + stops.length + crosses.length);
+  for (const part of [stops, crosses, wet, deep]) out.set(part, k), (k += part.length);
   return out;
 }
 

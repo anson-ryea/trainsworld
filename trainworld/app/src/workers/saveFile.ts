@@ -20,15 +20,17 @@ import successors from "../game/zone-successors.json";
 import { zoneName } from "../game/zoneNames";
 import { compressGzip, decompressGzip } from "./gzip";
 import { compressGzipParts, GZIP_DAMAGED } from "./gzipCore";
-import { editOf } from "./versions";
+import { editOf, slotOrigins } from "./versions";
 import type { LineShape } from "../game/lineShape";
-import { MAIN_SAVE_DB, SAVE_DB, TRACK_BUILD } from "../game/trackBuild";
+import { MAIN_SAVE_DB, saveDb, TRACK_BUILD } from "../game/trackBuild";
 
 export const SAVE_MAGIC = "TWG1";
 export const SAVE_FORMAT = 1;
-/** T-4014: this build's save level, sim/src/track/save.rs `LEVEL` (a Rust test there pins this line to it), here so
- * both threads can refuse a newer save without the track model. */
-export const SAVE_LEVEL = 41;
+/** T-4014: this build's save level, sim/src/track/save.rs `LEVEL`, here so both threads can refuse a newer save without the
+ * track model. T-5044: counted from sim/save-levels/ by vite.config.ts (`saveLevel`), so a change that raises it edits no number
+ * here; restart Vite after adding a level file. */
+declare const __TW_SAVE_LEVEL__: number;
+export const SAVE_LEVEL = __TW_SAVE_LEVEL__;
 /** SPEC 8: a new game starts on day 1 at 07:00 (game seconds). */
 export const START_CLOCK = 86400 + 7 * 3600;
 /** SPEC 6.4: US$10B to start (T-2271), in US$M; a sandbox's money since the start is the cash minus this (T-728). */
@@ -113,6 +115,8 @@ export interface SaveHeader {
   fleetFast?: number;
   /** T-1464: buses owned; absent for none */
   fleetBus?: number;
+  /** T-5565: Articulated buses owned (`fleetBus` is Standard's); absent for none */
+  fleetBusArt?: number;
   /** T-2194: boats owned; absent for none */
   fleetFerry?: number;
   /** T-3892: Small and Large boats owned (`fleetFerry` is Medium's); absent for none */
@@ -159,6 +163,9 @@ export interface SaveHeader {
   /** T-2153: the zones of the last two builds (a station placed or a stop added), latest first, which
    * demand keeps fine (`builtKeep`); absent in older saves */
   demandBuilt?: string[][];
+  /** T-3373 B stage 8: per-population measured costs (zone id or "market": [p0..p4 pass ms, open ms?, mem MB?]),
+   * kept so a reload plans its split workers from them before packs open; absent in older saves */
+  demandCosts?: Record<string, number[]>;
   /** T-1094: the train length last set on a line (0 for the most the platforms fit), a new line's start; absent in older saves */
   newCars?: number;
   /** T-3543: the headways, seconds at high, medium and low demand, every new line starts with (set from the timetables window); absent: the game's own counts */
@@ -167,6 +174,8 @@ export interface SaveHeader {
   /** T-1826: the save level of the build that wrote it (`TrackApi.save_level`, sim/src/track/save.rs
    * `LEVEL`); absent before it, read as 0 */
   level?: number;
+  /** The update that wrote this save. Missing on older saves, which get a repair attempt. */
+  release?: string;
   /** T-1822: the Getting started card's progress; absent where the game has none (older saves, sandboxes) */
   guide?: GuideSave;
   /** T-2124: the achievement steps earned, by key (game/achievements.ts); absent in older saves,
@@ -174,12 +183,169 @@ export interface SaveHeader {
   achievements?: Record<string, Achieved>;
   /** T-2395: where the game opens, a zone id or `WORLD_HOME`; absent: as `startOpenFit` picks */
   home?: string;
-  /** T-3115: the Community share this game is a copy of (game/sharedSave.ts); a copy plays as normal but its
-   * figures never reach the leaderboards. Absent for a game of the player's own */
+  /** T-3115: the Community share this game is a copy of (game/sharedSave.ts); legacy, migrated to `lineage` on load */
   copy?: string;
+  /** T-3413: save lineage, original author and copies (notes/T-3413.md) */
+  lineage?: SaveLineage;
   /** T-3707: why the game is modded (game/modded.ts: a mod's name, "unofficial build", "site:<host>"), every reason
    * seen, never removed; a modded game's figures never reach the leaderboards. Absent for the published game's */
   modded?: string[];
+  /** T-4617: a sandbox's border multipliers the player set, by country pair ("DE|FR", alphabetical ISO 3166 codes), each
+   * the long-trip factor chosen, 0 to 1 (`savedBorders`); absent for none, and never read outside a sandbox */
+  borders?: Record<string, number>;
+  /** T-5258: whether the legacy station redraw modal has already been offered for this save */
+  legacyAsked?: true;
+}
+
+/** T-3413: one Community share a save was copied from (notes/T-3413.md). */
+export interface LineageHop {
+  /** Community share id (/^[a-z2-9]{8}$/) */
+  share: string;
+  /** Share rev at copy time (positive integer) */
+  rev?: number;
+  /** Snapshot display name for offline/local display only; server ignores on upload and resolves live */
+  by?: string;
+  /** Snapshot share title (<= 40 chars) for offline/local display only */
+  title?: string;
+  /** Server HMAC-SHA256 tag (22 base64url chars) proving this hop was issued by shonei-server */
+  sig?: string;
+}
+
+/** T-3413: save lineage, original author and copies (notes/T-3413.md). */
+export interface SaveLineage {
+  /** Random 12-char id generated once when the game is created (same alphabet as newGameId()).
+   *  Deterministic across re-saves; never an account or device id. */
+  origin: string;
+  /** Ancestor shares, oldest first (max 8). hops[0] is always the original; hops[last] is the immediate parent. */
+  hops?: LineageHop[];
+  /** Number of intermediate hops elided between hops[0] and hops[1] when depth exceeds 8. */
+  skipped?: number;
+  /** Built-in real-network start id (e.g. "nyc"), if started from packs/real/<id>.save. */
+  real?: string;
+}
+
+export const MAX_LINEAGE_HOPS = 8;
+const LINEAGE_ORIGIN_RE = /^[a-z2-9]{12}$/;
+const LINEAGE_SHARE_RE = /^[a-z2-9]{8}$/;
+const LINEAGE_SIG_RE = /^[A-Za-z0-9_-]{16,32}$/;
+
+/** Random 12-char id (unambiguous lowercase + digits 2-9), used for cloud game ids and save lineage origins. */
+export function newGameId(): string {
+  const a = "abcdefghijkmnpqrstuvwxyz23456789", b = crypto.getRandomValues(new Uint8Array(12));
+  return Array.from(b, (v) => a[v % a.length]).join("");
+}
+
+export function isLineageShare(v: unknown): v is string {
+  return typeof v === "string" && LINEAGE_SHARE_RE.test(v);
+}
+
+export function isLineageHop(v: unknown): v is LineageHop {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  if (!isLineageShare(o.share)) return false;
+  if (o.rev !== undefined && (typeof o.rev !== "number" || !Number.isInteger(o.rev) || o.rev <= 0)) return false;
+  if (o.by !== undefined && (typeof o.by !== "string" || o.by.length > 40)) return false;
+  if (o.title !== undefined && (typeof o.title !== "string" || o.title.length > 40)) return false;
+  if (o.sig !== undefined && (typeof o.sig !== "string" || !LINEAGE_SIG_RE.test(o.sig))) return false;
+  return true;
+}
+
+export function isSaveLineage(v: unknown): v is SaveLineage {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  if (typeof o.origin !== "string" || !LINEAGE_ORIGIN_RE.test(o.origin)) return false;
+  if (o.hops !== undefined && (!Array.isArray(o.hops) || o.hops.length > MAX_LINEAGE_HOPS || !o.hops.every(isLineageHop))) return false;
+  if (o.skipped !== undefined && (typeof o.skipped !== "number" || !Number.isInteger(o.skipped) || o.skipped < 0)) return false;
+  if (o.real !== undefined && (typeof o.real !== "string" || o.real.length > 40)) return false;
+  return true;
+}
+
+/** Strip ASCII control characters (`ui/tip.ts` formatting codes) and clamp to 40 chars. */
+function cleanLineageText(s: unknown): string | undefined {
+  if (typeof s !== "string") return undefined;
+  const out = s.replace(/[\u0000-\u001f]/g, "").trim().slice(0, 40);
+  return out || undefined;
+}
+
+function cleanHop(h: unknown): LineageHop | null {
+  if (typeof h !== "object" || h === null || Array.isArray(h)) return null;
+  const o = h as Record<string, unknown>;
+  if (!isLineageShare(o.share)) return null;
+  const by = cleanLineageText(o.by), title = cleanLineageText(o.title);
+  return {
+    share: o.share,
+    ...(typeof o.rev === "number" && Number.isInteger(o.rev) && o.rev > 0 ? { rev: o.rev } : {}),
+    ...(by ? { by } : {}),
+    ...(title ? { title } : {}),
+    ...(typeof o.sig === "string" && LINEAGE_SIG_RE.test(o.sig) ? { sig: o.sig } : {}),
+  };
+}
+
+/** T-3413: read `SaveHeader.lineage`, keeping valid fields/hops rather than dropping copy status on one bad field,
+ *  migrating legacy `SaveHeader.copy`, or generating a fresh origin if absent. */
+export function cleanLineage(v: unknown, legacyCopy?: unknown, real?: string): SaveLineage {
+  const o = typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : null;
+  const origin = o && typeof o.origin === "string" && LINEAGE_ORIGIN_RE.test(o.origin) ? o.origin : newGameId();
+  const hops: LineageHop[] = [];
+  let skipped = o && typeof o.skipped === "number" && Number.isInteger(o.skipped) && o.skipped > 0 ? o.skipped : 0;
+  if (o && Array.isArray(o.hops)) {
+    for (const raw of o.hops) {
+      const cleaned = cleanHop(raw);
+      if (cleaned) hops.push(cleaned);
+    }
+    while (hops.length > MAX_LINEAGE_HOPS) {
+      hops.splice(1, 1);
+      skipped++;
+    }
+  }
+  if (!hops.length && isLineageShare(legacyCopy)) hops.push({ share: legacyCopy });
+  const r = cleanLineageText(o?.real) ?? cleanLineageText(real);
+  return {
+    origin,
+    ...(hops.length ? { hops } : {}),
+    ...(skipped && hops.length ? { skipped } : {}),
+    ...(r ? { real: r } : {}),
+  };
+}
+
+/** T-3413: drop snapshot display fields (`by`, `title`, `sig`) from all hops, keeping only share ids and revs. */
+export function stripLineageSnapshots(l: SaveLineage): SaveLineage {
+  const hops = l.hops?.map(({ share, rev }) => (rev !== undefined ? { share, rev } : { share }));
+  return {
+    origin: l.origin,
+    ...(hops?.length ? { hops } : {}),
+    ...(l.skipped && hops?.length ? { skipped: l.skipped } : {}),
+    ...(l.real ? { real: l.real } : {}),
+  };
+}
+
+/** T-3413: append a Community share hop, keeping `hops[0]` (original) and capping at `MAX_LINEAGE_HOPS`. */
+export function appendLineageHop(base: SaveLineage | undefined, hop: LineageHop): SaveLineage {
+  const cleaned = cleanHop(hop);
+  if (!cleaned) throw new Error("invalid lineage hop share");
+  const b = cleanLineage(base);
+  const hops = [...(b.hops ?? [])];
+  let skipped = b.skipped ?? 0;
+  if (hops.at(-1)?.share === cleaned.share) {
+    hops[hops.length - 1] = { ...hops[hops.length - 1], ...cleaned };
+  } else {
+    hops.push(cleaned);
+    while (hops.length > MAX_LINEAGE_HOPS) {
+      hops.splice(1, 1);
+      skipped++;
+    }
+  }
+  return { origin: b.origin, hops, ...(skipped ? { skipped } : {}), ...(b.real ? { real: b.real } : {}) };
+}
+
+/** T-4617: a border pair as `SaveHeader.borders` keys it: two different codes, in order */
+export const isBorderPair = (k: string): boolean => /^[A-Z]{2}\|[A-Z]{2}$/.test(k) && k.slice(0, 2) < k.slice(3);
+/** T-4617: the well-formed pairs of a header's `borders` (a pair and a finite value 0 to 1) */
+export function savedBorders(v: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return out;
+  for (const [k, x] of Object.entries(v)) if (isBorderPair(k) && typeof x === "number" && x >= 0 && x <= 1) out[k] = x;
+  return out;
 }
 
 /** T-2395: `SaveHeader.home` for all the player's cities (the built area, zoomed out) */
@@ -198,8 +364,8 @@ export interface GuideSave { done: number; hidden?: true; closed?: true; card?: 
 /** T-1826: every header field this build reads, so a field added to `SaveHeader` must be listed. */
 const HEADER_FIELDS: Record<keyof SaveHeader, true> = {
   game: true, format: true, city: true, region: true, cities: true, clock: true, cash: true, loan: true, loanPay: true, loanDays: true, fleet: true, fleetFast: true,
-  fleetBus: true, fleetFerry: true, fleetFerrySmall: true, fleetFerryLarge: true, fleetTram: true, fares: true, ledger: true, hours: true, regions: true, lineDays: true, stars: true, goals: true, notes: true, shapes: true, hidden: true, schematic: true, mode: true, start: true,
-  dayShift: true, opened: true, demandFine: true, demandBuilt: true, newCars: true, newHeadway: true, newWeekendShare: true, level: true, guide: true, achievements: true, home: true, copy: true, modded: true,
+  fleetBus: true, fleetBusArt: true, fleetFerry: true, fleetFerrySmall: true, fleetFerryLarge: true, fleetTram: true, fares: true, ledger: true, hours: true, regions: true, lineDays: true, stars: true, goals: true, notes: true, shapes: true, hidden: true, schematic: true, mode: true, start: true,
+  dayShift: true, opened: true, demandFine: true, demandBuilt: true, demandCosts: true, newCars: true, newHeadway: true, newWeekendShare: true, level: true, release: true, guide: true, achievements: true, home: true, copy: true, lineage: true, modded: true, borders: true, legacyAsked: true,
 };
 /** T-3115: the header fields, for checking a stranger's save (game/sharedSave.ts) */
 export const SAVE_HEADER_FIELDS: ReadonlySet<string> = new Set(Object.keys(HEADER_FIELDS));
@@ -244,17 +410,35 @@ export function zoneNow(id: string, have: (id: string) => boolean = (z) => REGIS
   return id;
 }
 
-/** T-1053: the header with every zone id it keeps (the cities, start, home and opened zones, the region
- * ledgers, stars and line notes) as the registry has it now: a removed zone's ledgers add into its
- * successor's (or "", outside every zone, where it has none), its star keeps the earlier time, and
- * an id with no successor is dropped. Track, stations and lines are positions and need nothing. */
+/** Zone ids in cities, start, home, opened zones, demand, the schematic, city fares, region ledgers,
+ * stars, goals and line notes must match the registry before load-time validation drops old ids.
+ * Track, stations and lines are positions and need nothing. */
 export function currentZones(h: SaveHeader, now: (id: string) => string | null = (z) => zoneNow(z)): SaveHeader {
-  const list = (ids: string[]) => [...new Set(ids.map(now).filter((z): z is string => z !== null))];
+  const list = (ids: string[], resolve = now) => [...new Set(ids.map(resolve).filter((z): z is string => z !== null))];
   const out: SaveHeader = { ...h };
   if (h.cities) out.cities = list(h.cities);
   if (h.opened) out.opened = list(h.opened);
   if (h.demandFine) out.demandFine = list(h.demandFine);
-  if (h.demandBuilt) out.demandBuilt = h.demandBuilt.map(list).filter((b) => b.length);
+  if (h.demandBuilt) out.demandBuilt = h.demandBuilt.map((ids) => list(ids)).filter((b) => b.length);
+  if (Array.isArray(h.schematic)) out.schematic = list(h.schematic, (id) => id === NO_CITIES ? id : now(id));
+  if (h.fares?.cityScales) {
+    const { cityScales, ...rest } = h.fares;
+    const mapped: Record<string, number> = {};
+    for (const [id, scale] of Object.entries(cityScales)) {
+      const to = now(id);
+      // Respect an explicit choice on the successor. Otherwise a merger should never raise the fare.
+      if (to !== null) mapped[to] = cityScales[to] ?? Math.min(mapped[to] ?? Infinity, scale);
+    }
+    out.fares = Object.keys(mapped).length ? { ...rest, cityScales: mapped } : rest;
+  }
+  if (h.demandCosts) {
+    const costs: Record<string, number[]> = {};
+    for (const [k, v] of Object.entries(h.demandCosts)) {
+      const to = k === "market" ? k : now(k);
+      if (to !== null) costs[to] = v;
+    }
+    out.demandCosts = costs;
+  }
   if (h.start !== undefined) out.start = now(h.start) ?? undefined;
   if (h.home !== undefined && h.home !== WORLD_HOME) out.home = now(h.home) ?? undefined;
   if (h.regions) {
@@ -289,12 +473,25 @@ export function currentZones(h: SaveHeader, now: (id: string) => string | null =
 
 /**
  * Which frame a network's bytes are in, from their magic (T-308): TWT6 is the world's Mercator,
- * TWT5 the Northeast conic, TWT4 the legacy equirectangular frame. A load converts
- * anything but the new-game frame (`convert_save_frame`) before the track model reads it.
+ * TWT5 the Northeast conic, TWT4 the legacy equirectangular frame; TWT7 (T-3953) says it after its body level
+ * (`save::MAGIC_TWT7`). A load converts anything but the new-game frame (`convert_save_frame`) before the track model
+ * reads it.
  */
 export function trackFrameKind(track: Uint8Array): "merc" | "lcc" | "equirect" {
   const m = new TextDecoder().decode(track.subarray(0, 4));
+  if (m === "TWT7") {
+    let i = 20;
+    while (i < track.length && track[i] & 0x80) i++; // the body level, a varint
+    const k = track[i + 1];
+    return k === 2 ? "merc" : k === 1 ? "lcc" : "equirect"; // i18n-ignore: projection ids
+  }
   return m === "TWT6" ? "merc" : m === "TWT5" ? "lcc" : "equirect";
+}
+
+/** T-3953: whether the network bytes are in the track model from before the rework (TWT4 to TWT6), which a load
+ * converts (`save::is_old_model`), so the slot is written again in the new one with the old bytes kept. */
+export function isOldTrackModel(track: Uint8Array): boolean {
+  return /^TWT[4-6]$/.test(new TextDecoder().decode(track.subarray(0, 4)));
 }
 
 /** T-1146: whether the network bytes are in a format that no longer loads (TWT2, TWT3). */
@@ -303,13 +500,13 @@ export function isRetiredTrackFormat(track: Uint8Array): boolean {
   return m === "TWT2" || m === "TWT3";
 }
 
-/** T-3948: whether the network bytes are in a format a newer build wrote and this one cannot read at all (TWT7 and
- * later, the track rework's; `save::is_newer_magic` in the sim). Such a game does not open here and its slot is left
- * as it is, never marked damaged. */
+/** T-3948: whether the network bytes are in a format a newer build wrote and this one cannot read at all (TWT8 and
+ * later; builds before the track rework say so of TWT7; `save::is_newer_magic` in the sim). Such a game does not open
+ * here and its slot is left as it is, never marked damaged. */
 export function isNewerTrackFormat(track: Uint8Array): boolean {
   if (track.length < 4 || track[0] !== 0x54 || track[1] !== 0x57 || track[2] !== 0x54) return false;
   const c = String.fromCharCode(track[3]);
-  return c > "6" && /[0-9A-Za-z]/.test(c);
+  return c > "7" && /[0-9A-Za-z]/.test(c);
 }
 
 /** Header and network bytes -> the compressed file. In a worker (the clock worker's saves) it is made in parts
@@ -400,7 +597,7 @@ export const isDamagedError = (err: unknown): boolean => errorText(err).includes
 export const SAVE_UNCHECKED = "The save could not be read"; // i18n-ignore: internal, shown through loadFailKey
 /** T-3395: whether an error is `SAVE_UNCHECKED`'s. */
 export const isUncheckedError = (err: unknown): boolean => errorText(err).includes(SAVE_UNCHECKED);
-const NOT_SAVE = "This file is not a trainsworld save.";
+const NOT_SAVE = "This file is not a trainsworld save."; // i18n-ignore: internal error, shown through loadFailKey
 /** T-3948, T-4014: the message key a save from a newer build throws (`isNewerSave`): it does not open here. */
 export const SAVE_NEWER = "clockWorker.newer";
 /** T-3948: whether an error is `SAVE_NEWER`'s. */
@@ -470,7 +667,6 @@ export async function checkSave(bytes: Uint8Array): Promise<SaveCheck> {
 
 // ---------------------------------------------------------------- IndexedDB
 
-const DB = SAVE_DB;
 const STORE = "saves";
 
 /** What the saves list shows of a slot without opening it (T-241), made by the clock worker each
@@ -492,8 +688,15 @@ export interface SlotSummary {
   cash: number;
   /** T-728; absent in slots written before it */
   mode?: GameMode;
-  /** T-3115: a copy of a shared network (`SaveHeader.copy`); absent otherwise */
+  /** T-3115: a copy of a shared network (`SaveHeader.copy` / `SaveHeader.lineage.hops`); absent otherwise */
   copy?: boolean;
+  /** T-3413: snapshot attribution for the Saves panel Copy hover (absent for unattributed copies or own games) */
+  copyBy?: string;
+  copyTitle?: string;
+  origBy?: string;
+  /** T-5799: the release of the build that wrote these bytes ("v0.5", game/release.ts); absent in records from before
+   * it, which `releaseOf` reads by date */
+  release: string;
 }
 
 /** One city's panel in a save's picture (T-894): its registry id ("" for an unnamed panel over the
@@ -550,6 +753,9 @@ export interface SyncRecord {
   refused?: number;
   /** T-3788: the account rev that failed to load in place: not fetched again until the account has a newer one */
   badRev?: number;
+  /** T-6420: the game's origin, kept here only for a slot the browser cannot read whose tie was given up (cloud.ts
+   * `settleSlot`), so it stays on its game's card; a record that reads has its own */
+  origin?: string;
 }
 export const ORIGINAL_SLOT = "autosave";
 export const ORIGINAL_NAME = "Original game"; // i18n-ignore: a slot's saved name
@@ -559,7 +765,7 @@ export function slotName(key: string, save?: StoredSave | null): string { return
  * is forgotten, so the next call opens the database again, made afresh if it went. */
 function open(): Promise<IDBDatabase> {
   const p: Promise<IDBDatabase> = new Promise((res, rej) => {
-    const r = indexedDB.open(DB, 1);
+    const r = indexedDB.open(saveDb(), 1);
     r.onupgradeneeded = () => r.result.createObjectStore(STORE);
     r.onsuccess = () => {
       const d = r.result;
@@ -743,7 +949,157 @@ export async function copyTrackGames(): Promise<number> {
     return found.length;
   };
   // one copier at a time across this build's tabs and threads, so a game is never copied twice
-  return navigator.locks ? navigator.locks.request(`${DB}-copy`, copy) : copy();
+  return navigator.locks ? navigator.locks.request(`${saveDb()}-copy`, copy) : copy();
+}
+
+/** Open an IndexedDB only if it already exists (never create an empty DB as a side effect). */
+async function openExistingDb(name: string): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") return null;
+  return new Promise<IDBDatabase | null>((res) => {
+    try {
+      const r = indexedDB.open(name);
+      r.onupgradeneeded = () => r.transaction?.abort();
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => res(null);
+      r.onblocked = () => res(null);
+    } catch { res(null); }
+  });
+}
+
+/** Read one record from `other` in its own transaction so an unreadable record (T-3610) cannot abort other reads. */
+async function readApartFrom<T>(other: IDBDatabase, key: string): Promise<T | undefined> {
+  for (let tries = 0; ; tries++) {
+    try {
+      return (await req(other.transaction(STORE, "readonly").objectStore(STORE).get(key))) as T | undefined;
+    } catch {
+      if (tries) return undefined;
+    }
+  }
+}
+
+const otherDbCache = new Map<string, SaveSlot[]>();
+
+/** T-5215: read only sync: records from another channel's DB (one getAll, no save bytes) so live builds
+ * never expose synced beta games as account-only cards while full save metadata loads. */
+export async function listOtherDbCloudIds(dbName: string): Promise<Set<string>> {
+  const ids = new Set<string>();
+  if (!dbName || dbName === saveDb() || typeof IDBKeyRange === "undefined") return ids;
+  const other = await openExistingDb(dbName);
+  if (!other) return ids;
+  try {
+    if (!other.objectStoreNames.contains(STORE)) return ids;
+    const range = IDBKeyRange.bound(SYNC_PREFIX, SYNC_PREFIX + "\uffff");
+    try {
+      const recs = (await req(other.transaction(STORE, "readonly").objectStore(STORE).getAll(range))) as (SyncRecord | undefined)[];
+      for (const r of recs) if (r?.id) ids.add(r.id);
+    } catch {
+      const keys = (await req(other.transaction(STORE, "readonly").objectStore(STORE).getAllKeys(range)))
+        .filter((k): k is string => typeof k === "string");
+      for (const k of keys) {
+        const r = await readApartFrom<SyncRecord>(other, k);
+        if (r?.id) ids.add(r.id);
+      }
+    }
+    return ids;
+  } catch {
+    return ids;
+  } finally {
+    other.close();
+  }
+}
+
+/** T-5215: list slots from another channel's database readonly (0.4's "anitabuilder" in beta, or "anitabuilder-beta" in live).
+ * Reads one record per transaction sequentially so an unreadable save cannot empty the list and at most one save's bytes
+ * is ever held in memory at a time; caches metadata so reopening the saves panel during play avoids re-reading IndexedDB. */
+export async function listOtherDbSlots(dbName: string, fresh = false): Promise<SaveSlot[]> {
+  if (!dbName || dbName === saveDb()) return [];
+  if (!fresh && otherDbCache.has(dbName)) return otherDbCache.get(dbName)!;
+  const other = await openExistingDb(dbName);
+  if (!other) return [];
+  try {
+    if (!other.objectStoreNames.contains(STORE)) return [];
+    const keys = (await req(other.transaction(STORE, "readonly").objectStore(STORE).getAllKeys()))
+      .filter((k): k is string => typeof k === "string" && (k === ORIGINAL_SLOT || k.startsWith("slot-")));
+    const out: SaveSlot[] = [];
+    for (const key of keys) {
+      const v = await readApartFrom<StoredSave>(other, key);
+      if (!v?.bytes) continue;
+      const cloud = await readApartFrom<SyncRecord>(other, SYNC_PREFIX + key);
+      out.push(slotOf(key, v, cloud));
+    }
+    out.sort((a, b) => b.at - a.at);
+    otherDbCache.set(dbName, out);
+    return out;
+  } catch {
+    return [];
+  } finally {
+    other.close();
+  }
+}
+
+/** T-5215: read one slot from another channel's DB without writing anything yet (so memory checks run before cloning). */
+export async function readOtherDbSlot(dbName: string, sourceKey: string): Promise<StoredSave | null> {
+  if (!dbName || dbName === saveDb()) return null;
+  const other = await openExistingDb(dbName);
+  if (!other) return null;
+  try {
+    if (!other.objectStoreNames.contains(STORE)) return null;
+    const stored = await readApartFrom<StoredSave>(other, sourceKey);
+    return stored?.bytes ? stored : null;
+  } catch {
+    return null;
+  } finally {
+    other.close();
+  }
+}
+
+/** T-5215: write a cloned save into the active channel's DB with a fresh slot key, origin, and (when signed in) a fresh
+ * account gameId / SyncRecord so syncing never collides with or modifies the source save. */
+export async function writeClonedSlot(name: string, stored: StoredSave, acct?: string): Promise<string> {
+  const key = "slot-" + crypto.randomUUID();
+  const now = Date.now();
+  await writeSlot(key, { ...stored, name, at: now, origin: newGameId(), edit: now });
+  if (acct) await writeSync(key, { id: newGameId(), acct, rev: 0, syncedAt: 0 });
+  return key;
+}
+
+/** T-5215: on explicit sign-out-and-remove, remove this account's synced slots from the other channel's DB too (leaving
+ * local-only, unsynced, or open-in-another-tab slots untouched). */
+export async function removeOtherDbAccountSlots(dbName: string, acct: string): Promise<void> {
+  if (!dbName || dbName === saveDb() || !acct) return;
+  const other = await openExistingDb(dbName);
+  if (!other) return;
+  try {
+    if (!other.objectStoreNames.contains(STORE)) return;
+    const keys = (await req(other.transaction(STORE, "readonly").objectStore(STORE).getAllKeys()))
+      .filter((k): k is string => typeof k === "string" && (k === ORIGINAL_SLOT || k.startsWith("slot-")));
+    for (const key of keys) {
+      const rec0 = await readApartFrom<SyncRecord>(other, SYNC_PREFIX + key);
+      if (!rec0 || rec0.acct !== acct || rec0.local) continue;
+      const run = async () => {
+        const stored = await readApartFrom<StoredSave>(other, key);
+        const rec = await readApartFrom<SyncRecord>(other, SYNC_PREFIX + key);
+        if (!stored || !rec || rec.acct !== acct || rec.local || (stored.at !== rec.syncedAt && !rec.gaveWay)) return;
+        const s = other.transaction(STORE, "readwrite").objectStore(STORE);
+        const done = committed(s.transaction);
+        s.delete(key);
+        s.delete(SYNC_PREFIX + key);
+        s.delete(AHEAD_PREFIX + key);
+        s.delete(OLD_FRAME_PREFIX + key);
+        s.delete(OLD_MODEL_PREFIX + key);
+        for (const k of await req(s.getAllKeys())) if (typeof k === "string" && (k.startsWith(`${DEMAND_PREFIX}${key}:`) || k.startsWith(`${BACKUP_PREFIX}${key}:`) || (k.startsWith(UNREADABLE_PREFIX) && k.endsWith(":" + key)))) s.delete(k);
+        await done;
+      };
+      if (navigator.locks) {
+        await navigator.locks.request(`${dbName}-save-${key}`, { ifAvailable: true }, (lock) => (lock ? run() : undefined)).catch(() => {});
+      } else {
+        await run().catch(() => {});
+      }
+    }
+    otherDbCache.delete(dbName);
+  } catch { /* best-effort */ } finally {
+    other.close();
+  }
 }
 
 /** Metadata only leaves the worker; unreadable-save recovery copies are kept out of the list. Only
@@ -763,10 +1119,15 @@ export async function listSlots(): Promise<SaveSlot[]> {
     if (!s) return [];
     // T-3610: a record the browser cannot read (its value's file is gone) is that one game, damaged; its
     // backups and account copy are still offered, and `at` 0 puts it last
-    if (s === UNREADABLE) return [{ key, name: slotName(key), at: 0, day: 0, damaged: true, unreadable: true, cloud: syncs[i] }];
+    if (s === UNREADABLE) return [{ key, name: slotName(key), at: 0, day: 0, damaged: true, unreadable: true, cloud: syncs[i], origin: syncs[i]?.origin }];
     if (syncs[i]) seeSync(key, syncs[i]);
-    return [{ key, name: slotName(key, s), at: s.at, day: s.day, thumb: s.thumb, panels: s.panels, shade: s.shade, cities: s.cities, lines: s.lines, stations: s.stations, cash: s.cash, mode: s.mode, ...(s.copy ? { copy: true } : {}), ...(s.damaged ? { damaged: true } : {}), cloud: syncs[i], origin: s.origin, edit: s.edit }];
+    return [slotOf(key, s, syncs[i])];
   }).sort((a, b) => b.at - a.at);
+}
+
+/** A stored record's card, without its bytes. */
+function slotOf(key: string, s: StoredSave, cloud: SyncRecord | undefined): SaveSlot {
+  return { key, name: slotName(key, s), at: s.at, day: s.day, thumb: s.thumb, panels: s.panels, shade: s.shade, cities: s.cities, lines: s.lines, stations: s.stations, cash: s.cash, mode: s.mode, ...(s.copy ? { copy: true } : {}), ...(s.copyBy ? { copyBy: s.copyBy } : {}), ...(s.copyTitle ? { copyTitle: s.copyTitle } : {}), ...(s.origBy ? { origBy: s.origBy } : {}), ...(s.damaged ? { damaged: true } : {}), cloud, origin: s.origin, edit: s.edit, release: s.release };
 }
 
 /** T-3611: a write refused because another tab saved the slot since this one last read it. */
@@ -776,13 +1137,15 @@ export class SlotTakenError extends Error { constructor() { super("The slot was 
  * name last seen, where the slot has gone, T-1829) and its origin and latest change when `v` has none
  * (T-2037); true if the slot was not there before. With `seenEdit`, a slot whose latest change is newer
  * is left as it is and a SlotTakenError thrown (T-3611). */
-export async function writeSlot(key: string, v: StoredSave, lastName?: string, seenEdit?: number): Promise<boolean> {
+/** `drop`: keys deleted in the same transaction (T-1447: clips the save now holds, so a page closed after the write never pastes them again) */
+export async function writeSlot(key: string, v: StoredSave, lastName?: string, seenEdit?: number, drop: string[] = []): Promise<boolean> {
   const s = await store("readwrite");
   const done = committed(s.transaction);
   const old = await req<StoredSave | undefined>(s.get(key));
   // T-3611: the slot holds a change this tab never read (another tab saved it): nothing is written
   if (seenEdit !== undefined && old && editOf(old) > seenEdit) throw new SlotTakenError();
   await req(s.put({ ...v, name: v.name ?? old?.name ?? lastName ?? slotName(key), origin: v.origin ?? old?.origin, edit: v.edit ?? old?.edit }, key));
+  for (const k of drop) s.delete(k);
   await done;
   return !old;
 }
@@ -884,10 +1247,63 @@ export async function deleteSlot(key: string): Promise<void> {
   await req(s.delete(SYNC_PREFIX + key));
   await req(s.delete(AHEAD_PREFIX + key));
   await req(s.delete(OLD_FRAME_PREFIX + key));
+  await req(s.delete(OLD_MODEL_PREFIX + key));
   // and its demand cache (T-328), backups (T-744) and copies kept aside as unreadable (T-743, T-3395)
   for (const k of await req(s.getAllKeys())) if (typeof k === "string" && (k.startsWith(`${DEMAND_PREFIX}${key}:`) || k.startsWith(`${BACKUP_PREFIX}${key}:`) || (k.startsWith(UNREADABLE_PREFIX) && k.endsWith(":" + key)))) s.delete(k);
   await done;
   syncSeen.delete(key);
+}
+
+/** T-1447: a selection copied out of another game, waiting as blueprint for the next load of game `origin` in this
+ * browser (notes/T-1447.md): the source game's name, the save level it was written at and the network bytes
+ * `TrackApi.clip` wrote. Kept under `clip:<at>:<origin>`; never uploaded. */
+export interface Clip { origin: string; from: string; at: number; level: number; bytes: Uint8Array }
+const CLIP_PREFIX = "clip:";
+export async function writeClip(c: Clip): Promise<boolean> {
+  try {
+    const s = await store("readwrite");
+    const done = committed(s.transaction);
+    await req(s.put(c, `${CLIP_PREFIX}${c.at}:${c.origin}`));
+    await done;
+    return true;
+  } catch {
+    return false;
+  }
+}
+/** The clips waiting for game `origin`, oldest first, each with its key; none when storage cannot be read. */
+export async function listClips(origin: string): Promise<(Clip & { key: string })[]> {
+  try {
+    const keys = (await req((await store("readonly")).getAllKeys())).filter((k): k is string => typeof k === "string" && k.startsWith(CLIP_PREFIX));
+    const out: (Clip & { key: string })[] = [];
+    for (const key of keys) {
+      const v = await readApart<Clip>(key);
+      if (v && v !== UNREADABLE && v.origin === origin) out.push({ ...v, key });
+    }
+    return out.sort((a, b) => a.at - b.at);
+  } catch {
+    return [];
+  }
+}
+export async function readClip(key: string): Promise<Clip | null> {
+  const v = await readApart<Clip>(key).catch(() => undefined);
+  return v && v !== UNREADABLE ? v : null;
+}
+export async function deleteClips(keys: string[]): Promise<void> {
+  if (!keys.length) return;
+  try {
+    const s = await store("readwrite");
+    const done = committed(s.transaction);
+    for (const k of keys) s.delete(k);
+    await done;
+  } catch { /* storage unavailable: they wait for the next load, as unpasted */ }
+}
+/** T-1447: a game deleted whole takes the clips waiting for it along, once no slot of it (`slotOrigins`) is left
+ * here: called after each delete has run (the clock worker's of the slot being played too), so one refused or failed,
+ * or a list that cannot be read, keeps them. */
+export async function deleteClipsOf(origin: string): Promise<void> {
+  const left = await listSlots().catch(() => null);
+  if (!left || [...slotOrigins(left).values()].includes(origin)) return;
+  await deleteClips((await listClips(origin)).map((c) => c.key));
 }
 
 // T-1827 kept deleted slots 30 days under `deleted:<ms>-<id>` (backups `backup:deleted:...`); Anita
@@ -896,6 +1312,11 @@ const DELETED_PREFIX = "deleted:", DELETED_BACKUP = "backup:deleted:";
 /** `old-frame-<slot>`: the slot's save as it was before a load converted it (one per slot, replaced by the next
  * conversion); it goes with its slot (`deleteSlot`, and `sweepDeleted` for any left behind) */
 export const OLD_FRAME_PREFIX = "old-frame-";
+/** T-3953: `old-model-<slot>`, the same for a save in the track model from before the rework (TWT4 to TWT6, already
+ * in the world frame) that a load wrote again as TWT7 (07-saves "How old saves load") */
+export const OLD_MODEL_PREFIX = "old-model-";
+/** What a load converted: the frame (and with it the model), the track model alone, or nothing. */
+export type LoadConverted = "frame" | "model" | false;
 export async function sweepDeleted(): Promise<void> {
   try {
     const s = await store("readwrite");
@@ -905,7 +1326,7 @@ export async function sweepDeleted(): Promise<void> {
     for (const k of keys) {
       if (k.startsWith(DELETED_PREFIX) || k.startsWith(DELETED_BACKUP)) s.delete(k);
       // the old-format copy of a slot that is no longer there (kept one per slot, deleted with it)
-      else if (k.startsWith(OLD_FRAME_PREFIX) && !slots.has(k.slice(OLD_FRAME_PREFIX.length))) s.delete(k);
+      else for (const p of [OLD_FRAME_PREFIX, OLD_MODEL_PREFIX]) if (k.startsWith(p) && !slots.has(k.slice(p.length))) s.delete(k);
     }
     await done;
   } catch { /* storage unavailable */ }
@@ -946,7 +1367,7 @@ export const BACKUP_STEPS = [10 * 60_000, 3600_000, 86400_000, 7 * 86400_000];
 /** T-1826: the most a slot's tier backups hold, bytes; past it the oldest tiers are dropped (tier 0
  * is always kept). About 100 KB a save is usual. */
 export const BACKUP_CAP = 8 << 20;
-export interface SlotBackup { key: string; at: number; day: number; /** the slot before the account's copy replaced it */ pull?: boolean; /** T-3395: the newest copy that passed the check */ good?: boolean; /** T-2037 */ stations?: number; edit?: number }
+export interface SlotBackup { key: string; at: number; day: number; /** the slot before the account's copy replaced it */ pull?: boolean; /** T-3395: the newest copy that passed the check */ good?: boolean; /** T-2037 */ stations?: number; edit?: number; /** T-5799 */ release?: string }
 const backupKey = (slot: string, tier: string) => `${BACKUP_PREFIX}${slot}:${tier}`;
 
 export async function listBackups(slot: string): Promise<SlotBackup[]> {
@@ -954,7 +1375,7 @@ export async function listBackups(slot: string): Promise<SlotBackup[]> {
   const out: SlotBackup[] = [];
   for (const key of keys) {
     const b = await readApart<StoredSave>(key); // one unreadable backup is left out (T-3610)
-    if (b && b !== UNREADABLE) out.push({ key, at: b.at, day: b.day, stations: b.stations, edit: b.edit, ...(key.endsWith(":pull") ? { pull: true } : {}), ...(key.endsWith(":" + GOOD) ? { good: true } : {}) });
+    if (b && b !== UNREADABLE) out.push({ key, at: b.at, day: b.day, stations: b.stations, edit: b.edit, release: b.release, ...(key.endsWith(":pull") ? { pull: true } : {}), ...(key.endsWith(":" + GOOD) ? { good: true } : {}) });
   }
   return out.sort((a, b) => b.at - a.at);
 }
@@ -1101,9 +1522,11 @@ export async function readDemandCache<T>(hash: string, slot: string): Promise<T 
 }
 
 /** Store a slot's demand result for a network hash, removing the slot's older one; and, T-1539, the
- * slot's pointer to it from the save inputs whose load works out that network (`ahead.save`), if any. */
+ * slot's pointer to it from the save inputs whose load works out that network (`ahead.save`), if any; and, T-4585, the
+ * digest of that network (`net`) on its own, small, for a load that misses to say what differed. */
 export async function writeDemandCache(slot: string, hash: string, v: unknown): Promise<boolean> {
   const save = (v as { ahead?: { save?: string } } | null)?.ahead?.save;
+  const { net, at } = (v ?? {}) as { net?: unknown; at?: number };
   try {
     const s = await store("readwrite");
     const done = committed(s.transaction);
@@ -1112,10 +1535,32 @@ export async function writeDemandCache(slot: string, hash: string, v: unknown): 
     await req(s.put(v, key));
     if (save) await req(s.put({ save, hash }, AHEAD_PREFIX + slot));
     else s.delete(AHEAD_PREFIX + slot);
+    if (net) await req(s.put({ hash, at, net }, `${DEMAND_PREFIX}${slot}:${NET_KEY}`));
     await done;
     return true;
   } catch {
     return false;
+  }
+}
+
+/** T-4585: the slot's kept result's network digest, beside it (`demand:<slot>:net`, so it goes with the slot's result) */
+const NET_KEY = "net";
+
+/** T-4585: what the network of slot `slot`'s kept demand result was (its hash, when it was written, its digest), or the
+ * newest of any slot's with no slot named; null if none was kept with one */
+export async function readDemandNet<T>(slot: string | null | undefined): Promise<{ hash: string; at: number; net: T } | null> {
+  try {
+    const s = await store("readonly");
+    if (slot) return ((await req(s.get(`${DEMAND_PREFIX}${slot}:${NET_KEY}`))) as { hash: string; at: number; net: T } | undefined) ?? null;
+    let best: { hash: string; at: number; net: T } | null = null;
+    for (const k of await req(s.getAllKeys())) {
+      if (typeof k !== "string" || !k.startsWith(DEMAND_PREFIX) || !k.endsWith(":" + NET_KEY)) continue;
+      const v = (await req(s.get(k))) as { hash: string; at: number; net: T } | undefined;
+      if (v && (!best || v.at > best.at)) best = v;
+    }
+    return best;
+  } catch {
+    return null;
   }
 }
 
@@ -1124,16 +1569,25 @@ export async function writeDemandCache(slot: string, hash: string, v: unknown): 
 // load reads every slot's to find its own.
 const AHEAD_PREFIX = "ahead:";
 
-/** The demand result kept for the save inputs `save` (demandCache.ts `saveNetKey`), if any. */
+/** T-5453: a slot's `ahead` written apart from its kept result (`writeDemandAhead`), under the result's prefix so the
+ * next result written for the slot removes it */
+const AHEAD_KEY = "ahead";
+
+/** The demand result kept for the save inputs `save` (demandCache.ts `saveNetKey`), if any; T-5453: with the `ahead`
+ * written apart from it when the pointer says so. */
 export async function readDemandAhead<T>(save: string): Promise<T | null> {
   try {
     const s = await store("readonly");
     const keys = (await req(s.getAllKeys())).filter((k): k is string => typeof k === "string" && k.startsWith(AHEAD_PREFIX));
     for (const k of keys) {
-      const a = (await req(s.get(k))) as { save: string; hash: string } | undefined;
+      const a = (await req(s.get(k))) as { save: string; hash: string; apart?: true } | undefined;
       if (a?.save !== save) continue;
-      const v = (await req(s.get(`${DEMAND_PREFIX}${k.slice(AHEAD_PREFIX.length)}:${a.hash}`))) as T | undefined;
-      if (v) return v;
+      const slot = k.slice(AHEAD_PREFIX.length);
+      const v = (await req(s.get(`${DEMAND_PREFIX}${slot}:${a.hash}`))) as T | undefined;
+      if (!v) continue;
+      if (!a.apart) return v;
+      const ahead = await req(s.get(`${DEMAND_PREFIX}${slot}:${AHEAD_KEY}`));
+      if (ahead) return { ...v, ahead };
     }
     return null;
   } catch {
@@ -1141,37 +1595,72 @@ export async function readDemandAhead<T>(save: string): Promise<T | null> {
   }
 }
 
-/** T-1196: the game a reloaded page opens in place of a slot: a file loaded, a backup restored or a
- * new game, picked in the saves panel. The page reloads to free the last game's memory; the clock
- * worker takes this from storage as it starts. */
-export type PendingLoad =
-  | { kind: "import"; bytes: Uint8Array; name: string; from: string; /** T-2037: an account backup's game */ origin?: string; edit?: number;
-    /** T-3257: a network viewed from Community, held in no slot until saved under `name` */ view?: boolean }
-  | { kind: "restore"; key: string; from: string }
-  | { kind: "new"; spec: NewGameSpec; name?: string };
-const PENDING = "pending-load";
-export async function writePending(p: PendingLoad): Promise<boolean> {
+/** T-5453: slot `slot`'s pointer from the save inputs `ahead.save` to its kept result (network hash `hash`), with
+ * `ahead` beside the result, so a game written after its network's final landed is found ahead without the result
+ * written again. Nothing is written when the slot keeps no result for `hash` (a newer final replaced it). */
+export async function writeDemandAhead<T extends { save: string }>(slot: string, hash: string, ahead: T): Promise<boolean> {
   try {
     const s = await store("readwrite");
     const done = committed(s.transaction);
-    await req(s.put(p, PENDING));
+    if ((await req(s.getKey(`${DEMAND_PREFIX}${slot}:${hash}`))) === undefined) { await done; return false; }
+    await req(s.put(ahead, `${DEMAND_PREFIX}${slot}:${AHEAD_KEY}`));
+    await req(s.put({ save: ahead.save, hash, apart: true }, AHEAD_PREFIX + slot));
     await done;
     return true;
   } catch {
     return false;
   }
 }
-/** The pending load, removed from storage (null if none) */
-export async function takePending(): Promise<PendingLoad | null> {
+
+/** T-1196: the game a reloaded page opens in place of a slot: a file loaded, a backup restored or a
+ * new game, picked in the saves panel. The page reloads to free the last game's memory; the clock
+ * worker reads this from storage as it starts, and the page drops it once the game no longer lives only there (T-6180:
+ * clockSaves.ts `opening`), so a Try again before then opens it again. */
+export type PendingLoad =
+  | { kind: "import"; bytes: Uint8Array; name: string; /** T-2037: an account backup's game */ origin?: string; edit?: number;
+    /** T-3257: a network viewed from Community, held in no slot until saved under `name` */ view?: boolean }
+  /** `name`, `origin` (T-6420): the game's as its card has them, so nothing but the backup is read to open it */
+  | { kind: "restore"; key: string; name: string; origin: string }
+  | { kind: "new"; spec: NewGameSpec; name?: string };
+/** T-6180: a pending load and the id it is stored under, which the reloaded page's address carries (`?p=`), so a tab
+ * reads, drops and opens again only its own */
+export type Pending = { id: string; load: PendingLoad };
+export const newPending = (load: PendingLoad): Pending => ({ id: crypto.randomUUID(), load });
+const PENDING = "pending-load:";
+/** a pending older than this is swept as the next is written: its tab was closed while opening or viewing it */
+const PENDING_KEEP_MS = 86_400_000;
+export async function writePending(p: Pending): Promise<boolean> {
   try {
     const s = await store("readwrite");
     const done = committed(s.transaction);
-    const p = (await req(s.get(PENDING))) as PendingLoad | undefined;
-    s.delete(PENDING);
+    const all = IDBKeyRange.bound(PENDING, PENDING + "￿");
+    const [keys, kept] = await Promise.all([req(s.getAllKeys(all)), req(s.getAll(all))]);
+    keys.forEach((k, i) => { if (!((kept[i] as { at?: number }).at! > Date.now() - PENDING_KEEP_MS)) s.delete(k); });
+    s.delete("pending-load"); // the one key before T-6180
+    await req(s.put({ load: p.load, at: Date.now() }, PENDING + p.id));
     await done;
-    return p ?? null;
+    return true;
+  } catch {
+    return false;
+  }
+}
+/** The pending load `id`, left in storage (null if none) */
+export async function readPending(id: string): Promise<PendingLoad | null> {
+  try {
+    const s = await store("readonly");
+    return ((await req(s.get(PENDING + id))) as { load: PendingLoad } | undefined)?.load ?? null;
   } catch {
     return null;
+  }
+}
+export async function dropPending(id: string): Promise<void> {
+  try {
+    const s = await store("readwrite");
+    const done = committed(s.transaction);
+    s.delete(PENDING + id);
+    await done;
+  } catch {
+    /* storage unavailable: swept once it is old */
   }
 }
 
@@ -1196,7 +1685,7 @@ export async function leaseSlot(key: string, steal = false): Promise<SlotLease |
   const lost = new Promise<void>((r) => { lose = r; });
   let granted = false;
   return new Promise((resolve, reject) => {
-    void navigator.locks.request(`${DB}-save-${key}`, steal ? { steal: true } : { ifAvailable: true }, (lock) => {
+    void navigator.locks.request(`${saveDb()}-save-${key}`, steal ? { steal: true } : { ifAvailable: true }, (lock) => {
       if (!lock) { resolve(null); return; }
       granted = true;
       return new Promise<void>((release) => resolve({ release, lost }));

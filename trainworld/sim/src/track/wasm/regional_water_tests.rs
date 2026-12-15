@@ -1,7 +1,7 @@
 use super::*;
-fn api() -> TrackApi { TrackApi::new(-73.985, 40.758, true) }
+use crate::track::wasm::test_util::api_bare as api;
 #[cfg(feature = "demand")]
-fn free(x: f64, y: f64) -> [f64; 5] { [0.0, 0.0, x, y, 0.0] }
+use crate::track::wasm::test_util::free;
 #[test]
 fn pack_water_follows_the_frame_of_the_loaded_save() {
     // A pack at Philadelphia with one water cell of 100 m at its origin, in the Northeast.
@@ -23,8 +23,8 @@ fn pack_water_follows_the_frame_of_the_loaded_save() {
     assert!(at(&a, -75.1636 + 0.0004, 39.9526 + 0.0004));
     assert!(!at(&a, -75.1636 + 0.012, 39.9526 + 0.0004));
     let world_empty = a.save();
-    assert_eq!(&world_empty[..4], b"TWT5");
-    assert_eq!(&legacy_empty[..4], b"TWT4");
+    assert_eq!(crate::track::save::twt7_frame(&world_empty), Some(crate::track::frame::FrameKind::Lcc));
+    assert_eq!(crate::track::save::twt7_frame(&legacy_empty), Some(crate::track::frame::FrameKind::Equirect));
     // loading each kind of save rebuilds the mask for its frame
     assert!(a.load(&legacy_empty));
     assert_eq!(a.frame_kind(), 0);
@@ -40,7 +40,7 @@ fn pack_water_follows_the_frame_of_the_loaded_save() {
     assert_eq!(a.add_route(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3000.0, 0.0, 0.0], &[], 2, false), 0);
     let _ = n;
     assert!(!a.set_empty_frame(1));
-    assert_eq!(TrackApi::convert_save_frame(&a.save(), 1)[..4], *b"TWT5");
+    assert_eq!(crate::track::save::twt7_frame(&TrackApi::convert_save_frame(&a.save(), 1)), Some(crate::track::frame::FrameKind::Lcc));
     assert!(TrackApi::convert_save_frame(b"junk", 1).is_empty());
 }
 
@@ -131,7 +131,7 @@ fn northeast_pack_water_crossings() {
         // T-2414: 400 m is no room for the ramps, so both new ends stay up on the banks
         assert_eq!(a.preview_route(&ends, &[], 2, false)[0], 1.0, "{}", a.issue_kinds());
         assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issue_kinds());
-        let levels: Vec<i8> = (0..a.w.net.node_count()).filter(|&n| a.w.net.node_ok(n as u32)).map(|n| a.w.net.node_level[n]).collect();
+        let levels: Vec<i8> = (0..a.w.net.node_count()).filter(|&n| a.w.net.node_ok(n as u32)).map(|n| a.w.net.node_level[n].whole()).collect();
         assert_eq!(levels, vec![1, 1]);
         assert!(a.undo() == 0);
     }

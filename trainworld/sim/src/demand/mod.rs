@@ -24,7 +24,13 @@ pub mod intercity;
 pub mod everyday;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
-pub mod clock;
+/// T-5451: a pack's bare walk and no-trip shares, for the pipeline's `zone_summary`; native only.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bare_split;
+/// Fixed border-commuter slice for cross-border job-magnet hubs (`bin/joint_gravity.rs`); native only.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod border_slice;
+pub use crate::clock;
 /// T-1175: everyday outings across a zone line, worked out offline (`bin/cross_everyday.rs`).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cross;
@@ -33,6 +39,8 @@ pub mod days;
 pub mod kernel;
 /// T-036: four f32 lanes (wasm simd128, SSE2) for the commute pair loop.
 pub mod lanes;
+/// T-3160: 16-bit tables for figures only a view reads.
+pub(crate) mod half;
 /// T-2365: trips by length (the city view's trip-length graph).
 pub mod lengths;
 /// T-1222: a zone's level of detail.
@@ -41,6 +49,8 @@ pub mod lod;
 pub(crate) mod mem;
 pub mod network;
 pub mod pack;
+/// T-5990: every fact about a trip purpose, once, in one table.
+pub mod purpose;
 /// T-275: routed walks (around water, over bridges) and drives (OSM roads) from the pack.
 pub mod routes;
 pub mod synth;

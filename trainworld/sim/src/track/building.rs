@@ -234,7 +234,7 @@ pub fn platform_line(net: &Network, n: u32) -> Vec<P> {
     let i = n as usize;
     let (x, y) = (net.node_x[i], net.node_y[i]);
     let k = net.k_at(y);
-    let plat = net.node_platform[i] as f64;
+    let plat = net.platform_len(i as u32) as f64;
     // the point `d` ground m from the node along edge end `c`
     let way = |c: u32, d: f64| -> P {
         let (e, which) = (c >> 1, c & 1);
@@ -249,7 +249,24 @@ pub fn platform_line(net: &Network, n: u32) -> Vec<P> {
         let past = (d - len).max(0.0) * net.k_at(py);
         [px + past * th.cos(), py + past * th.sin()]
     };
-    let ends = net.node_ports[i].ends();
+    let mut ends = net.node_ports[i].ends().to_vec();
+    if ends.len() > 2 {
+        // T-3962: at a junction, as the app draws it: along the edge most lines use (then the lowest id), on through
+        // the node along the way most nearly opposite
+        let on = |e: u32| (0..net.line_count() as u32).filter(|&l| net.line_ok(l) && net.line_path(l).iter().any(|&p| crate::track::net::path_edge(p) == e)).count();
+        let first = *ends.iter().max_by(|&&a, &&b| on(a >> 1).cmp(&on(b >> 1)).then((b >> 1).cmp(&(a >> 1)))).unwrap();
+        let head = |c: u32| {
+            let (e, which) = (c >> 1, c & 1);
+            if net.edge_pieces(e).is_empty() {
+                return 0.0;
+            }
+            let th = geom::pos_at(net.edge_pieces(e), if which == 0 { 0.0 } else { net.edge_len[e as usize] }).2;
+            if which == 0 { th } else { th + PI }
+        };
+        let h0 = head(first);
+        let back = *ends.iter().filter(|&&c| c != first).min_by(|&&a, &&b| (head(a) - h0).cos().total_cmp(&(head(b) - h0).cos())).unwrap();
+        ends = vec![first, back];
+    }
     let step = |j: usize| j as f64 / (PLATFORM_POINTS - 1) as f64;
     match ends.len() {
         0 => {
@@ -313,11 +330,12 @@ impl Near {
             return false;
         }
         // a platform reaches at most its length from its node (more only on a sharp curve)
-        let r = net.node_platform[i] as f64 * 1.5 * self.k + self.tol;
+        let r = net.platform_len(n) as f64 * 1.5 * self.k + self.tol;
         let (x, y) = (net.node_x[i], net.node_y[i]);
         let [x0, y0, x1, y1] = self.b;
         x >= x0 - r && x <= x1 + r && y >= y0 - r && y <= y1 + r && touches(c, &platform_line(net, n), self.tol)
     }
+
 }
 
 /// Why these corners cannot be a building (building `id` reshaped, `u32::MAX` for a new one); None
@@ -353,7 +371,7 @@ pub fn refusal(net: &Network, id: u32, c: &[P]) -> Option<Issue> {
             return Some(Issue::BuildingOverlap { building: j as u32 });
         }
     }
-    if !members(net, c).iter().any(|&m| net.node_built[m as usize]) {
+    if !members(net, c).iter().any(|&m| net.station_built(m)) {
         return Some(Issue::BuildingNoStation);
     }
     None
@@ -365,10 +383,10 @@ pub fn refusal(net: &Network, id: u32, c: &[P]) -> Option<Issue> {
 pub fn default_name(net: &Network, members: &[u32]) -> String {
     members
         .iter()
-        .find(|&&m| net.node_named[m as usize])
-        .or_else(|| members.iter().find(|&&m| net.node_built[m as usize]))
+        .find(|&&m| net.station_named(m))
+        .or_else(|| members.iter().find(|&&m| net.station_built(m)))
         .or(members.first())
-        .map(|&m| net.node_name[m as usize].split('/').next().unwrap_or("").trim().to_string())
+        .map(|&m| net.station_name(m).split('/').next().unwrap_or("").trim().to_string())
         .unwrap_or_default()
 }
 

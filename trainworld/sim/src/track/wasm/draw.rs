@@ -1,433 +1,25 @@
-//! The drawing tool: routes, previews and reshaping a blueprint edge.
+//! The drawing tool: route previews, settings, tracing, end resolution and station clearing.
+//! Route layout lives in `wasm/route.rs`, bridge/ramp shaping in `wasm/bridges.rs`, and station
+//! placement/properties in `wasm/stations.rs`.
 
 use super::*;
+use crate::track::geom::render_chainages;
+
+pub(super) use super::bridges::{flat_spans, stored_ramp, Ramp};
+pub(super) use super::route::PendingSplit;
+pub(super) use super::stations::{
+    template_faces, Pick, TEMPLATE_ISLAND, TEMPLATE_OUTER, TEMPLATE_SIDE, TEMPLATE_SINGLE,
+};
 
 #[wasm_bindgen]
 impl TrackApi {
-    // ---- the drawing tool (T-023, T-092)
-
-    /// `ends`: start then end, 5 numbers each: kind (0 free, 1 node, 2 edge), id, x, y, level
-    /// (level used for a free end). `pis`: the player's PIs between, x, y, radius (0 = auto),
-    /// level: the track cuts the corner at each with a circular curve (SPEC 6.1). A start or end on
-    /// existing track gets a lead-in PI on that track's heading, so it leaves like a turnout.
-    /// T-1615: with `route_ramp`, a route crossing track at its own level ramps over or under it,
-    /// the preferred way, else the other, else crosses flat: the first whose edit passes the checks.
-    /// T-3092: `flying` lays each new junction on double track as a flyover of real track where it
-    /// has room (`with_flyovers`).
-    ///
-    /// T-3027: its ramps aim for the target speed's length per level (`ramp_for`: 400 m at 320 on
-    /// high-speed track), shorter where their legs have no room (`geom::Ramps`). Where a route with
-    /// a level change is refused at that length (a platform, a crossing, no room for a bridge's
-    /// ramps), it is tried again with 200 m ramps, then the kind's floor; a ramp over track is tried
-    /// at every length before the route crosses flat. The last try's answer stands.
-    pub(super) fn route_op(&mut self, ends: &[f64], pis: &[f64], tracks: u8, flying: bool) -> Result<(Op, Vec<Pi>, Vec<u32>, Vec<u32>), Issue> {
-        let kind = self.route_kind_of(tracks);
-        let tries = ramp_tries(self.route_kmh, kind);
-        for (k, &len) in tries.iter().enumerate() {
-            self.route_ramp_m = len;
-            self.ramp_last = k + 1 == tries.len();
-            self.route_levels = false;
-            let r = geom::with_ramps(Ramps::of(len, kind), || {
-                let r = self.route_op_at(ends, pis, tracks, flying);
-                // only a route with a level change is worth another try
-                let ok = self.ramp_last || !self.route_levels || match &r {
-                    Ok((op, ..)) => self.w.sketch(op.clone(), true).map(|inv| self.w.unsketch(inv)).is_ok(),
-                    Err(_) => false,
-                };
-                (r, ok)
-            });
-            if r.1 {
-                self.ramp_last = true;
-                return r.0;
-            }
-            if let Ok((_, _, nn, ne)) = &r.0 {
-                let (nn, ne) = (nn.clone(), ne.clone());
-                self.release(&nn, &ne);
-            }
-        }
-        unreachable!("ramp_tries is never empty")
-    }
-
-    /// `route_op` with the ramps the scope lays (`geom::with_ramps`).
-    fn route_op_at(&mut self, ends: &[f64], pis: &[f64], tracks: u8, flying: bool) -> Result<(Op, Vec<Pi>, Vec<u32>, Vec<u32>), Issue> {
-        self.route_legs.clear();
-        self.flyover_fell_back = 0;
-        self.join_at = self.route_join.take().unwrap_or([f64::NAN; 4]);
-        (self.route_join_out, self.route_pieces) = ([0; 2], vec![]);
-        let beside = self.route_beside;
-        let first = self.route_op_plain(ends, pis, tracks);
-        let viable = |s: &mut Self, r: &Result<(Op, Vec<Pi>, Vec<u32>, Vec<u32>), Issue>| match r {
-            Ok((op, ..)) => s.w.sketch(op.clone(), true).map(|inv| s.w.unsketch(inv)).is_ok(),
-            Err(_) => false,
-        };
-        // T-3713: a route that must turn back on itself to meet a bare end (the player let go on the track
-        // near its end) is tried as a branch 5 m in; the route as drawn stays when that does no better
-        let r = if !self.route_end_bare(ends) || viable(self, &first) {
-            first
-        } else {
-            if let Ok((_, _, nn, ne)) = &first {
-                self.release(nn, ne);
-            }
-            self.route_beside = beside;
-            self.bare_slide = true;
-            let again = self.route_op_plain(ends, pis, tracks);
-            self.bare_slide = false;
-            if viable(self, &again) {
-                again
-            } else {
-                if let Ok((_, _, nn, ne)) = &again {
-                    self.release(nn, ne);
-                }
-                self.route_beside = beside;
-                self.route_op_plain(ends, pis, tracks)
-            }
-        }?;
-        Ok(if flying { self.with_flyovers(r, tracks) } else { r })
-    }
-
-    /// The route's last end is an existing bare track end (T-3713); its start is the player's own pick of that end.
-    fn route_end_bare(&self, ends: &[f64]) -> bool {
-        matches!(end_from(&ends[5..10]), End::Node(n) if bare_end(&self.w.net, n))
-    }
-
-    fn route_op_plain(&mut self, ends: &[f64], pis: &[f64], tracks: u8) -> Result<(Op, Vec<Pi>, Vec<u32>, Vec<u32>), Issue> {
-        if let Some(eb) = self.route_beside.take() {
-            if let Some((b_ends, b_pis, on_line, run)) = pis.is_empty().then(|| self.beside_ends(ends, eb)).flatten() {
-                // a start on the line leaves along it; one coming in keeps its lead-in
-                self.beside_on = on_line;
-                let r = self.route_op_ramped(&b_ends, &b_pis, tracks);
-                self.beside_on = false;
-                // T-1895: never across the track followed, lead-ins included; the plain route
-                // instead (a start on that track meets it there)
-                let scaled = self.w.net.frame().scaled();
-                let crossed = |verts: &[Pi]| {
-                    let skip = 0.5 * beside::BESIDE_SPACING * kk(scaled, verts[0].y);
-                    let on_run = run.iter().any(|&e| self.w.net.edge_ok(e) && self.w.net.project(e, verts[0].x, verts[0].y).1 < skip);
-                    run.iter().any(|&e| self.w.net.edge_ok(e) && beside::route_crosses(verts, self.w.net.edge_pieces(e), scaled, if on_run { 2.0 * skip } else { 0.0 }))
-                };
-                match &r {
-                    Ok((_, verts, nn, ne)) if crossed(verts) => {
-                        let (nn, ne) = (nn.clone(), ne.clone());
-                        self.release(&nn, &ne);
-                    }
-                    _ => return r,
-                }
-            }
-        }
-        self.route_op_ramped(ends, pis, tracks)
-    }
-
-    fn route_op_ramped(&mut self, ends: &[f64], pis: &[f64], tracks: u8) -> Result<(Op, Vec<Pi>, Vec<u32>, Vec<u32>), Issue> {
-        if self.route_ramp {
-            for t in [Ramp::First, Ramp::Second] {
-                self.ramp_try = t;
-                (self.ramp_found, self.ramp_failed) = (false, false);
-                let r = self.route_op_as(ends, pis, tracks);
-                if !self.ramp_found {
-                    self.ramp_try = Ramp::Flat;
-                    return r;
-                }
-                self.route_levels = true;
-                if let Ok((op, _, nn, ne)) = &r {
-                    if !self.ramp_failed {
-                        if let Ok(inv) = self.w.sketch(op.clone(), true) {
-                            self.w.unsketch(inv);
-                            self.ramp_try = Ramp::Flat;
-                            return r;
-                        }
-                    }
-                    let (nn, ne) = (nn.clone(), ne.clone());
-                    self.release(&nn, &ne);
-                }
-            }
-            // T-3027: shorter ramps over the track before a flat crossing
-            if self.route_levels && !self.ramp_last {
-                self.ramp_try = Ramp::Flat;
-                return Err(Issue::BridgeNoRoom);
-            }
-        }
-        self.ramp_try = Ramp::Flat;
-        self.route_op_as(ends, pis, tracks)
-    }
-
-    fn route_op_as(&mut self, ends: &[f64], pis: &[f64], tracks: u8) -> Result<(Op, Vec<Pi>, Vec<u32>, Vec<u32>), Issue> {
-        let mut pis = pis_from(pis);
-        let scaled = self.w.net.frame().scaled();
-        // T-3121: a target speed under the kind's smallest curve's lays out that curve
-        let cap = self.route_cap.max(self.route_kind_of(tracks).spec().min_radius);
-        let (a, b) = (end_from(&ends[0..5]), end_from(&ends[5..10]));
-        let lift = [matches!(a, End::Free { .. }), matches!(b, End::Free { .. })];
-        let mut new_nodes = vec![];
-        let mut new_edges = vec![];
-        let net = &self.w.net;
-        let station = |end: End| matches!(end, End::Node(n) if net.node_ok(n) && net.node_platform[n as usize] > 0);
-        let mut at_station = [station(a), station(b)];
-        let b_at = match b {
-            End::Free { x, y, .. } | End::Edge { x, y, .. } => (x, y),
-            End::Node(n) if net.node_ok(n) => (net.node_x[n as usize], net.node_y[n as usize]),
-            End::Node(_) => (0.0, 0.0),
-        };
-        let toward_a = pis.first().map_or(b_at, |p| (p.x, p.y));
-        let (a, from_a) = branch_end(net, a, toward_a)?;
-        let a = split_room(net, a, toward_a);
-        on_ramp_end(net, a)?;
-        // Both ends on one edge: the second split must name the half it falls in.
-        let first_split = if let End::Edge { e, x, y } = a { Some((e, self.w.net.project(e, x, y).0)) } else { None };
-        let mut ra = self.resolve(a, None, &mut new_nodes, &mut new_edges)?;
-        leave_away(&mut ra, from_a);
-        let toward_b = pis.last().map_or((ra.x, ra.y), |p| (p.x, p.y));
-        let (b, from_b) = match branch_end(&self.w.net, b, toward_b) {
-            Ok(v) => v,
-            Err(i) => {
-                self.release(&new_nodes, &new_edges);
-                return Err(i);
-            }
-        };
-        let b = split_room(&self.w.net, if self.bare_slide { back_on_bare(&self.w.net, b, toward_b) } else { b }, toward_b);
-        if let Err(i) = on_ramp_end(&self.w.net, b) {
-            self.release(&new_nodes, &new_edges);
-            return Err(i);
-        }
-        let existing = [matches!(a, End::Node(_)), matches!(b, End::Node(_))];
-        at_station = [at_station[0] || from_a.is_some(), at_station[1] || from_b.is_some()];
-        let mut rb = self.resolve(b, first_split, &mut new_nodes, &mut new_edges)?;
-        leave_away(&mut rb, from_b);
-        if ra.node == rb.node {
-            self.release(&new_nodes, &new_edges);
-            return Err(Issue::EdgeLoop { edge: u32::MAX });
-        }
-        self.route_arc.clear();
-        self.route_bridged.clear();
-        self.bridge_refused = false;
-        self.bridge_short = Issue::BridgeNoRoom;
-        // T-418: ending on open ground, the segment is one arc through the end; ending on track it
-        // must join that like a turnout, so it keeps the usual shape
-        let quad = tracks == 4;
-        let through = self.route_tangent && pis.is_empty();
-        // T-423: quad drawn through points carries both pairs on from a loose quad end, the other
-        // pair's end beside the one clicked (on either side); from other track it swings out as in
-        // Corners, which needs a straight, so that segment is not one arc
-        // T-3261: a snapped route (the real network's, the roads') through its corners too: both pairs carry on
-        // side by side from a loose quad end and end apart on open ground, as drawn through points
-        let carry = quad && self.route_tangent;
-        let beside_a = if carry { quad_beside(&self.w.net, ra.node) } else { None };
-        let side = beside_a.map_or(1.0, |b| b.1);
-        let mut beside_b = if carry { quad_beside(&self.w.net, rb.node).filter(|b| b.1 == -side) } else { None };
-        let mut beside_a = beside_a;
-        // a dead-end station keeps its platform where it is (T-1667); on quad, its twin too. `own`
-        // reads a moved twin end's position from `was`, its node not being in the network yet.
-        let mut was = vec![];
-        for (r, beside) in [(&mut ra, &mut beside_a), (&mut rb, &mut beside_b)] {
-            if let Some((ops, m, x, y)) = self.end_station_shift(r.node, &mut new_nodes, &mut new_edges) {
-                r.ops.extend(ops);
-                (r.node, r.x, r.y) = (m, x, y);
-            }
-            if let Some(b) = beside.as_mut() {
-                if let Some((ops, m, x, y)) = self.end_station_shift(b.0, &mut new_nodes, &mut new_edges) {
-                    r.ops.extend(ops);
-                    was.push((m, x, y));
-                    b.0 = m;
-                }
-            }
-        }
-        self.route_end = rb.node;
-        // T-2997: a street tram route from or to track turns onto the street at the kind's
-        // smallest radius, its street corners within reach of that curve dropped
-        let tram_leads = if self.route_kind.spec().family != 0 && !pis.is_empty() && !self.beside_on && !through {
-            let (p, la, lb) = tram_ends(&ra, &rb, pis.clone(), scaled, self.route_kind.spec().min_radius, cap);
-            pis = p;
-            Some((la, lb))
-        } else {
-            None
-        };
-        let mut verts: Vec<Pi> = vec![Pi::new(ra.x, ra.y, 0.0, ra.level)];
-        let next_a = pis.first().map_or((rb.x, rb.y), |p| (p.x, p.y));
-        let beside_on = self.beside_on;
-        let plain = |r: &Resolved, toward| lead_in(r, toward, scaled, cap).filter(|_| !beside_on);
-        let (lead_a, lead_b) = tram_leads.unwrap_or_else(|| end_leads(|t| plain(&ra, t), |t| plain(&rb, t), (ra.x, ra.y), (rb.x, rb.y), &pis));
-        let tangent = through && rb.dirs.is_empty() && (!quad || beside_a.is_some()) && !self.beside_on;
-        if let (true, Some(dir)) = (tangent, nearer_dir(&ra, next_a)) {
-            let (pi, circle) = tangent_arc(ra.x, ra.y, ra.level, rb.level, dir, next_a, scaled, cap);
-            if let Some(c) = circle {
-                self.route_arc = c.to_vec();
-            }
-            match pi {
-                Ok(p) => verts.extend(p),
-                Err(()) => {
-                    self.release(&new_nodes, &new_edges);
-                    return Err(Issue::Geom { edge: u32::MAX, issue: GeomIssue::Reversal(1) });
-                }
-            }
-        } else if let Some(p) = lead_a {
-            verts.push(p);
-        }
-        let first_click = verts.len();
-        verts.extend_from_slice(&pis);
-        if let Some(p) = lead_b {
-            verts.push(p);
-        }
-        verts.push(Pi::new(rb.x, rb.y, 0.0, rb.level));
-        // T-817: the corners made here; T-3121: under 160 the clicked ones too, so every curve follows the
-        // target; T-3421: and over 160, so a clicked corner keeps the target's speed
-        let made: Vec<usize> = (1..verts.len() - 1).collect();
-        design_radii(&mut verts, &made, cap, scaled);
-        let mut ops = ra.ops.clone();
-        ops.extend(rb.ops.clone());
-        // Quad track (T-255): the drawn pair, and an express pair beside it from end to end.
-        // High-speed quad is two high-speed doubles (T-3126); single track is never high-speed.
-        let kind = self.route_kind_of(tracks);
-        let tracks = if quad { 2 } else { tracks };
-        // One piece of track per corner clicked (T-244), joined at plain nodes, the shape unchanged.
-        // T-656: ground level over water is a bridge, raised over the water with ramps on land.
-        // Clicked corners at ground level too (T-667, the real-network snap's routes, T-727): the
-        // corners the bridge adds are cut into pieces like the clicked ones.
-        let mut bridged = self.shaped(&verts, lift);
-        // T-2414: no room for a ramp between a dead end of blueprint track and the water: that end
-        // goes a level up, its track ramping up to it, and the bridge starts there. One end, then
-        // the other, then both.
-        if self.bridge_refused && !quad {
-            let raise = [existing[0].then(|| self.raise_end(ra.node)).flatten(), existing[1].then(|| self.raise_end(rb.node)).flatten()];
-            for which in [[true, false], [false, true], [true, true]] {
-                if (0..2).any(|k| which[k] && raise[k].is_none()) {
-                    continue;
-                }
-                let mut up = verts.clone();
-                let last = up.len() - 1;
-                for (k, i) in [(0, 0), (1, last)] {
-                    if which[k] {
-                        up[i].level += 1;
-                    }
-                }
-                self.bridge_refused = false;
-                let b = self.shaped(&up, lift);
-                if !self.bridge_refused && b.is_some() {
-                    for (k, r) in [(0, &mut ra), (1, &mut rb)] {
-                        if let (true, Some(o)) = (which[k], &raise[k]) {
-                            ops.extend(o.iter().cloned());
-                            r.level += 1;
-                        }
-                    }
-                    (verts, bridged) = (up, b);
-                    break;
-                }
-                self.bridge_refused = true;
-            }
-        }
-        if self.bridge_refused {
-            self.bridge_short = self.short_end(&verts, [&ra, &rb], lift, at_station);
-        }
-        if let Some(b) = &bridged {
-            lift_end(&mut ops, &mut ra, b[0].level);
-            lift_end(&mut ops, &mut rb, b[b.len() - 1].level);
-        }
-        let cut =|b: &Option<Vec<Pi>>, n: usize, clicks: usize| match b {
-            Some(b) if clicks > 0 => (clicks + b.len()).saturating_sub(n),
-            _ => clicks,
-        };
-        let (shape, clicks) = (bridged.as_deref().unwrap_or(&verts), cut(&bridged, verts.len(), pis.len()));
-        // T-3027: a route whose ramps a shorter length might fit (`route_op`)
-        self.route_levels |= self.bridge_refused || shape.iter().any(|p| p.level != shape[0].level);
-        // T-2927: street tram track's curves that leave the street are tram track
-        let pieces = if kind == TrackKind::StreetTram {
-            street_over_water(&self.w.net, street_pieces(shape, first_click, clicks, scaled, &self.route_street))
-        } else {
-            stroke_pieces(shape, first_click, clicks, scaled, kind.spec().min_radius).into_iter().map(|p| (p, kind)).collect()
-        };
-        let first_piece = new_edges.len();
-        self.push_pieces(&pieces, ra.node, rb.node, tracks, &mut ops, &mut new_nodes, &mut new_edges);
-        self.route_pieces = new_edges[first_piece..].to_vec();
-        // T-3137: which track of double track single track meets at each end
-        let (at, back) = (self.join_at, verts.iter().rev().copied().collect::<Vec<Pi>>());
-        for (k, (r, out, at)) in [(&ra, &verts, (at[0], at[1])), (&rb, &back, (at[2], at[3]))].into_iter().enumerate() {
-            let (own, theirs) = end_joins(&self.w.net, r, out, at, tracks == 1);
-            self.route_join_out[k] = own;
-            let piece = if k == 0 { self.route_pieces.first() } else { self.route_pieces.last() };
-            if let Some(Op::Edge { data: Some(d), .. }) = ops.iter_mut().find(|o| matches!(o, Op::Edge { id, .. } if Some(id) == piece)) {
-                d.join[k] = own;
-            }
-            for (c, j) in theirs {
-                // T-3609: a piece joined at both its ends by one route (a pair of singles between two
-                // doubles) takes both joins in one op
-                if let Some(Op::Edge { data: Some(d), .. }) = ops.iter_mut().rev().find(|o| matches!(o, Op::Edge { id, data: Some(_) } if *id == c >> 1)) {
-                    d.join[(c & 1) as usize] = j;
-                } else if let Some(mut d) = self.w.net.edge_data(c >> 1) {
-                    d.join[(c & 1) as usize] = j;
-                    ops.push(Op::Edge { id: c >> 1, data: Some(d) });
-                }
-            }
-        }
-        self.route_bridged = bridged.unwrap_or_default();
-        let mut express = vec![];
-        if quad {
-            // T-423: the express pair's own ends, at a loose quad end or (through points) open ground
-            let mut own = |at: usize, beside: Option<(u32, f64)>, r: &Resolved, ops: &mut Vec<Op>, nodes: &mut Vec<u32>| -> Option<(u32, (f64, f64))> {
-                if let Some((m, _)) = beside {
-                    let net = &self.w.net;
-                    let at = was.iter().find(|w| w.0 == m).map_or_else(|| (net.node_x[m as usize], net.node_y[m as usize]), |w| (w.1, w.2));
-                    return Some((m, at));
-                }
-                if !(carry && r.dirs.is_empty()) {
-                    return None;
-                }
-                let (x, y) = express_end(&verts, at, side, scaled);
-                let n = self.w.net.alloc_node();
-                nodes.push(n);
-                ops.push(Op::Node { id: n, data: Some(NodeData { x, y, level: r.level, flying: false }) });
-                Some((n, (x, y)))
-            };
-            let own_a = own(0, beside_a, &ra, &mut ops, &mut new_nodes);
-            let own_b = own(1, beside_b, &rb, &mut ops, &mut new_nodes);
-            let (ex, first, clicks) = match express_verts(&verts, first_click, pis.len(), scaled, side, own_a.map(|o| o.1), own_b.map(|o| o.1)) {
-                Some(v) => v,
-                None => {
-                    self.release(&new_nodes, &new_edges);
-                    return Err(Issue::Geom { edge: u32::MAX, issue: GeomIssue::ZeroLeg(0) });
-                }
-            };
-            // the express pair crosses the water on its own bridge, in one piece; an end it shares
-            // with the drawn pair stays up only where that one does
-            let ex_lift = [lift[0] && beside_a.is_none(), lift[1] && beside_b.is_none()];
-            let ex_bridged = self.shaped(&ex, ex_lift);
-            let got = ex_bridged.as_deref().unwrap_or(&ex);
-            let ex_ends = [got[0].level, got[got.len() - 1].level];
-            for (k, own, r) in [(0, own_a, &ra), (1, own_b, &rb)] {
-                match own {
-                    Some((m, _)) if ex_lift[k] => set_node_level(&mut ops, m, ex_ends[k]),
-                    None if ex_ends[k] != r.level => {
-                        self.release(&new_nodes, &new_edges);
-                        return Err(Issue::BridgeNoRoom);
-                    }
-                    _ => {}
-                }
-            }
-            let min_r = kind.spec().min_radius;
-            let pieces = match &ex_bridged {
-                Some(b) if pis.is_empty() => stroke_pieces(b, first, 0, scaled, min_r),
-                Some(b) => stroke_pieces(b, first, cut(&ex_bridged, ex.len(), clicks), scaled, min_r),
-                None => stroke_pieces(&ex, first, clicks, scaled, min_r),
-            };
-            let pair = if kind == TrackKind::StreetTram { TrackKind::Tram } else { kind };
-            let pieces: Vec<_> = pieces.into_iter().map(|p| (p, pair)).collect();
-            self.push_pieces(&pieces, own_a.map_or(ra.node, |o| o.0), own_b.map_or(rb.node, |o| o.0), tracks, &mut ops, &mut new_nodes, &mut new_edges);
-            express = ex_bridged.unwrap_or(ex);
-        }
-        self.route_junctions.clear();
-        for r in [&ra, &rb] {
-            if r.new_junction {
-                self.route_junctions.push((r.node, [r.x, r.y]));
-            }
-        }
-        self.route_express = express;
-        Ok((Op::Batch(ops), verts, new_nodes, new_edges))
-    }
-
-    pub(super) fn resolve(&mut self, end: End, other_split: Option<(u32, f64)>, nodes: &mut Vec<u32>, edges: &mut Vec<u32>) -> Result<Resolved, Issue> {
+    pub(super) fn resolve(&mut self, end: End, pick: Option<TrackPick>, other_split: Option<(u32, f64)>, nodes: &mut Vec<u32>, edges: &mut Vec<u32>) -> Result<Resolved, Issue> {
         let net = &self.w.net;
         match end {
             End::Free { x, y, level } => {
                 let node = self.w.net.alloc_node();
                 nodes.push(node);
-                Ok(Resolved { node, x, y, level, dirs: vec![], new_junction: false, double: false, ops: vec![Op::Node { id: node, data: Some(NodeData { x, y, level, flying: false }) }] })
+                Ok(Resolved { node, x, y, level, dirs: vec![], new_junction: false, ops: vec![Op::Node { id: node, data: Some(NodeData { x, y, level, flying: false }) }] })
             }
             End::Node(n) => {
                 if !net.node_ok(n) {
@@ -435,23 +27,27 @@ impl TrackApi {
                 }
                 let i = n as usize;
                 let p = &net.node_ports[i];
-                let h = net.node_heading[i];
-                let dirs = match p.n {
-                    0 => vec![],
-                    // A track end: carry on away from the track that is there.
-                    1 => vec![if p.side[0] == 1 { h + PI } else { h }],
-                    _ => vec![h, h + PI],
-                };
-                Ok(Resolved { node: n, x: net.node_x[i], y: net.node_y[i], level: net.node_level[i], dirs, new_junction: p.n == 2 && net.node_platform[i] == 0, double: p.ends().iter().any(|&c| net.edge_tracks[(c >> 1) as usize] == 2 && !net.edge_crossover[(c >> 1) as usize]), ops: vec![] })
+                let dirs = node_dirs(net, n, pick);
+                Ok(Resolved { node: n, x: net.node_x[i], y: net.node_y[i], level: net.node_level[i], dirs, new_junction: p.n == 2 && net.platform_len(i as u32) == 0, ops: vec![] })
             }
             End::Edge { e, x, y } => {
                 if !net.edge_ok(e) {
                     return Err(Issue::NoSuchEdge { edge: e });
                 }
+                if net.host_run(e).is_some() {
+                    return Err(Issue::SplitPoint { edge: e });
+                }
                 let (mut s, _) = net.project(e, x, y);
                 let mut target = e;
-                let (nd, _, _) = net.split_plan(e, s)?;
-                let heading = geom::pos_at(net.edge_pieces(e), net.project(e, nd.x, nd.y).0).2;
+                let (nd, first, second) = net.split_plan(e, s)?;
+                // Rounding the split to millimetres can leave the two halves with different tangents.
+                let neighbor = |pi: Option<&Pi>, n: u32| {
+                    pi.map_or_else(|| (net.node_x[n as usize], net.node_y[n as usize]), |p| (p.x, p.y))
+                };
+                let (ax, ay) = neighbor(first.pis.last(), first.a);
+                let (bx, by) = neighbor(second.pis.first(), second.b);
+                let forward = (nd.y - ay).atan2(nd.x - ax);
+                let backward = (by - nd.y).atan2(bx - nd.x) + PI;
                 if let Some((oe, os)) = other_split {
                     if oe == e {
                         // The first split keeps `e` for 0..os; anything beyond is in its new half.
@@ -463,7 +59,6 @@ impl TrackApi {
                         }
                     }
                 }
-                let double = net.edge_tracks[e as usize] == 2;
                 let node = self.w.net.alloc_node();
                 let new_edge = self.w.net.alloc_edge();
                 nodes.push(node);
@@ -472,7 +67,7 @@ impl TrackApi {
                     // The first end's split created edges[0] (its new half).
                     target = edges[0];
                 }
-                Ok(Resolved { node, x: nd.x, y: nd.y, level: nd.level, dirs: vec![heading, heading + PI], new_junction: true, double, ops: vec![Op::Split { edge: target, s, node, new_edge }] })
+                Ok(Resolved { node, x: nd.x, y: nd.y, level: nd.level, dirs: vec![forward, backward], new_junction: true, ops: vec![Op::Split { edge: target, s, node, new_edge }] })
             }
         }
     }
@@ -485,7 +80,7 @@ impl TrackApi {
     pub(super) fn end_station_shift(&mut self, n: u32, nodes: &mut Vec<u32>, edges: &mut Vec<u32>) -> Option<(Vec<Op>, u32, f64, f64)> {
         let net = &self.w.net;
         let i = n as usize;
-        if !net.node_ok(n) || net.node_platform[i] == 0 || net.node_ports[i].n != 1 {
+        if !net.node_ok(n) || net.platform_len(i as u32) == 0 || net.node_ports[i].n != 1 {
             return None;
         }
         let c = net.node_ports[i].ends()[0];
@@ -493,13 +88,14 @@ impl TrackApi {
         if net.edge_a[e as usize] == net.edge_b[e as usize] {
             return None;
         }
-        let (half, len) = (net.node_platform[i] as f64 / 2.0, net.edge_len[e as usize]);
+        let (half, len) = (net.platform_len(i as u32) as f64 / 2.0, net.edge_len[e as usize]);
         let (mut nd, mut first, mut second) = net.split_plan(e, if at_b { len - half } else { half }).ok()?;
         let mut old = net.node_data(n)?;
         nd.level = old.level;
         // the stub runs on straight past the old end until the platform clears its far node by
         // the 1 m `check_station` wants (a split snapped toward the end leaves it shorter)
-        let stub_len = if at_b { len - net.project(e, nd.x, nd.y).0 } else { net.project(e, nd.x, nd.y).0 };
+        let cut = net.project(e, nd.x, nd.y).0;
+        let stub_len = if at_b { len - cut } else { cut };
         let on = (half + 1.5 - stub_len).max(0.0) + 0.5;
         let inner = if at_b { second.pis.last() } else { first.pis.first() }.map_or((nd.x, nd.y), |p| (p.x, p.y));
         let (dx, dy) = (old.x - inner.0, old.y - inner.1);
@@ -511,6 +107,11 @@ impl TrackApi {
         let (m, e2) = (self.w.net.alloc_node(), self.w.net.alloc_edge());
         nodes.push(m);
         edges.push(e2);
+        // the stub, lengthened by `on` at the old end, is `e2`; the station's part keeps `e`
+        let (ids, shift) = if at_b { ([e, e2], [0.0, on]) } else { ([e2, e], [on, 0.0]) };
+        let ([f_eases, s_eases], spread_ops) = self.w.net.slice_lateral(e, ids, cut, len, shift);
+        first.tracks.set_eases(f_eases);
+        second.tracks.set_eases(s_eases);
         // `e` keeps the part the station's lines run on, ending at `n`; `e2` is the stub past it
         let (keep, stub) = if at_b {
             (first.b, second.a, second.b) = (n, n, m);
@@ -519,194 +120,9 @@ impl TrackApi {
             (first.a, first.b, second.a) = (m, n, n);
             (second, first)
         };
-        let ops = vec![Op::Node { id: m, data: Some(old.clone()) }, Op::Node { id: n, data: Some(nd) }, Op::Edge { id: e, data: Some(keep) }, Op::Edge { id: e2, data: Some(stub) }];
+        let mut ops = vec![Op::Node { id: m, data: Some(old.clone()) }, Op::Node { id: n, data: Some(nd) }, Op::Edge { id: e, data: Some(keep) }, Op::Edge { id: e2, data: Some(stub) }, Op::Laid(LaidEnds::of(&[e2]))];
+        ops.extend(spread_ops);
         Some((ops, m, old.x, old.y))
-    }
-
-    /// T-656: `shape` as a bridge over any water it crosses at ground level, or None where it needs
-    /// none. With no room on land for the ramps it is left as drawn and `bridge_refused` set, so the
-    /// edit fails and says why (`bridge_refusal`). `lift`: which ends are new nodes, free to stay
-    /// up on the bridge where they are over water (T-1269).
-    pub(super) fn bridged(&mut self, shape: &[Pi], lift: [bool; 2]) -> Option<Vec<Pi>> {
-        // T-3106: street tram track follows a street, which crosses water on a bridge of its own
-        if self.route_kind == TrackKind::StreetTram {
-            return None;
-        }
-        let scaled = self.w.net.frame().scaled();
-        let mask = self.w.net.water_mask.as_ref();
-        // a snapped real route (T-727d) bridges each river on its own
-        let b = bridge::with_min_radius(self.route_kind.spec().min_radius, || if shape.len() > LONG_ROUTE_VERTS { bridge::bridge_long(shape, scaled, mask, lift) } else { bridge::bridge(shape, scaled, mask, lift) });
-        match b {
-            Ok(b) => b,
-            Err(bridge::NoRoom) => {
-                self.bridge_refused = true;
-                None
-            }
-        }
-    }
-
-    /// T-2414: what a bridge refusal names: the end of `shape` (start first) with water within a
-    /// ramp and its shore, where the end cannot move up (a station, a junction, built track); else
-    /// `BridgeNoRoom`. `free`: which ends are new nodes; `station`: which are at a station.
-    fn short_end(&self, shape: &[Pi], ends: [&Resolved; 2], free: [bool; 2], station: [bool; 2]) -> Issue {
-        let net = &self.w.net;
-        let f = geom::fit_in(shape, net.frame().scaled());
-        let wet = bridge::water(net.water_mask.as_ref())(&f, false);
-        let (Some(first), Some(last)) = (wet.first(), wet.last()) else { return Issue::BridgeNoRoom };
-        let reach = geom::ramps().per_level + 2.0 * WATER_STEP;
-        for k in 0..2 {
-            let near = if k == 0 { first[0] < reach } else { f.len - last[1] < reach };
-            if !near || free[k] {
-                continue;
-            }
-            let r = ends[k];
-            let i = r.node as usize;
-            let on_track = net.node_ok(r.node);
-            if station[k] {
-                return Issue::BridgeNoRoomStation;
-            }
-            if r.new_junction || on_track && net.node_ports[i].n >= 2 {
-                return Issue::BridgeNoRoomJunction;
-            }
-            if on_track && net.node_ports[i].ends().iter().any(|&c| net.edge_built[(c >> 1) as usize]) {
-                return Issue::BridgeNoRoomBuilt;
-            }
-        }
-        Issue::BridgeNoRoom
-    }
-
-    /// T-2414: the ops that put `n`, a dead end of blueprint track at ground level (no station), a
-    /// level up, its piece of track ramping up to it as near it as the bridge's ramps fit. The
-    /// piece's corners are at ground level or one up (a bridge, or a ramp over track); what is up
-    /// now stays up, its ramps laid again, so a bridge just before `n` carries on to it. None for
-    /// any other node, or where the ramp has no room on that piece.
-    pub(super) fn raise_end(&self, n: u32) -> Option<Vec<Op>> {
-        if !self.dead_end_on_ground(n) {
-            return None;
-        }
-        let net = &self.w.net;
-        let e = net.node_ports[n as usize].ends()[0] >> 1;
-        // T-3027: its ramps laid again as its own are
-        let _ramps = geom::ramps_scope(net.edge_ramps(e));
-        let mut d = net.edge_data(e)?;
-        if d.built || d.crossover || !d.thru.is_empty() || d.a == d.b || d.pis.iter().any(|p| !(0..=1).contains(&p.level)) {
-            return None;
-        }
-        let at_b = d.b == n;
-        let end = |m: u32| net.node_data(m).map(|p| Pi::new(p.x, p.y, 0.0, p.level));
-        let mut now: Vec<Pi> = std::iter::once(end(d.a)?).chain(d.pis.iter().copied()).chain(std::iter::once(end(d.b)?)).collect();
-        if !at_b {
-            now.reverse();
-        }
-        let scaled = net.frame().scaled();
-        // the stretches up now, along the piece from its far end
-        let g = geom::fit_in(&now, scaled);
-        let mut held: Vec<[f64; 2]> = vec![];
-        let mut s = 0.0;
-        while s <= g.len {
-            if geom::height_at(&g.vert, s) >= LEVEL_H - 0.01 {
-                match held.last_mut() {
-                    Some(h) if s - h[1] < 2.5 => h[1] = s,
-                    _ => held.push([s, s]),
-                }
-            }
-            s += 2.0;
-        }
-        let last = now.len() - 1;
-        let shape: Vec<Pi> = now.iter().enumerate().map(|(i, p)| if i == 0 || i == last { *p } else { Pi { level: 0, ..*p } }).collect();
-        let water = bridge::water(net.water_mask.as_ref());
-        let street = d.kind == TrackKind::StreetTram;
-        let near_end = |f: &geom::Fit, fine: bool| {
-            let mut s = if street { vec![] } else { water(f, fine) };
-            s.extend(held.iter().copied());
-            s.push([f.len - 1e-3, f.len]);
-            s.sort_by(|a, b| a[0].total_cmp(&b[0]));
-            s
-        };
-        let up_node = |m: u32| net.node_data(m).map(|p| Op::Node { id: m, data: Some(NodeData { level: 1, ..p }) });
-        let far = if at_b { d.a } else { d.b };
-        let mut ops = vec![up_node(n)?];
-        match bridge::ramp_over(&shape, scaled, &near_end, 0, true, [false, true], shape.len() > LONG_ROUTE_VERTS) {
-            Ok(Some(mut up)) => {
-                if !at_b {
-                    up.reverse();
-                }
-                d.pis = up[1..up.len() - 1].to_vec();
-            }
-            // a piece too short for the ramp from another dead end goes up whole, as a new end
-            // with no room would have
-            _ if self.dead_end_on_ground(far) && now[0].level == 0 => {
-                for p in &mut d.pis {
-                    p.level = 1;
-                }
-                ops.extend(up_node(far));
-            }
-            _ => return None,
-        }
-        ops.push(Op::Edge { id: e, data: Some(d) });
-        Some(ops)
-    }
-
-    /// A plain node at ground level with one track end, no station (T-2414).
-    fn dead_end_on_ground(&self, n: u32) -> bool {
-        let net = &self.w.net;
-        let i = n as usize;
-        net.node_ok(n) && net.node_platform[i] == 0 && net.node_ports[i].n == 1 && net.node_level[i] == 0
-    }
-
-    /// `shape` as `bridged` makes it; with a ramp to try (T-1615) and track crossed at the shape's
-    /// own level, ramped over or under that track instead: up first from level 0 or above, down
-    /// first from -1 or below. Going up from level 0 clears the water in the same pass. Sets
-    /// `ramp_found` where there is such track, and `ramp_failed` where the ramps have no room.
-    pub(super) fn shaped(&mut self, shape: &[Pi], lift: [bool; 2]) -> Option<Vec<Pi>> {
-        let n = shape.len();
-        if self.ramp_try == Ramp::Flat || n < 2 {
-            return self.bridged(shape, lift);
-        }
-        let base = if n > 2 { shape[n / 2].level } else if shape[0].level == shape[1].level { shape[0].level } else { return self.bridged(shape, lift) };
-        let net = &self.w.net;
-        let scaled = net.frame().scaled();
-        let f = geom::fit_in(shape, scaled);
-        if !f.issues.is_empty() || flat_spans(net, &f, base, base as f64 * LEVEL_H).is_empty() {
-            return self.bridged(shape, lift);
-        }
-        self.ramp_found = true;
-        let up = (base >= 0) == (self.ramp_try == Ramp::First);
-        let wet = up && base == 0 && self.route_kind != TrackKind::StreetTram;
-        let water = bridge::water(net.water_mask.as_ref());
-        // seen from `ramp_over`, the route runs at level 0. T-1708: first with room for a station
-        // beside each crossed track's station, then without.
-        let mut r = Err(bridge::NoRoom);
-        for room in [true, false] {
-            let spans = |f: &geom::Fit, fine: bool| {
-                let mut s = flat_spans(net, f, base, 0.0);
-                if room {
-                    for w in &mut s {
-                        let (x, y, _) = geom::pos_at(&f.pieces, w[0]);
-                        let h = station_room(net, x, y);
-                        (w[0], w[1]) = ((w[0] - h).max(0.0), (w[1] + h).min(f.len));
-                    }
-                }
-                if wet {
-                    s.extend(water(f, fine));
-                    s.sort_by(|a, b| a[0].total_cmp(&b[0]));
-                }
-                s
-            };
-            r = bridge::ramp_over(shape, scaled, &spans, base, up, if wet { lift } else { [false; 2] }, n > LONG_ROUTE_VERTS);
-            if r.is_ok() {
-                break;
-            }
-        }
-        // a ramp onto a flat crossing at the next level does not fit either
-        let to = base + if up { 1 } else { -1 };
-        match r {
-            Ok(Some(v)) if flat_spans(net, &geom::fit_in(&v, scaled), to, to as f64 * LEVEL_H).is_empty() => Some(v),
-            _ => {
-                self.ramp_failed = true;
-                None
-            }
-        }
     }
 
     pub(super) fn release(&mut self, nodes: &[u32], edges: &[u32]) {
@@ -725,46 +141,88 @@ impl TrackApi {
     pub fn preview_route(&mut self, ends: &[f64], pis: &[f64], tracks: u8, flying: bool) -> Vec<f64> {
         self.preview_lanes.clear();
         self.preview_speeds.clear();
+        self.preview_member = false;
+        self.preview_off_line = false;
         self.preview_marks.clear();
         self.preview_ramps.clear();
-        let (op, verts, nn, ne) = match self.route_op(ends, pis, tracks, flying) {
+        self.preview_corners.clear();
+        self.preview_dots.clear();
+        self.route_slot_ways.clear();
+        self.route_express_first = None;
+        let (op, verts, nn, ne) = match self.route_op_placed(ends, pis, tracks, flying) {
             Ok(v) => v,
             Err(i) => {
                 self.refuse(i);
                 return vec![0.0; 5];
             }
         };
+        let op = self.finish_single_way(op, tracks);
         // T-3027: the shape is fitted with the ramps it was laid with
-        let _ramps = geom::ramps_scope(Ramps::of(self.route_ramp_m, self.route_kind_of(tracks)));
+        let kind = self.route_kind_of(tracks);
+        let _ramps = geom::ramps_scope(Ramps::of(self.route_ramp_m, kind));
         // T-3103: a junction's flat badge only where two moves through it can cross; on a refused
-        // edit, every junction it would make
+        // edit, every junction it would make (T-5245: shown while placing track)
         let js: Vec<u32> = self.route_junctions.iter().map(|j| j.0).collect();
         let pieces = self.route_pieces.clone();
-        let r = self.w.trial_light(op, |w| (js.iter().map(|&n| crate::track::capacity::junction_crosses(&w.net, n)).collect::<Vec<_>>(), pieces.iter().map(|&e| w.net.edge_way(e)).collect::<Vec<u8>>()));
+        let ex_first = self.route_express_first;
+        let added_slot = self.route_added_slot;
+        let all_pieces: Vec<u32> = pieces.iter().chain(&self.route_flyover_edges).copied().collect();
+        // T-5171 (Slice 3): every route preview reads its laid pieces' polylines from the trial network via the
+        // unified evaluator (`preview_route_pieces`), matching built track with zero drift.
+        let (r, route_drawn) = self.trial_drawn(
+            op,
+            |w| {
+                let crosses = js.iter().map(|&n| crate::track::capacity::junction_crosses(&w.net, n)).collect::<Vec<_>>();
+                let ways = pieces.iter().map(|&e| w.net.edge_way(e)).collect::<Vec<u8>>();
+                let mut slot_ways = if let Some((slot, rev)) = added_slot {
+                    pieces.first().map_or_else(Vec::new, |&e| {
+                        let way = w.net.slot_ways(e).get(slot).copied().unwrap_or(0);
+                        vec![if rev && (way == crate::track::compile::WAY_AB || way == crate::track::compile::WAY_BA) { 3 - way } else { way }]
+                    })
+                } else {
+                    pieces.first().map_or_else(Vec::new, |&e| w.net.slot_ways(e))
+                };
+                if let Some((ex_e, ex_left)) = ex_first {
+                    let ex_ways = w.net.slot_ways(ex_e);
+                    if ex_left {
+                        let mut both = ex_ways;
+                        both.extend(slot_ways);
+                        slot_ways = both;
+                    } else {
+                        slot_ways.extend(ex_ways);
+                    }
+                }
+                (crosses, ways, slot_ways)
+            },
+            |net| {
+                let drawn = if all_pieces.is_empty() { Drawn::default() } else { preview_route_pieces(net, &all_pieces) };
+                (drawn, drawn_off_line(net, &pieces))
+            },
+        );
         let crosses = r.as_ref().map_or_else(|_| vec![true; js.len()], |v| v.1 .0.clone());
         self.route_ways = r.as_ref().map_or_else(|_| vec![], |v| v.1 .1.clone());
+        self.route_slot_ways = r.as_ref().map_or_else(|_| vec![], |v| v.1 .2.clone());
         let r = r.map(|v| v.0);
         self.release(&nn, &ne);
         let r = if self.bridge_refused { r.map_err(|i| bridge_refusal(i, &self.bridge_short)) } else { r };
         let shape = std::mem::take(&mut self.route_bridged);
-        let mut out = self.preview_out(r, &verts, &shape, tracks.min(2), self.route_kind_of(tracks));
+        // Keep `verts` (curve labels, bend pivot, end heading) on the shifted track line.
+        let (verts, shape) = if self.route_shift == [0.0; 2] {
+            (verts, shape)
+        } else {
+            let scaled = self.w.net.frame().scaled();
+            let d = self.route_shift;
+            let shape = if shape.is_empty() { shape } else { moved_left(&shape, d, scaled).unwrap_or(shape) };
+            let verts = moved_left(&verts, d, scaled).unwrap_or(verts);
+            (verts, shape)
+        };
+        let mut out = self.preview_out(r, &verts, &shape, tracks.min(2), kind);
+        if let Some((drawn, off_line)) = route_drawn {
+            self.preview_off_line = off_line;
+            self.put_drawn(&mut out, 5 + 4 * verts.len(), Some(drawn));
+        }
         for (j, _) in self.route_junctions.iter().zip(&crosses).filter(|c| *c.1) {
             self.preview_marks.extend([j.1[0], j.1[1], 1.0, 0.0]);
-        }
-        // T-3134: each flyover's plain leg, from its junction to J3, is single track
-        if out.len() > 5 {
-            let p0 = 5 + 4 * verts.len();
-            let pt = |i: usize| (out[p0 + 3 * i], out[p0 + 3 * i + 1]);
-            let near = |i: usize, q: &Pi| (pt(i).0 - q.x).hypot(pt(i).1 - q.y);
-            let last = (out.len() - p0) / 3 - 1;
-            for leg in &self.route_legs {
-                let (j, j3) = (&leg[0], &leg[leg.len() - 1]);
-                let at3 = (0..=last).min_by(|&a, &b| near(a, j3).total_cmp(&near(b, j3))).unwrap_or(0);
-                let range = if near(0, j) <= near(last, j) { 0..at3 } else { at3..last };
-                for k in range {
-                    self.preview_lanes[k] = 0;
-                }
-            }
         }
         if !self.route_express.is_empty() && out.len() > 5 {
             // T-711: the multiplier over both pairs' track, as the price is
@@ -783,21 +241,16 @@ impl TrackApi {
             self.preview_speeds.push(joint);
             self.preview_lanes.push(255);
             render_samples(&f.pieces, &f.vert, &mut out);
-            self.preview_speeds.extend(render_speeds(&f.pieces, &f.vert, kind.v_cap(), false));
+            self.preview_speeds.extend(render_speeds(&f.pieces, &f.vert, kind.v_cap_on(&f.vert), false));
             self.preview_lanes.resize(self.preview_speeds.len(), 255);
         }
-        // T-3092: each flyover's crossing leg, after a step with no track; T-3168: its slowest
-        // curve as the route's vertices are, for the map's curve label beside it
+        // T-3168: each flyover crossing leg's slowest curve, for the map's curve label beside it (its polyline is
+        // already in `out` via `route_flyover_edges` -> `preview_route_pieces`)
         self.preview_leg_rows.clear();
         if out.len() > 5 {
             let cap = self.route_kind_of(tracks).v_cap();
-            for leg in &self.route_legs {
-                let f = geom::with_ramps(Ramps::exact(RAMP_PER_LEVEL), || self.w.net.fit(leg));
-                self.preview_speeds.push(-1.0);
-                self.preview_lanes.push(0);
-                render_samples(&f.pieces, &f.vert, &mut out);
-                self.preview_speeds.extend(render_speeds(&f.pieces, &f.vert, cap, false));
-                self.preview_lanes.resize(self.preview_speeds.len(), 0);
+            for (leg, ramps) in &self.route_legs {
+                let f = geom::with_ramps(*ramps, || self.w.net.fit(leg));
                 let mut rows = vec![];
                 vertex_rows(&f, leg, &mut rows, cap, false);
                 if let Some(slow) = rows.chunks_exact(4).filter(|r| r[2] > 0.0).min_by(|a, b| a[3].total_cmp(&b[3])) {
@@ -813,6 +266,12 @@ impl TrackApi {
     /// curve's middle), radius, km/h, as `preview_route`'s vertices.
     pub fn preview_leg_curves(&self) -> Vec<f64> {
         self.preview_leg_rows.clone()
+    }
+
+    /// T-4994: the tracks of a wider piece the last route preview joined (`bundle_ends`): world x, y and end (0 start,
+    /// 1 end) per picked track, for dots on the map.
+    pub fn preview_dots(&self) -> Vec<f64> {
+        self.preview_dots.clone()
     }
 
     /// T-3092: how many of the junctions the last route asked about makes fell back to flat ones
@@ -846,6 +305,28 @@ impl TrackApi {
         self.flyover_r = design_radius(kmh);
     }
 
+    /// T-4865: centre-to-centre spacing between parallel tracks of routes laid after this, m (`TRACK_PITCH_M`..=`TRACK_PITCH_MAX_M`).
+    pub fn set_track_spacing(&mut self, m: f64) {
+        self.route_pitch = if m.is_finite() { m.clamp(TRACK_PITCH_M, TRACK_PITCH_MAX_M) } else { TRACK_PITCH_M };
+    }
+
+    /// T-4865: the track spacing currently set for routes, m (`set_track_spacing`).
+    pub fn route_pitch(&self) -> f64 {
+        self.route_pitch
+    }
+
+    /// T-6080: per-slot directions for routes laid after this: 0 automatic, 1 forward (a to b), 2 back (b to a),
+    /// 3 two-way. Each non-zero slot lays as player-set (`TrackRec::set` on 2+, `way != 0` on single).
+    pub fn set_route_ways(&mut self, ways: &[u8]) {
+        self.route_laid_ways = ways.iter().map(|&w| if w <= 3 { w } else { 0 }).collect();
+    }
+
+    /// T-6080: per-slot effective ways (1 forward, 2 back, 3 two-way, left to right in drawing order) of the last
+    /// route preview, for the placing arrows to show copied directions before placing.
+    pub fn route_slot_ways(&self) -> Vec<u8> {
+        self.route_slot_ways.clone()
+    }
+
     /// T-817: whether double track drawn after this (routes and stations on open ground) is
     /// high-speed track. Quad is two high-speed doubles; single track never is.
     pub fn set_route_hsr(&mut self, on: bool) {
@@ -877,25 +358,62 @@ impl TrackApi {
     }
 
     /// T-1685: the next route (preview or add) runs beside track: `to_edge` the piece its end is
-    /// beside (u32::MAX for none; `beside_ends`). `from_edge` is unused since T-1721, where a start
-    /// anywhere may come in to the line. Used once.
-    pub fn set_route_beside(&mut self, _from_edge: u32, to_edge: u32) {
+    /// beside (`beside_ends`), `from_edge` the one its start was placed beside (T-5437: it goes onto the line there,
+    /// `beside_start`, wherever the end is); u32::MAX for none. Used once.
+    pub fn set_route_beside(&mut self, from_edge: u32, to_edge: u32) {
         self.route_beside = (to_edge != u32::MAX).then_some(to_edge);
+        self.beside_from = (from_edge != u32::MAX).then_some(from_edge);
     }
 
-    /// T-3137: which of double track's two tracks the next single-track route (preview or add)
-    /// joins at its start and its end: `p` = start x, y, end x, y, a point on the track to join
-    /// (the pointer); NaN for the track beside the route there, which it meets without crossing the
-    /// other (`end_joins`). Used once.
-    pub fn set_route_join(&mut self, p: &[f64]) {
-        self.route_join = (p.len() >= 4).then(|| [p[0], p[1], p[2], p[3]]);
+    /// T-5172 (Slice 4): exact track identity picked under the pointer at the start and end of the next
+    /// route (preview or add): 8 numbers `[piece0, slot0, chainage0, slot0b, piece1, slot1, chainage1, slot1b]`
+    /// (or 6 numbers `[piece0, slot0, chainage0, piece1, slot1, chainage1]` with no `slot_b`).
+    /// `piece < 0` or non-finite for none; `slot` in piece a->b slot order, resolved to `TrackRec::key`;
+    /// `slot_b >= 0` optional second rail when a multi-track pick sits between two rails; `chainage` in ground m.
+    /// Used once.
+    pub fn set_route_pick(&mut self, p: &[f64]) {
+        let mut out = [None; 2];
+        let stride = if p.len() >= 8 { 4 } else if p.len() >= 6 { 3 } else { 0 };
+        if stride > 0 {
+            let net = &self.w.net;
+            for k in 0..2 {
+                let (pe, sl, s) = (p[stride * k], p[stride * k + 1], p[stride * k + 2]);
+                let sl2 = if stride == 4 { p[stride * k + 3] } else { -1.0 };
+                if pe.is_finite() && pe >= 0.0 && sl.is_finite() && sl >= 0.0 {
+                    let piece = pe as u32;
+                    let slot = sl as usize;
+                    if net.edge_ok(piece) {
+                        let recs = net.edge_recs[piece as usize].recs();
+                        if let Some(rec) = recs.get(slot) {
+                            let key2 = (sl2.is_finite() && sl2 >= 0.0)
+                                .then(|| recs.get(sl2 as usize).map(|r| r.key))
+                                .flatten()
+                                .filter(|&k2| k2 != rec.key);
+                            let chainage = if s.is_finite() { s.clamp(0.0, net.edge_len[piece as usize]) } else { f64::NAN };
+                            out[k] = Some(TrackPick { piece, key: rec.key, key2, chainage });
+                        }
+                    }
+                }
+            }
+        }
+        self.route_pick = Some(out);
     }
 
-    /// T-3137: the last route's (preview or add) joins at its start and end (`EdgeData::join`: 0
-    /// none, 1 the left track looking out from the node along the route, 2 the right), then per
-    /// piece in the order drawn its way after the edit: 0 both, 1 along the drawing, 2 against.
-    pub fn route_joins(&self) -> Vec<u8> {
-        self.route_join_out.iter().chain(&self.route_ways).copied().collect()
+    /// T-5255: opt-in gate for non-adjacent outer-pair parting at 3+ track bundle ends (off by default).
+    pub fn set_route_outer_parting(&mut self, on: bool) {
+        self.route_outer_parting = on;
+    }
+
+    /// T-3137 / T-5171: per piece of the last route (preview or add) in the order drawn, its way after the edit:
+    /// 0 both, 1 along the drawing, 2 against (for one-way ghost chevrons).
+    pub fn route_ways(&self) -> Vec<u8> {
+        self.route_ways.clone()
+    }
+
+    /// T-4776: how many tracks each piece of the last route asked about (preview or add) has side by side: 4 for the 4
+    /// button's one piece, 2 for double track and each pair of an old quad's, 1 for single track.
+    pub fn route_tracks(&self) -> u8 {
+        self.route_tracks
     }
 
     /// The circle of the last route preview's tangent arc (T-418): centre x, y and ground radius,
@@ -906,42 +424,45 @@ impl TrackApi {
 
     /// A real railway's line as corners for `add_route` (T-727, `trace.rs`): `lonlat` the line as
     /// lon, lat pairs from one end to the other, `tol` how far the track may lie from it (ground
-    /// m), quad track (`tracks` 4) keeping its inner pair at 100 m, curves laid out for the design
+    /// m), quad track (`tracks` 4) keeping its inner track at 100 m, curves laid out for the design
     /// speed (`set_design_speed`, T-1290). Returns [worst, mean distance
     /// (m), corner count, then each corner's x, y, radius (0 auto), level], or empty if it cannot
     /// be fitted.
-    pub fn trace_route(&self, lonlat: &[f64], tol: f64, tracks: u8, level: i8) -> Vec<f64> {
+    pub fn trace_route(&self, lonlat: &[f64], tol: f64, tracks: u8, level: f64) -> Vec<f64> {
         let mut t = self.trace_start(lonlat, tol, tracks, level);
         while !t.step() {}
         t.result()
     }
 
     /// `trace_route` in steps (T-754): `step` until it says done, then `result`.
-    pub fn trace_start(&self, lonlat: &[f64], tol: f64, tracks: u8, level: i8) -> RouteTrace {
+    pub fn trace_start(&self, lonlat: &[f64], tol: f64, tracks: u8, level: f64) -> RouteTrace {
         let f = self.w.net.frame();
         let line: Vec<(f64, f64)> = lonlat.chunks_exact(2).map(|p| f.from_lonlat(p[0], p[1])).collect();
-        let r_min = if tracks == 4 { TRACE_MIN_RADIUS + QUAD_SPACING } else { TRACE_MIN_RADIUS };
-        RouteTrace { t: crate::track::trace::Tracer::new(&line, f.scaled(), tol, r_min, self.route_cap, level) }
+        let out = outer_offset_at(tracks as usize, self.route_pitch);
+        let r_min = TRACE_MIN_RADIUS + if out > TRACK_PITCH_M / 2.0 + 1e-6 { out } else { 0.0 };
+        RouteTrace { t: crate::track::trace::Tracer::new(&line, f.scaled(), tol, r_min, self.route_cap, Lv::of_levels(level)) }
     }
 
     /// T-2927: `trace_start` for track kind `kind` (`TrackKind` number; a street's line for street
-    /// tram track): curves from that kind's smallest radius up to the radius of its top speed.
-    pub fn trace_kind(&self, lonlat: &[f64], tol: f64, kind: u8, level: i8) -> RouteTrace {
+    /// tram track): curves from that kind's smallest radius up to the radius of its top speed; on `tracks` 3 or more, the
+    /// inner track's (T-3968, as `add_route` refuses otherwise).
+    pub fn trace_kind(&self, lonlat: &[f64], tol: f64, kind: u8, tracks: u8, level: f64) -> RouteTrace {
         let f = self.w.net.frame();
         let line: Vec<(f64, f64)> = lonlat.chunks_exact(2).map(|p| f.from_lonlat(p[0], p[1])).collect();
-        let s = TrackKind::from_u8(kind).unwrap_or_default().spec();
-        RouteTrace { t: crate::track::trace::Tracer::new(&line, f.scaled(), tol, s.min_radius, design_radius(s.v_cap_kmh), level).tight() }
+        let k = TrackKind::from_u8(kind).unwrap_or_default();
+        let r_min = route_min_radius(k, tracks, self.route_pitch);
+        RouteTrace { t: crate::track::trace::Tracer::new(&line, f.scaled(), tol, r_min, design_radius(k.spec().v_cap_kmh).max(r_min), Lv::of_levels(level)).tight() }
     }
 
     /// T-3129: a road's line (lon, lat pairs) as rail track: `trace_kind` for the regular or high-speed
     /// kind, but each curve as wide as the design speed's radius (`set_design_speed`) allows while it
-    /// passes within `tol` ground m of the road's corner; quad track keeps its inner pair `QUAD_SPACING` wider.
-    pub fn trace_road(&self, lonlat: &[f64], tol: f64, hsr: bool, quad: bool, level: i8) -> RouteTrace {
+    /// passes within `tol` ground m of the road's corner; a piece of `tracks` 3 or more keeps its inner track at the kind's
+    /// least radius (T-3968: any count, as `add_route` refuses otherwise).
+    pub fn trace_road(&self, lonlat: &[f64], tol: f64, hsr: bool, tracks: u8, level: f64) -> RouteTrace {
         let f = self.w.net.frame();
         let line: Vec<(f64, f64)> = lonlat.chunks_exact(2).map(|p| f.from_lonlat(p[0], p[1])).collect();
-        let s = TrackKind::from_hsr(hsr).spec();
-        let r_min = s.min_radius + if quad { QUAD_SPACING } else { 0.0 };
-        RouteTrace { t: crate::track::trace::Tracer::new(&line, f.scaled(), tol, r_min, self.route_cap.max(r_min), level).tight_within(tol) }
+        let r_min = route_min_radius(TrackKind::from_hsr(hsr), tracks, self.route_pitch);
+        RouteTrace { t: crate::track::trace::Tracer::new(&line, f.scaled(), tol, r_min, self.route_cap.max(r_min), Lv::of_levels(level)).tight_within(tol) }
     }
 
     /// The node the last `add_route` ended at, so the next segment can start from it (T-418).
@@ -949,11 +470,58 @@ impl TrackApi {
         self.route_end
     }
 
+    /// Trial `op` with `inspect` and `draw` on the trial network; on a refusal, sketch `op` unchecked so a refused ghost
+    /// is drawn where it would lie.
+    pub(super) fn trial_drawn<I, D>(
+        &mut self,
+        op: Op,
+        inspect: impl FnOnce(&TrackWorld) -> I,
+        mut draw: impl FnMut(&Network) -> D,
+    ) -> (Result<(EditResult, I), Vec<Issue>>, Option<D>) {
+        let fallback = op.clone();
+        match self.w.trial_light(op, |w| (inspect(w), draw(&w.net))) {
+            Ok((res, (insp, drawn))) => (Ok((res, insp)), Some(drawn)),
+            Err(issues) => {
+                let drawn = if let Ok(inv) = self.w.sketch_ended(fallback) {
+                    let d = draw(&self.w.net);
+                    self.w.unsketch(inv);
+                    Some(d)
+                } else {
+                    None
+                };
+                (Err(issues), drawn)
+            }
+        }
+    }
+
+    /// Replace the polyline in `out` (starting at `p0`) with the sim-drawn `drawn` points, speeds, lanes and `member`.
+    pub(super) fn put_drawn(&mut self, out: &mut Vec<f64>, p0: usize, drawn: Option<Drawn>) {
+        if out.len() <= 5 {
+            return;
+        }
+        if let Some((pts, speeds, lanes, member)) = drawn.filter(|b| !b.0.is_empty()) {
+            out.truncate(p0);
+            out.extend_from_slice(&pts);
+            self.preview_speeds = speeds;
+            self.preview_lanes = lanes;
+            self.preview_member = member;
+        }
+    }
+
     /// Edges for the pieces of a stroke (`stroke_pieces`) from node `a` to node `b`, with new
-    /// joints between them.
+    /// joints between them. `quad_half`: `Some((ex_left, is_express))` for a two-pair quad's half.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_pieces(&mut self, pieces: &[(Vec<Pi>, TrackKind)], a: u32, b: u32, tracks: u8, ops: &mut Vec<Op>, nodes: &mut Vec<u32>, edges: &mut Vec<u32>) {
+    pub(super) fn push_pieces(&mut self, pieces: &[(Vec<Pi>, TrackKind)], a: u32, b: u32, tracks: u8, quad_half: Option<(bool, bool)>, ops: &mut Vec<Op>, nodes: &mut Vec<u32>, edges: &mut Vec<u32>) {
         let mut from = a;
+        let ways: &[u8] = match quad_half {
+            Some((ex_left, is_ex)) if self.route_laid_ways.len() >= 4 => {
+                if ex_left == is_ex { &self.route_laid_ways[0..2] } else { &self.route_laid_ways[2..4] }
+            }
+            Some(_) => &[],
+            None => &self.route_laid_ways,
+        };
+        let laid = laid_tracks(tracks, self.route_pitch, ways);
+        let first = edges.len();
         for (k, (p, kind)) in pieces.iter().enumerate() {
             let kind = *kind;
             let to = if k + 1 == pieces.len() {
@@ -967,18 +535,50 @@ impl TrackApi {
             };
             let edge = self.w.net.alloc_edge();
             edges.push(edge);
-            ops.push(Op::Edge { id: edge, data: Some(EdgeData { a: from, b: to, tracks, pis: p[1..p.len() - 1].to_vec(), built: false, off: false, thru: vec![], crossover: false, kind, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: stored_ramp(self.route_ramp_m, kind) }) });
+            ops.push(Op::Edge { id: edge, data: Some(EdgeData { a: from, b: to, tracks: laid.clone(), pis: p[1..p.len() - 1].to_vec(), built: false, off: false, thru: vec![], kind, sep: false, day: 0, limit: 0, ramp: stored_ramp(self.route_ramp_m, kind), bundle: Default::default() }) });
             from = to;
         }
+        if let Some((ex_left, true)) = quad_half {
+            self.route_express_first = edges.get(first).map(|&e| (e, ex_left));
+        }
+        ops.push(Op::Laid(LaidEnds::run(&edges[first..])));
+    }
+
+    /// T-6080 (finding 3): route a single track's picked direction through `oneway::set_way` and `way_conns` so its
+    /// ends move onto the double track carrying that way (matching setting One way after laying) and tail-merge singles
+    /// honour the picked direction too.
+    fn finish_single_way(&mut self, op: Op, tracks: u8) -> Op {
+        let dir = self.route_laid_ways.first().copied().unwrap_or(0);
+        if tracks != 1 || !(1..=3).contains(&dir) || self.route_pieces.is_empty() || self.route_is_crossover {
+            return op;
+        }
+        let Ok(inv) = self.w.sketch(op.clone(), false) else { return op };
+        let mut extra: Vec<Op> = vec![];
+        for &e in &self.route_pieces {
+            if let Some(mut d) = self.w.net.edge_data(e) {
+                if d.tracks.n() == 1 {
+                    super::oneway::set_way(&self.w.net, e, &mut d, dir);
+                    extra.push(Op::Edge { id: e, data: Some(d) });
+                }
+            }
+        }
+        let conns = self.way_conns(&extra);
+        self.w.unsketch(inv);
+        extra.extend(conns);
+        if extra.is_empty() { op } else { Op::Batch(vec![op, Op::Batch(extra)]) }
     }
 
     /// Draw a route as blueprint (one undoable edit). Same arguments as `preview_route`.
     pub fn add_route(&mut self, ends: &[f64], pis: &[f64], tracks: u8, flying: bool) -> u32 {
-        let (op, _, nn, ne) = match self.route_op(ends, pis, tracks, flying) {
+        self.route_express_first = None;
+        let (op, _, nn, ne) = match self.route_op_placed(ends, pis, tracks, flying) {
             Ok(v) => v,
             Err(i) => return self.refuse(i),
         };
+        let op = self.finish_single_way(op, tracks);
+        self.w.manual_xo = self.route_is_crossover;
         let r = self.run(op);
+        self.w.manual_xo = false;
         let net = &self.w.net;
         self.route_ways = if r == 0 { self.route_pieces.iter().map(|&e| net.edge_way(e)).collect() } else { vec![] };
         if r != 0 {
@@ -990,633 +590,669 @@ impl TrackApi {
         r
     }
 
-    /// A blueprint station: on an existing node (kind 1, `id`) or splitting an edge near (x, y)
-    /// (kind 2, `id` = edge).
-    pub fn add_station(&mut self, kind: u32, id: u32, x: f64, y: f64, platform: u16, name: String) -> u32 {
-        self.station_at(kind, id, x, y, platform, name, false)
-    }
-
-    /// Whether `add_station` with these arguments would succeed, without doing it (T-311): the
-    /// placement ghost's colour. The same code as `add_station` with the edit tried and rolled
-    /// back, so the ghost and the click agree on every check and on the construction price
-    /// (T-4249: the services as they are, `attempt`). 0 when it would work; otherwise
-    /// `issue_kinds()` says why.
-    pub fn preview_station(&mut self, kind: u32, id: u32, x: f64, y: f64, platform: u16) -> u32 {
-        self.station_at(kind, id, x, y, platform, String::new(), true)
-    }
-
-    /// An edit, or with `dry` a trial of it: checked as a real edit is, then rolled back. T-4249: the
-    /// trial leaves the services as they are (`trial_light`): rebuilding them (every bus line and way
-    /// back on a station, the settle, the retiming) made a station's ghost check cost more than the
-    /// edit itself (25-80 ms on her Asia save), and a click arriving meanwhile waited behind it.
-    /// T-4272: no money check, as the click is never refused for money (`run_answered`).
-    pub(super) fn attempt(&mut self, op: Op, dry: bool) -> u32 {
-        if !dry {
-            return self.run_answered(op);
-        }
-        match self.w.trial_light(op, |_| ()) {
-            Ok((r, ())) => {
-                self.station_cost = r.cost_after - r.cost_before;
-                self.issues.clear();
-                self.money_short = None;
-                0
-            }
-            Err(e) => self.done(Err(e)),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn station_at(&mut self, kind: u32, id: u32, x: f64, y: f64, platform: u16, name: String, dry: bool) -> u32 {
-        let own = self.new_own(&name);
-        let mut st = StationData { platform, name, named: false, built: false, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own, road: None };
-        // On quad track only the pair clicked gets the station (T-1687); one level with it on the
-        // pair beside lends its name, so the two read as one station.
-        if kind == 1 {
-            if !self.w.net.node_ok(id) {
-                return self.refuse(Issue::NoSuchNode { node: id });
-            }
-            if self.w.net.node_platform[id as usize] > 0 {
-                return self.refuse(Issue::StationPorts { node: id });
-            }
-            if let Some(&c) = self.w.net.node_ports[id as usize].ends().first() {
-                let (e, which) = (c >> 1, c & 1);
-                let s = if which == 0 { 0.0 } else { self.w.net.edge_len[e as usize] };
-                if let Some(n) = self.station_beside(e, s) {
-                    st.name = self.w.net.node_name[n as usize].clone();
-                    st.named = self.w.net.node_named[n as usize];
-                    st.own = self.w.net.node_own[n as usize].clone();
-                }
-            }
-            return self.station_ops(None, &[(u32::MAX, id as f64)], &st, dry);
-        }
-        if !self.w.net.edge_ok(id) {
-            return self.refuse(Issue::NoSuchEdge { edge: id });
-        }
-        let s = self.w.net.project(id, x, y).0;
-        if let Some(n) = self.station_beside(id, s) {
-            st.name = self.w.net.node_name[n as usize].clone();
-            st.named = self.w.net.node_named[n as usize];
-            st.own = self.w.net.node_own[n as usize].clone();
-        }
-        self.station_ops(None, &[(id, s)], &st, dry)
-    }
-
-    /// The station on the pair beside edge `e` (quad track) whose platform is level with chainage `s`.
-    fn station_beside(&self, e: u32, s: f64) -> Option<u32> {
-        let (f, fs) = self.twin_at(e, s)?;
-        let net = &self.w.net;
-        if f == u32::MAX {
-            return net.is_station(fs as u32).then_some(fs as u32);
-        }
-        let (x, y, _) = geom::pos_at(net.edge_pieces(f), fs);
-        [net.edge_a[f as usize], net.edge_b[f as usize]]
-            .into_iter()
-            .filter(|&n| net.is_station(n))
-            .map(|n| (n, (net.node_x[n as usize] - x).hypot(net.node_y[n as usize] - y)))
-            .filter(|&(n, d)| d <= net.node_platform[n as usize] as f64 / 2.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(n, _)| n)
-    }
-
-    /// A station on open ground (T-794): a straight piece of new track between two free `ends` (as
-    /// `add_route`'s, both kind 0) and a station at its middle, one undoable edit. The piece's ends
-    /// are ordinary loose ends. On quad (`tracks` 4) the express pair gets the twin, as on drawn
-    /// quad track. 0 when placed; otherwise `issue_kinds()` says why.
-    pub fn add_free_station(&mut self, ends: &[f64], tracks: u8, platform: u16, name: String) -> u32 {
-        self.free_station(ends, tracks, platform, name, false)
-    }
-
-    /// Whether `add_free_station` would succeed, tried and rolled back (the ghost); `station_cost`
-    /// then holds what it would add to the blueprint, US$M.
-    pub fn preview_free_station(&mut self, ends: &[f64], tracks: u8, platform: u16) -> u32 {
-        self.free_station(ends, tracks, platform, String::new(), true)
-    }
-
-    /// What the last station tried (`preview_*station`) or placed adds to the blueprint, US$M.
-    pub fn station_cost(&self) -> f64 {
-        self.station_cost
-    }
-
-    /// T-4214: the station nodes the last `add_station` or `add_free_station` placed (none when refused).
-    pub fn last_stations(&self) -> Vec<u32> {
-        self.last_stations.clone()
-    }
-
-    /// T-4214: name stations placed before their name was known (the page sends a station at its
-    /// click and its name when the name lookup ends): each of `nodes` still a station with no name
-    /// takes `name`, as it would have at its placing (and as its own name where new stations start
-    /// unbound; not a BRT station's or a port's). Outside the undo history: an undo of the placing
-    /// takes the station away whatever it is called, and its redo brings it back as it was then.
-    /// How many it named.
-    pub fn name_new_stations(&mut self, nodes: &[u32], name: String) -> u32 {
-        let mut n = 0;
-        for &node in nodes {
-            let Some(old) = self.w.net.station_data(node) else { continue };
-            if !old.name.is_empty() || name.is_empty() {
-                continue;
-            }
-            let own = if old.own.is_empty() && old.road.is_none() && old.berth.is_none() { self.new_own(&name) } else { old.own.clone() };
-            if self.w.net.set_station(node, Some(StationData { name: name.clone(), own, ..old })).is_ok() {
-                n += 1;
-            }
-        }
-        if n > 0 {
-            // (a name moves no track, platform or service: nothing is derived again, and the next state reads the rows)
-            let _ = self.w.net.take_touch();
-            self.touched.note(&crate::track::world::Dirty { nodes: nodes.to_vec(), ..Default::default() });
-            self.kept.note_records(&[], nodes);
-        }
-        n
-    }
-
-    pub(super) fn free_station(&mut self, ends: &[f64], tracks: u8, platform: u16, name: String, dry: bool) -> u32 {
-        if ends.len() < 10 || ends[0] != 0.0 || ends[5] != 0.0 {
-            return self.refuse(Issue::Geom { edge: u32::MAX, issue: GeomIssue::ZeroLeg(0) });
-        }
-        // through: a quad piece's express pair gets its own ends beside the drawn pair's
-        // a platform is level, so the piece never ramps over track it crosses
-        let keep = (self.route_tangent, self.route_ramp);
-        (self.route_tangent, self.route_ramp) = (true, false);
-        let r = self.route_op(ends, &[], tracks, false);
-        (self.route_tangent, self.route_ramp) = keep;
-        let (route, _, nn, ne) = match r {
-            Ok(v) => v,
-            Err(i) => return self.refuse(i),
-        };
-        let inv = match self.w.sketch(route.clone(), false) {
-            Ok(inv) => inv,
-            Err(e) => {
-                self.release(&nn, &ne);
-                return self.done(Err(e));
-            }
-        };
-        let (mx, my) = ((ends[2] + ends[7]) / 2.0, (ends[3] + ends[8]) / 2.0);
-        let mid = ne.iter().filter(|&&e| self.w.net.edge_ok(e)).map(|&e| (e, self.w.net.project(e, mx, my))).min_by(|a, b| a.1 .1.total_cmp(&b.1 .1)).map(|(e, (s, _))| (e, s));
-        // a piece this short crossing other track flat would put the crossing at the platform's end
-        let flat = self.w.net.crossings.iter().any(|c| matches!(c.kind, CrossKind::Flat(_)) && (ne.contains(&c.e1) || ne.contains(&c.e2)));
-        self.w.unsketch(inv);
-        if flat {
-            self.release(&nn, &ne);
-            return self.refuse(Issue::PlatformCrossing { node: u32::MAX });
-        }
-        let Some((e, s)) = mid else {
-            self.release(&nn, &ne);
-            return self.refuse(Issue::Geom { edge: u32::MAX, issue: GeomIssue::ZeroLeg(0) });
-        };
-        let own = self.new_own(&name);
-        let st = StationData { platform, name, named: false, built: false, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own, road: None };
-        // on quad, the drawn pair's only (T-1687)
-        let r = self.station_ops(Some(&route), &[(e, s)], &st, dry);
-        if r != 0 || dry {
-            self.release(&nn, &ne);
-        }
-        r
-    }
-
-    /// Stations splitting edges at chainages, one undoable edit (`add_station`). The joints of a
-    /// drawn route (T-244, T-418) within a platform's reach go first: the pieces become one edge
-    /// again, so the platform has room. `(u32::MAX, node)` puts one on an existing node instead.
-    /// `route`: new track laid first in the same edit (`add_free_station`, T-794), sketched while
-    /// the stations are planned on it.
-    pub(super) fn station_ops(&mut self, route: Option<&Op>, at: &[(u32, f64)], st: &StationData, dry: bool) -> u32 {
-        let mut ops = vec![];
-        let sketched = match route {
-            Some(r) => match self.w.sketch(r.clone(), false) {
-                Ok(inv) => {
-                    ops.push(r.clone());
-                    Some(inv)
-                }
-                Err(e) => return self.done(Err(e)),
-            },
-            None => None,
-        };
-        // T-3332: a one-track station, its platform on the track nearer the point set
-        let mut ones = vec![0u8; at.len()];
-        if let Some(pt) = self.station_one {
-            for (k, &(e, s)) in at.iter().enumerate() {
-                match self.one_at(e, s, pt) {
-                    Some(one) => ones[k] = one,
-                    None => {
-                        if let Some(inv) = sketched {
-                            self.w.unsketch(inv);
-                        }
-                        return self.refuse(Issue::OneTrackHere { node: if e == u32::MAX { s as u32 } else { u32::MAX } });
-                    }
-                }
-            }
-        }
-        let (mut nodes, mut edges, mut made) = (vec![], vec![], vec![]);
-        for (&(e, s), &one) in at.iter().zip(&ones) {
-            // T-3740: a new station takes its neighbours' fare zone, in the same edit (one Ctrl+Z)
-            let fare = if st.fare != 0 || dry {
-                st.fare
-            } else if e == u32::MAX {
-                let n = s as usize;
-                self.neighbour_fare(self.w.net.node_x[n], self.w.net.node_y[n])
-            } else {
-                let (x, y, _) = geom::pos_at(self.w.net.edge_pieces(e), s);
-                self.neighbour_fare(x, y)
-            };
-            let st = &StationData { one, fare, ..st.clone() };
-            if e == u32::MAX {
-                // an existing node, `s` its id; at a loose end the platform runs its whole length
-                // back along the track, so the joints within it go first as they do for a split (T-860)
-                let n = s as u32;
-                let p = self.w.net.node_ports[n as usize];
-                if p.n == 1 {
-                    let (pe, which) = (p.ends()[0] >> 1, p.ends()[0] & 1);
-                    let ps = if which == 0 { 0.0 } else { self.w.net.edge_len[pe as usize] };
-                    if let Some((more, _)) = self.unjoin_near(pe, ps, st.platform as f64 + 2.0) {
-                        ops.extend(more);
-                    }
-                }
-                ops.push(Op::Station { node: n, data: Some(st.clone()) });
-                made.push(n);
-                continue;
-            }
-            // T-3412: within a split's reach of a bare end the platform runs back from it, so the joints
-            // within the whole platform go first, as for a station placed on that end
-            let reach = if self.bare_end_near(e, s) { st.platform as f64 + 2.0 } else { st.platform as f64 / 2.0 + 2.0 };
-            let (more, s) = self.unjoin_near(e, s, reach).unwrap_or((vec![], s));
-            // within a split's reach of a joint that stays (unlike pieces, T-1964), or of a bare end (T-3412), on it
-            if let Some(n) = self.joint_at(e, &more, s) {
-                ops.extend(more);
-                ops.push(Op::Station { node: n, data: Some(st.clone()) });
-                made.push(n);
-                continue;
-            }
-            ops.extend(more);
-            let (node, new_edge) = (self.w.net.alloc_node(), self.w.net.alloc_edge());
-            nodes.push(node);
-            edges.push(new_edge);
-            ops.extend([Op::Split { edge: e, s, node, new_edge }, Op::Station { node, data: Some(st.clone()) }]);
-            made.push(node);
-        }
-        if let Some(inv) = sketched {
-            self.w.unsketch(inv);
-        }
-        let r = self.attempt(Op::Batch(ops), dry);
-        if r != 0 || dry {
-            self.release(&nodes, &edges);
-        }
-        if !dry {
-            self.last_stations = if r == 0 { made } else { vec![] };
-        }
-        // a split refused on a ramp is the platform's ramp, said as such (T-1964)
-        if r != 0 && self.issues.iter().any(|i| matches!(i, Issue::SplitPoint { .. })) {
-            let net = &self.w.net;
-            let ramp = at.iter().any(|&(e, s)| e != u32::MAX && net.edge_ok(e) && geom::on_ramp(net.edge_vert(e), s - 3.0, s + 3.0));
-            if ramp {
-                self.issues.retain(|i| !matches!(i, Issue::SplitPoint { .. } | Issue::PlatformNotLevel { .. }));
-                self.issues.push(Issue::PlatformNotLevel { node: u32::MAX });
-            }
-        }
-        // a platform on a ramp is the reason; the shape a join under it gives that ramp is not
-        // something the player drew (T-1917)
-        if r != 0 && self.issues.iter().any(|i| matches!(i, Issue::PlatformNotLevel { .. })) {
-            self.issues.retain(|i| !matches!(i, Issue::Geom { .. } | Issue::NodeHeading { .. }));
-        }
-        // a station on a busway is refused for the busway; its ramp or length is not what the player must fix
-        if r != 0 && self.issues.iter().any(|i| matches!(i, Issue::BuswayStation { .. })) {
-            self.issues.retain(|i| !matches!(i, Issue::PlatformNotLevel { .. } | Issue::PlatformTooLong { .. } | Issue::PlatformJoint { .. } | Issue::PlatformJunction { .. } | Issue::PlatformStation { .. } | Issue::PlatformCrossing { .. }));
-        }
-        r
-    }
-
-    /// T-3332: the next station placed has its platform on one track, the one nearer `p` (x, y) on
-    /// double track; empty `p` for platforms on both tracks, as before.
-    pub fn set_station_one(&mut self, p: &[f64]) {
-        self.station_one = (p.len() >= 2).then(|| [p[0], p[1]]);
-    }
-
-    /// `StationData::one` for a one-track station at chainage `s` of edge `e` (`e` MAX: on node `s`)
-    /// whose platform is on the track nearer `pt`; None where one cannot go: anywhere but track
-    /// running through with the same tracks both sides.
-    fn one_at(&self, e: u32, s: f64, pt: [f64; 2]) -> Option<u8> {
-        let net = &self.w.net;
-        let (x, y, th, tracks) = if e == u32::MAX {
-            let n = s as u32;
-            if !self.one_fits(n) {
-                return None;
-            }
-            (net.node_x[n as usize], net.node_y[n as usize], net.node_heading[n as usize], net.node_tracks(n))
-        } else {
-            let t = net.edge_tracks[e as usize];
-            let (x, y, th)= geom::pos_at(net.edge_pieces(e), s);
-            (x, y, th, t)
-        };
-        if tracks == 1 {
-            return Some(1);
-        }
-        // the lane left of the heading carries trains against it on right-hand track
-        let left = th.cos() * (pt[1] - y) - th.sin() * (pt[0] - x) > 0.0;
-        let along = left != net.right_hand;
-        Some(crate::track::net::one_for_travel(if along { th } else { th + std::f64::consts::PI }))
-    }
-
-    /// The joint a station at chainage `s` of edge `e` goes on (T-1964): one within a split's 5 m
-    /// of the edge's end, after `joins` (`unjoin_near`'s ops, which may have made `e` longer), where
-    /// two pieces meet that could not be joined, or the track ends (T-3412; a junction stays refused).
-    fn joint_at(&self, e: u32, joins: &[Op], s: f64) -> Option<u32> {
-        let net = &self.w.net;
-        let (mut a, mut b, mut len) = (net.edge_a[e as usize], net.edge_b[e as usize], net.edge_len[e as usize]);
-        for op in joins {
-            match op {
-                Op::Edge { id, data: Some(d) } if *id == e => (a, b) = (d.a, d.b),
-                Op::Edge { id, data: None } => len += net.edge_len[*id as usize],
-                _ => {}
-            }
-        }
-        let n = if s < 5.0 { a } else if s > len - 5.0 { b } else { return None };
-        let p = &net.node_ports[n as usize];
-        let bare = p.n == 1 && a != b;
-        ((p.n == 2 && p.side[0] != p.side[1]) || bare).then_some(n).filter(|&n| net.node_platform[n as usize] == 0)
-    }
-
-    /// T-3412: chainage `s` of edge `e` is within a split's 5 m of a bare end of track (no other piece, no station).
-    fn bare_end_near(&self, e: u32, s: f64) -> bool {
-        let net = &self.w.net;
-        let (a, b, len) = (net.edge_a[e as usize], net.edge_b[e as usize], net.edge_len[e as usize]);
-        let n = if s < 5.0 { a } else if s > len - 5.0 { b } else { return false };
-        a != b && net.node_ports[n as usize].n == 1 && net.node_platform[n as usize] == 0
-    }
-
-    /// The track beside edge `e` at chainage `s` on quad track (T-255): another edge running
-    /// parallel at about `QUAD_SPACING` (or the wider `BESIDE_SPACING` of track drawn beside, T-1895),
-    /// and the chainage on it level with `s`.
-    pub(super) fn twin_at(&self, e: u32, s: f64) -> Option<(u32, f64)> {
-        let net = &self.w.net;
-        let (x, y, th) = geom::pos_at(net.edge_pieces(e), s);
-        let k = net.k_at(y);
-        let mut best: Option<(u32, f64, f64)> = None;
-        for f in 0..net.edge_count() as u32 {
-            if f == e || !net.edge_ok(f) {
-                continue;
-            }
-            let (sf, dist) = net.project(f, x, y);
-            if !(QUAD_SPACING * 0.5 * k..=beside::BESIDE_SPACING * 1.25 * k).contains(&dist) {
-                continue;
-            }
-            let thf = geom::pos_at(net.edge_pieces(f), sf).2;
-            if (th - thf).sin().abs() > 0.03 || best.is_some_and(|b| b.2 <= dist) {
-                continue;
-            }
-            best = Some((f, sf, dist));
-        }
-        let (f, sf, _) = best?;
-        // level with a loose end or a joint of the pair beside (quad drawn through points, T-423):
-        // the twin goes on that node, as a split needs room from it
-        let len = net.edge_len[f as usize];
-        for (which, at) in [(0, 0.0), (1, len)] {
-            let n = net.end_node(f, which);
-            let ports = net.node_ports[n as usize].n;
-            let near = (sf - at).abs();
-            if net.node_platform[n as usize] == 0 && ((ports == 1 && near < JOINT_SNAP) || (ports == 2 && near < 1.0)) {
-                return Some((u32::MAX, n as f64));
-            }
-        }
-        Some((f, sf))
-    }
-
 }
 
-/// Which way `route_op` tries a route that crosses track at its own level (T-1615).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Ramp {
-    Flat,
-    /// up from level 0 or above, down from -1 or below
-    First,
-    Second,
-}
-
-/// Where alignment `f`, at height `own` there, crosses other track flat at level `base`, as spans
-/// of no length; none within `SHARED_NODE_CLEAR` of its ends, where it meets the track it leaves.
-pub(super) fn flat_spans(net: &Network, f: &geom::Fit, base: i8, own: f64) -> Vec<[f64; 2]> {
-    let z = base as f64 * LEVEL_H;
-    let (mut out, mut hits) = (vec![], vec![]);
-    for e in net.grid.near(&f.pieces) {
-        if !net.edge_ok(e) {
-            continue;
+/// T-4865, T-6080: `n` tracks spaced `pitch` m apart about the centre line (`TrackRec::off` left `None` at
+/// `TRACK_PITCH_M`), with player-set `ways` (1 forward, 2 back, 3 two-way; marked `set` on 2+).
+pub(super) fn laid_tracks(n: u8, pitch: f64, ways: &[u8]) -> Tracks {
+    let mut t = Tracks::new(n);
+    let spaced = n >= 2 && (pitch - TRACK_PITCH_M).abs() > 1e-3;
+    let half = (n as f64 - 1.0) / 2.0;
+    for (slot, r) in t.recs_mut().iter_mut().enumerate() {
+        if spaced {
+            let cm = ((half - slot as f64) * pitch * 100.0).round() as i16;
+            r.off = (cm != 0).then_some(cm);
         }
-        hits.clear();
-        crate::track::cross::intersect_alignments(&f.pieces, net.edge_pieces(e), false, &mut hits);
-        let v = net.edge_vert(e);
-        for &(s, t, overlap) in &hits {
-            if overlap || s < SHARED_NODE_CLEAR || s > f.len - SHARED_NODE_CLEAR {
-                continue;
-            }
-            if (geom::height_at(&f.vert, s) - own).abs() < 1e-6 && (geom::height_at(v, t) - z).abs() < 1e-6 && !geom::on_ramp(v, t - 1.0, t + 1.0) {
-                out.push([s, s]);
-            }
+        let w = ways.get(slot).copied().unwrap_or(0);
+        if (1..=3).contains(&w) {
+            r.way = w;
+            r.set = n >= 2;
         }
     }
-    out.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    out
+    t
 }
 
-/// How far each way a crossing at (x, y) is padded (T-1708): with a station within
-/// `STATION_ROOM_REACH`, half its platform and 10 m, so the bridge over the crossed track keeps a
-/// level stretch for a station of the new track beside it; else 0.
-fn station_room(net: &Network, x: f64, y: f64) -> f64 {
-    let k = net.k_at(y);
-    let reach = STATION_ROOM_REACH * k;
-    let mut h: f64 = 0.0;
-    for m in 0..net.node_count() {
-        let p = net.node_platform[m];
-        if p == 0 || !net.node_ok(m as u32) || (net.node_x[m] - x).abs() > reach || (net.node_y[m] - y).abs() > reach {
-            continue;
-        }
-        if (net.node_x[m] - x).hypot(net.node_y[m] - y) <= reach {
-            h = h.max((p as f64 / 2.0 + 10.0) * k);
-        }
-    }
-    h
-}
-
-/// A station this near a crossing makes the bridge over it room for one (T-1708), ground m.
-const STATION_ROOM_REACH: f64 = 400.0;
-
-/// T-1269: a new node the bridge leaves up, at the level its track reaches.
-fn lift_end(ops: &mut [Op], r: &mut Resolved, level: i8) {
-    if r.level != level {
-        r.level = level;
-        set_node_level(ops, r.node, level);
-    }
-}
-
-/// The level of the node `node` that `ops` create.
-fn set_node_level(ops: &mut [Op], node: u32, level: i8) {
-    for op in ops {
-        if let Op::Node { id, data: Some(d) } = op {
-            if *id == node {
-                d.level = level;
-            }
-        }
-    }
-}
-
-/// How far past a platform's end track drawn from the station branches off, m (T-1155): beyond
-/// the `JOINT_SNAP` a joint snaps within, and short of a quad station's crossover 50 m out.
+/// Non-station node/flat-crossing clearance for auto crossovers and `part_route` stub clearance, m.
 pub(super) const BRANCH_CLEAR: f64 = 20.0;
+/// T-5173: turnout clearance past a track's own platform end (branches and crossovers), m.
+pub(super) const PLAT_TURNOUT_CLEAR: f64 = 5.0;
+
+fn drawn_off_line(net: &Network, pieces: &[u32]) -> bool {
+    use crate::track::ends::MEET_M;
+    pieces.iter().any(|&e| {
+        net.edge_ok(e) && !net.edge_kind[e as usize].is_busway() && net.piece_tracks(e).any(|t| {
+            let rail = net.track_rail(t);
+            [0.0, net.edge_len[e as usize]].into_iter().any(|s| (rail.off_at(s) - rail.own).abs() > MEET_M)
+        })
+    })
+}
+
+/// Ghost polylines, per-segment speeds, per-segment lanes and `F_MEMBER` flag drawn by `preview_route_pieces`.
+pub(super) type Drawn = (Vec<f64>, Vec<f32>, Vec<u8>, bool);
+
+/// A reshape's ghost (`preview_route_pieces` of `pieces`) on the trial network `net`, with the reshape squares of
+/// piece `id`, whose control polygon is now `verts` (I-6028: `corner_spots`, as `edge_pis` will send them).
+pub(super) fn preview_reshaped(net: &Network, pieces: &[u32], id: u32, verts: &[Pi]) -> (Drawn, Vec<f64>) {
+    (preview_route_pieces(net, pieces), net.corner_spots(id, verts, &net.fit_edge(id, verts)))
+}
 
 /// T-1155: a route end on a station's node or on track within its platform, as the end the route
 /// takes instead, with the station's position when the route branches off (so it leaves away
-/// from the station). A station node takes no junction, so the route leaves the track
-/// `BRANCH_CLEAR` past the platform's end on the side `toward` lies (or a plain joint within
-/// `JOINT_SNAP` of that), or carries on from a track end short of it. A station at the end of its
-/// track, clicked on its node or with `toward` out past that end, is extended as it is. Any other
-/// end is unchanged.
-/// T-3137: the joins (`EdgeData::join`) a route makes at its end `r` (`out` its corners from there)
-/// with double track there. Its own, where it is `single`: the track on `at`'s side of double track's
-/// centre line, or with `at` NaN the track beside it, which it meets without crossing the other: on
-/// its side of the double track it leaves on its side, else of the other single track there. And
-/// where it makes a junction of a plain joint, single track's end there takes the track beside it
-/// the same way, as (edge end, join). Every lateral position is 200 m out, as `derive_node` ranks ends.
-fn end_joins(net: &Network, r: &Resolved, out: &[Pi], at: (f64, f64), single: bool) -> (u8, Vec<(u32, u8)>) {
-    // T-3344: a double drawn at a node of single ends joins those with a set way (`ends_before_double`)
-    let singles_first = !single && !r.double;
-    if !(r.double || singles_first) || r.dirs.is_empty() || r.dirs.len() > 2 || out.len() < 2 {
-        return (0, vec![]);
+/// T-4994 / T-5168 / T-5171: the ghost polylines, per-segment km/h, `Strokes.lane` values, and `F_MEMBER` flag of
+/// the pieces `pieces` laid by a route plan, read from the trial network `net` via `Rail` (`drawn.rs`), at the same
+/// chainages and points as `rail_polylines`. Consecutive single-stroke pieces that meet at the same point are stitched
+/// cleanly; separate tracks or disjoint pieces are separated by a `-1.0` speed entry.
+pub(super) fn preview_route_pieces(net: &Network, pieces: &[u32]) -> Drawn {
+    let spreads = net.spread_all();
+    let mut pts: Vec<f64> = vec![];
+    let mut speeds: Vec<f32> = vec![];
+    let mut lanes: Vec<u8> = vec![];
+    let mut member = false;
+    let mut prev_b: Option<u32> = None;
+    for &e in pieces {
+        if !net.edge_ok(e) {
+            continue;
+        }
+        let ei = e as usize;
+        let pcs = net.edge_pieces(e);
+        if pcs.is_empty() {
+            continue;
+        }
+        let vert = net.edge_vert(e);
+        let len = net.edge_len[ei];
+        let n = net.edge_tracks[ei];
+        let kind = net.edge_kind[ei];
+        let busway = kind.is_busway();
+        let trs: Vec<(crate::track::drawn::Rail<'_>, [f64; 2])> = net
+            .piece_tracks(e)
+            .map(|t| (net.track_rail(t), net.track_end_offs(t)))
+            .collect();
+        if trs.is_empty() {
+            continue;
+        }
+        let has_spread = !busway && spreads.pieces.contains(&e);
+        let cap = net.v_cap(e);
+        let old = net.edge_ramp[ei] == 0;
+        let lims = geom::limits(pcs, vert, old, cap);
+        let wide_double = n == 2
+            && trs.len() >= 2
+            && ((trs[0].0.own - trs[1].0.own).abs() > TRACK_PITCH_M + 1e-3 || (0..2).any(|w| (trs[0].1[w] - trs[1].1[w]).abs() > TRACK_PITCH_M + 1e-3));
+        let apart = !busway && (has_spread || wide_double);
+        if !busway && (n > 2 || apart) {
+            member = true;
+        }
+        let tracks_out: Vec<Option<usize>> = if busway || n == 1 || (n == 2 && !apart) { vec![None] } else { (0..trs.len()).map(Some).collect() };
+        let point_at = |only: Option<usize>, s: f64| -> [f64; 3] {
+            if busway {
+                let (x, y, _) = geom::pos_at(pcs, s);
+                [x, y, geom::height_at(vert, s)]
+            } else {
+                match only {
+                    Some(t) => trs[t].0.point(s),
+                    None if n == 1 => trs[0].0.point(s),
+                    None => {
+                        let (x, y, th) = geom::pos_at(pcs, s);
+                        let o = (trs[0].0.off_at(s) + trs[1].0.off_at(s)) * 0.5 * net.k_at(y);
+                        [x - th.sin() * o, y + th.cos() * o, geom::height_at(vert, s)]
+                    }
+                }
+            }
+        };
+        for only in tracks_out.iter().copied() {
+            let ss = if busway {
+                render_chainages(pcs, vert)
+            } else {
+                match only {
+                    Some(t) => trs[t].0.chainages(0.0, len),
+                    None if n == 1 => trs[0].0.chainages(0.0, len),
+                    None => super::polylines::mid_chainages(&trs[0].0, &trs[1].0, 0.0, len),
+                }
+            };
+            if ss.len() < 2 {
+                continue;
+            }
+            let [x0, y0, z0] = point_at(only, ss[0]);
+            let dist = if pts.len() >= 3 { (pts[pts.len() - 3] - x0).hypot(pts[pts.len() - 2] - y0) } else { f64::INFINITY };
+            let dz = if pts.len() >= 3 { (pts[pts.len() - 1] - z0).abs() } else { f64::INFINITY };
+            let same_pt = tracks_out.len() == 1 && dist < 1e-3 && dz < 1e-3;
+            // T-5171: `render_chainages` can dedup a piece's final sample within 0.5 m of a breakpoint; still stitch
+            // continuous pieces sharing the joint node without emitting a `-1.0` break.
+            let bridge_joint = !same_pt && tracks_out.len() == 1 && prev_b == Some(net.edge_a[ei]) && dist < 0.6 && dz < 0.2;
+            let lane_at = |s: f64| {
+                if busway {
+                    255
+                } else {
+                    match only {
+                        Some(_) => 0,
+                        None if n == 1 => 0,
+                        None => (255.0 * ((trs[0].0.off_at(s) - trs[1].0.off_at(s)).abs() / TRACK_PITCH_M).clamp(0.0, 1.0)).round() as u8,
+                    }
+                }
+            };
+            if bridge_joint {
+                speeds.push((lims[0].v * 3.6) as f32);
+                lanes.push(lane_at(ss[0]));
+            } else if !pts.is_empty() && !same_pt {
+                speeds.push(-1.0);
+                lanes.push(0);
+            }
+            if !same_pt {
+                pts.extend([x0, y0, z0]);
+            }
+            for &s in &ss[1..] {
+                pts.extend(point_at(only, s));
+            }
+            for w in ss.windows(2) {
+                let mid = (w[0] + w[1]) * 0.5;
+                let i = lims.partition_point(|l| l.s0 <= mid).saturating_sub(1);
+                speeds.push((lims[i].v * 3.6) as f32);
+                lanes.push(lane_at(mid));
+            }
+        }
+        prev_b = (tracks_out.len() == 1).then_some(net.edge_b[ei]);
     }
+    (pts, speeds, lanes, member)
+}
+
+/// T-5121: the track of a 2+ track piece that a single-track route picks at route end `r`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SingleTarget {
+    /// Piece across `r.node` (or the original piece being split when `split` is true).
+    pub edge: u32,
+    /// Piece end at `r.node` (0 a, 1 b); for a split, 1 when the route leaves along a->b (across is the a-half's b end), else 0.
+    pub w: usize,
+    /// Slot on `edge` (in `edge`'s a->b slot order).
+    pub slot: usize,
+    /// Track's lateral offset looking out from `r.node` along the route (ground m, left positive).
+    pub offset_m: f64,
+    /// True when `r` splits `edge` mid-piece (`Op::Split` in `r.ops`).
+    pub split: bool,
+}
+
+pub(super) fn stroke_lean(mine: f64) -> f64 {
+    if mine > STRAIGHT_ON_M { 1.0 } else if mine < -STRAIGHT_ON_M { -1.0 } else { 0.0 }
+}
+
+/// A plain extension needs no explicit pairs, but clearance still needs to know it is loose.
+pub(super) fn end_pick(net: &Network, node: u32, (th, mine): (f64, f64), pick: Option<TrackPick>, k: usize, allow_outer_parting: bool, include_whole: bool) -> Option<crate::track::net::conns::BundlePick> {
+    let lean = stroke_lean(mine);
+    if let Some(pk) = pick {
+        let ends = net.clicked_ends(node, th, k, pk, lean, allow_outer_parting)?;
+        if !include_whole && net.node_ports[node as usize].n == 1 && net.edge_recs[pk.piece as usize].n() as usize <= k {
+            return None;
+        }
+        return Some(ends);
+    }
+    net.bundle_pick(node, th, k, lean, allow_outer_parting, include_whole)
+}
+
+/// T-4993: `Network::bundle_widen` for a route of `k` tracks leaving its end `r` (`out` its corners from there, `drawn_w`
+/// its piece end at `r.node`), reading the narrower piece across `at_node` (differs from `r.node` when `end_station_shift`
+/// moved a dead-end station's end onto a stub).
+pub(super) fn end_widen(net: &Network, r: &Resolved, out: &[Pi], k: usize, drawn_w: usize, at_node: u32) -> Option<crate::track::net::conns::BundleWiden> {
+    let (th, mine) = leaving(net, r, out);
+    let lean = stroke_lean(mine);
+    net.bundle_widen(at_node, th, k, drawn_w, lean)
+}
+
+/// T-4727: route end `r` (`toward` the route's next point) moved onto the track `e` m left of it looking out along the
+/// route, across the way it leaves; an end with no heading (open ground) stays where it was clicked.
+pub(super) fn on_track(r: &Resolved, e: f64, toward: (f64, f64), scaled: bool) -> Resolved {
+    match nearer_dir(r, toward) {
+        Some(dir) if e != 0.0 => {
+            let k = e * kk(scaled, r.y);
+            // Pin dirs to the heading we shifted across so end_leads never picks the opposite way.
+            Resolved { x: r.x - dir.sin() * k, y: r.y + dir.cos() * k, dirs: vec![dir], ..r.clone() }
+        }
+        _ => r.clone(),
+    }
+}
+
+/// T-4727, T-6452: vertices `v` moved left looking from the first to the last by the smoothstep blend from `d[0]` to
+/// `d[1]` ground m along the polyline: each corner by its own blended amount, a radius set on it kept concentric, on
+/// the millimetre grid. None where a corner turns back on itself or a leg has no length.
+pub(super) fn moved_left(v: &[Pi], d: [f64; 2], scaled: bool) -> Option<Vec<Pi>> {
+    let n = v.len();
+    // leg i's left normal, from vertex i to i + 1
+    let normal = |i: usize| {
+        let (dx, dy) = (v[i + 1].x - v[i].x, v[i + 1].y - v[i].y);
+        let l = dx.hypot(dy);
+        (l > 1e-9).then(|| (-dy / l, dx / l))
+    };
+    if n < 2 {
+        return None;
+    }
+    let mut s = Vec::with_capacity(n);
+    s.push(0.0);
+    for i in 1..n {
+        s.push(s[i - 1] + (v[i].x - v[i - 1].x).hypot(v[i].y - v[i - 1].y));
+    }
+    let total = s[n - 1];
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (m, turn) = if i == 0 || i == n - 1 {
+            (normal(if i == 0 { 0 } else { n - 2 })?, 0.0)
+        } else {
+            let (a, b) = (normal(i - 1)?, normal(i)?);
+            let c = 1.0 + a.0 * b.0 + a.1 * b.1;
+            if c < 1e-3 {
+                return None;
+            }
+            (((a.0 + b.0) / c, (a.1 + b.1) / c), a.0 * b.1 - a.1 * b.0)
+        };
+        let di = if total > 1e-9 { d[0] + (d[1] - d[0]) * crate::track::lateral::smooth_unit(s[i] / total) } else { d[0] };
+        let k = di * kk(scaled, v[i].y);
+        let mut p = Pi { x: v[i].x + m.0 * k, y: v[i].y + m.1 * k, ..v[i] };
+        if p.radius > 0.0 && turn != 0.0 {
+            p.radius = (p.radius - di * turn.signum()).max(QUANT);
+        }
+        out.push(p.quantised());
+    }
+    Some(out)
+}
+
+/// T-4826: track end `end` of track `slot` of piece `piece` given id `id` in `ops`: in the piece's last record there, else
+/// in one put first, so a piece the route splits is split with its ids (the halves keep their outer ends').
+pub(super) fn set_end_id(ops: &mut Vec<Op>, net: &Network, piece: u32, slot: usize, end: usize, id: u32) {
+    if let Some(Op::Edge { data: Some(d), .. }) = ops.iter_mut().rev().find(|o| matches!(o, Op::Edge { id, data: Some(_) } if *id == piece)) {
+        d.tracks.recs_mut()[slot].end[end] = id;
+    } else if let Some(mut d) = net.edge_data(piece) {
+        d.tracks.recs_mut()[slot].end[end] = id;
+        ops.insert(0, Op::Edge { id: piece, data: Some(d) });
+    }
+}
+
+/// T-4674: track `slot` of piece `piece` given join `join` at its end `end` in `ops`, as `set_end_id` gives an id.
+pub(super) fn set_end_join(ops: &mut Vec<Op>, net: &Network, piece: u32, slot: usize, end: usize, join: Join) {
+    if let Some(Op::Edge { data: Some(d), .. }) = ops.iter_mut().rev().find(|o| matches!(o, Op::Edge { id, data: Some(_) } if *id == piece)) {
+        d.tracks.recs_mut()[slot].join[end] = join;
+    } else if let Some(mut d) = net.edge_data(piece) {
+        d.tracks.recs_mut()[slot].join[end] = join;
+        ops.insert(0, Op::Edge { id: piece, data: Some(d) });
+    }
+}
+
+/// The heading a route leaves its end `r` by (one of `r.dirs`, which must be 1 or 2; `out` the route's corners from
+/// there, 2 or more), and how far left of it the route lies 200 m out (`end_joins`).
+pub(super) fn leaving(net: &Network, r: &Resolved, out: &[Pi]) -> (f64, f64) {
     let (dx, dy) = (out[1].x - r.x, out[1].y - r.y);
-    let along = |th: f64| th.cos() * dx + th.sin() * dy;
-    // (a loose end has one: the way it carries on, T-3190)
-    let th = if r.dirs.len() == 1 || along(r.dirs[0]) >= along(r.dirs[1]) { r.dirs[0] } else { r.dirs[1] };
+    let th = stroke_view(dx, dy, &r.dirs).0;
     let left_of = |x: f64, y: f64| th.cos() * (y - r.y) - th.sin() * (x - r.x);
     let f = geom::fit_in(out, net.frame().scaled());
     let mine = match f.pieces.is_empty() {
         true => out[1..].iter().map(|p| left_of(p.x, p.y)).find(|l| l.abs() > 0.5).unwrap_or(0.0),
         false => {
-            let (x, y, _) = geom::pos_at(&f.pieces, f.len.min(200.0));
+            let (x, y, _) = geom::pos_at(&f.pieces, f.len.min(crate::track::net::RANK_D));
             left_of(x, y)
         }
     };
-    // the ends there already: (edge end, lateral, double, on the route's side); a split's halves
-    // run along the centre line
-    let split = r.ops.iter().any(|o| matches!(o, Op::Split { .. }));
-    let there: Vec<(u32, f64, bool, bool)> = if split {
-        vec![(u32::MAX, 0.0, true, true), (u32::MAX, 0.0, true, false)]
-    } else {
-        net.node_ports[r.node as usize]
-            .ends()
-            .iter()
-            .filter_map(|&c| {
-                let (e, which) = (c >> 1, c & 1);
-                let (pcs, len) = (net.edge_pieces(e), net.edge_len[e as usize]);
-                if pcs.is_empty() {
-                    return None;
-                }
-                let d = len.min(200.0);
-                let (h, (x, y, _)) = if which == 0 { (geom::pos_at(pcs, 0.0).2, geom::pos_at(pcs, d)) } else { (geom::pos_at(pcs, len).2 + PI, geom::pos_at(pcs, len - d)) };
-                Some((c, left_of(x, y), net.edge_tracks[e as usize] == 2 && !net.edge_crossover[e as usize], (h - th).cos() > 0.0))
-            })
-            .collect()
-    };
-    let beside = |me: f64, others: &[(f64, bool)]| -> u8 {
-        match others.iter().find(|o| o.1) {
-            Some(d) => if me > d.0 { 1 } else { 2 },
-            None if !others.is_empty() && others.iter().all(|o| me > o.0) => 1,
-            None if !others.is_empty() && others.iter().all(|o| me < o.0) => 2,
-            None => 0,
+    (th, mine)
+}
+
+/// T-6186: resolve both non-free ends of a corner-free single stroke through `branch_end`, `back_on_bare` and `split_room`.
+pub(super) fn resolve_plain_ends(net: &Network, ends: &[f64], picks: [Option<TrackPick>; 2], tracks: u8) -> Option<([End; 2], [Option<TrackPick>; 2])> {
+    let (ea0, eb0) = (end_from(&ends[0..5]), end_from(&ends[5..10]));
+    if matches!(ea0, End::Free { .. }) || matches!(eb0, End::Free { .. }) {
+        return None;
+    }
+    let end_pt = |end: End| -> Option<(f64, f64)> {
+        match end {
+            End::Free { x, y, .. } | End::Edge { x, y, .. } => Some((x, y)),
+            End::Node(n) if net.node_ok(n) => Some((net.node_x[n as usize], net.node_y[n as usize])),
+            End::Node(_) => None,
         }
     };
-    let same: Vec<(f64, bool)> = there.iter().filter(|t| t.3).map(|t| (t.1, t.2)).collect();
-    let geometric = beside(mine, &same);
-    // T-3609: where double track splits into singles (only singles on the route's side), the single takes
-    // the track on its own side whatever the pointer: the far one would cross the other single's leg
-    let split_into_singles = !same.is_empty() && same.iter().all(|o| !o.1) && geometric != 0;
-    let own = if !single || !there.iter().any(|t| !t.3 && t.2) {
-        0
-    } else if at.0.is_finite() && at.1.is_finite() && !split_into_singles {
-        let l = left_of(at.0, at.1);
-        if l > 0.0 { 1 } else if l < 0.0 { 2 } else { 0 }
-    } else {
-        geometric
+    let (pt_a, pt_b) = (end_pt(ea0)?, end_pt(eb0)?);
+    let resolve = |e, pt, pick| {
+        let (end, _, pk) = branch_end(net, e, pt, pick, tracks, false).ok()?;
+        Some((split_room(net, back_on_bare(net, end, pt), pt), pk))
     };
-    let mut theirs = vec![];
-    if !split && !singles_first && r.new_junction && there.iter().any(|t| !t.3 && t.2) {
-        for t in there.iter().filter(|t| t.3) {
-            let e = (t.0 >> 1) as usize;
-            if net.edge_tracks[e] != 1 || net.edge_crossover[e] || net.edge_join[e][(t.0 & 1) as usize] != 0 {
+    let (ea, a) = resolve(ea0, pt_b, picks[0])?;
+    let (eb, b) = resolve(eb0, pt_a, picks[1])?;
+    Some(([ea, eb], [a, b]))
+}
+
+/// T-4067 / T-5172: the picked track end across the node at route end `r` (an existing node; `out` the route's corners
+/// from there), where it connects to nothing (`Join::Loose`) or is linked by hand (`Join::Link`): as (piece end code, slot).
+pub(super) fn link_pick(net: &Network, r: &Resolved, out: &[Pi], pick: Option<TrackPick>) -> Option<(u32, usize)> {
+    let pk = pick?;
+    if r.dirs.is_empty() || out.len() < 2 || !r.ops.is_empty() || !net.node_ok(r.node) || !net.edge_ok(pk.piece) {
+        return None;
+    }
+    let (dx, dy) = (out[1].x - r.x, out[1].y - r.y);
+    let along = |th: f64| th.cos() * dx + th.sin() * dy;
+    let th = if r.dirs.len() == 1 || along(r.dirs[0]) >= along(r.dirs[1]) { r.dirs[0] } else { r.dirs[1] };
+    let p = &net.node_ports[r.node as usize];
+    let recs = net.edge_recs[pk.piece as usize].recs();
+    let slot = recs.iter().position(|q| q.key == pk.key)?;
+    let (pcs, len) = (net.edge_pieces(pk.piece), net.edge_len[pk.piece as usize]);
+    if pcs.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f64, u32)> = None;
+    for (j, &c) in p.ends().iter().enumerate() {
+        if (c >> 1) != pk.piece || net.linked_onto(r.node, p, j).is_some() {
+            continue;
+        }
+        let which = c & 1;
+        let h = if which == 0 { geom::pos_at(pcs, 0.0).2 } else { geom::pos_at(pcs, len).2 + PI };
+        if (h - th).cos() > 0.0 {
+            continue;
+        }
+        let s_end = if which == 0 { 0.0 } else { len };
+        let d = if pk.chainage.is_finite() { (pk.chainage - s_end).abs() } else { 0.0 };
+        if best.is_none_or(|b| d < b.0) {
+            best = Some((d, c));
+        }
+    }
+    let (_, c) = best?;
+    let which = (c & 1) as usize;
+    matches!(recs[slot].join[which], Join::Loose | Join::Link).then_some((c, slot))
+}
+
+/// T-3956: a route this few metres off its start's heading 200 m out runs straight on.
+pub(super) const STRAIGHT_ON_M: f64 = 1.0;
+
+fn node_dirs(net: &Network, n: u32, pick: Option<TrackPick>) -> Vec<f64> {
+    let i = n as usize;
+    let p = &net.node_ports[i];
+    let h = net.node_heading[i];
+    // At a kink, the average axis offsets the branch along a different normal from the rail it joins.
+    let continuation = |side: u8| {
+        let mut ends = p.ends().iter().enumerate()
+            .filter(|&(j, _)| p.side[j] == side && !net.is_crossover_port(n, p, j))
+            .map(|(_, &c)| c);
+        let picked = pick.and_then(|pk| ends.clone().find(|&c| c >> 1 == pk.piece));
+        let joined = picked.or_else(|| {
+            let c = ends.next()?;
+            ends.next().is_none().then_some(c)
+        });
+        joined.and_then(|c| net.end_bearing(c)).map_or(if side == 1 { h + PI } else { h }, |th| th + PI)
+    };
+    match p.n {
+        0 => vec![],
+        1 => vec![continuation(p.side[0])],
+        _ => vec![continuation(0), continuation(1)],
+    }
+}
+
+fn joins_only_loose_tracks(net: &Network, bp: &crate::track::net::conns::BundlePick) -> bool {
+    !bp.slots.is_empty() && bp.slots.iter().all(|s| !net.has_track_partner(s.edge, s.w, s.slot))
+}
+
+pub(super) fn stroke_view(dx: f64, dy: f64, dirs: &[f64]) -> (f64, f64) {
+    let along = |th: f64| th.cos() * dx + th.sin() * dy;
+    let th = if dirs.len() == 1 || along(dirs[0]) >= along(dirs[1]) { dirs[0] } else { dirs[1] };
+    let fraction = crate::track::net::RANK_D / dx.hypot(dy).max(crate::track::net::RANK_D);
+    (th, (th.cos() * dy - th.sin() * dx) * fraction)
+}
+
+pub(super) fn pick_window(net: &Network, pk: TrackPick, e: u32, k: usize, s: f64, toward: (f64, f64)) -> Option<Vec<usize>> {
+    if pk.piece != e || !net.edge_ok(e) {
+        return None;
+    }
+    let recs = &net.edge_recs[e as usize];
+    let n = recs.n() as usize;
+    if k == 0 || k > n {
+        return None;
+    }
+    let (x, y, h) = geom::pos_at(net.edge_pieces(e), s);
+    let (th, mine) = stroke_view(toward.0 - x, toward.1 - y, &[h, h + PI]);
+    let index = |i: usize| if th == h { i } else { n - 1 - i };
+    let at = index(recs.slot_of(pk.key)? as usize);
+    let second = pk.key2.and_then(|key| recs.slot_of(key)).map(|i| index(i as usize));
+    Some(net.clicked_window(n, k, at, Network::adjacent_pick(at, second), stroke_lean(mine)).map(index).collect())
+}
+
+/// Junctions must clear platforms by `PLAT_TURNOUT_CLEAR` and station nodes by 1 m even on
+/// tracks without a platform. A station curve can carry a branch at the click (R59).
+pub(super) fn branch_end(net: &Network, end: End, toward: (f64, f64), pick: Option<TrackPick>, tracks: u8, outer_parting: bool) -> Result<(End, Option<(f64, f64)>, Option<TrackPick>), Issue> {
+    let station = |n: u32| net.node_ok(n) && net.platform_len(n) > 0 && net.node_ports[n as usize].n > 0;
+    let joint = match split_room(net, end, toward) {
+        End::Node(j) if net.node_ok(j) => {
+            let p = &net.node_ports[j as usize];
+            let (dx, dy) = (toward.0 - net.node_x[j as usize], toward.1 - net.node_y[j as usize]);
+            let selected = if p.n == 0 || tracks == 0 || dx.hypot(dy) <= 1e-9 || station(j) && p.n >= 2 {
+                None
+            } else {
+                let view = if pick.is_some() { stroke_view(dx, dy, &node_dirs(net, j, pick)) } else { (dy.atan2(dx), 0.0) };
+                end_pick(net, j, view, pick, tracks as usize, outer_parting, true)
+            };
+            if selected.as_ref().is_some_and(|bp| joins_only_loose_tracks(net, bp)) {
+                return Ok((end, None, pick));
+            }
+            let loose = pick.filter(|_| p.n > 1 && selected.is_none() && !station(j)).and_then(|pk| {
+                let &c = p.ends().iter().find(|&&c| c >> 1 == pk.piece)?;
+                let slot = net.edge_recs[pk.piece as usize].slot_of(pk.key)?;
+                (!net.has_track_partner(pk.piece, (c & 1) as usize, slot as usize)).then_some(c)
+            });
+            if let Some(c) = loose {
+                if let moved @ End::Edge { .. } = back_on_piece(net, End::Node(j), j, c, toward) {
+                    return branch_end(net, moved, toward, pick, tracks, outer_parting);
+                }
+            }
+            (net.platform_len(j) == 0 && p.n == 2 && p.side[0] != p.side[1]).then_some((j, pick.and(selected)))
+        }
+        _ => None,
+    };
+    let branch_slots = |e: u32, s: f64, pick: Option<TrackPick>| -> Option<Vec<usize>> {
+        let n = net.edge_recs[e as usize].n() as usize;
+        let k = tracks as usize;
+        if k == 0 || k >= n {
+            return None;
+        }
+        if let Some(w) = pick.and_then(|pk| pick_window(net, pk, e, k, s, toward)) {
+            return Some(w);
+        }
+        if k == 1 {
+            return None;
+        }
+        let (px, py, th) = geom::pos_at(net.edge_pieces(e), s);
+        let cross = (toward.0 - px) * (-th.sin()) + (toward.1 - py) * th.cos();
+        if cross > 1e-3 {
+            Some((0..k).collect())
+        } else if cross < -1e-3 {
+            Some((n - k..n).collect())
+        } else {
+            None
+        }
+    };
+    // One reach for trigger window, slide target, and other-station clearance on piece `e` at chainage `s_ref`:
+    // every station reaching `e` contributes `(node, owner, lo, hi, dist)` in `e`'s chainage.
+    let edge_reaches = |e: u32, s_ref: f64, exclude_owner: Option<u32>, slots: Option<Vec<usize>>| -> Vec<(u32, u32, f64, f64, f64)> {
+        let len = net.edge_len[e as usize];
+        let ok_owner = |owner: u32| exclude_owner != Some(owner);
+        let mut out = vec![];
+        for w in [0u32, 1] {
+            let m = net.end_node(e, w);
+            if station(m) {
+                let owner = net.spread_node(m);
+                if ok_owner(owner) {
+                    let hits = slots.as_ref().is_none_or(|sl| sl.iter().any(|&i| super::crossovers::slot_has_platform(net, m, e, i, false)));
+                    let r = net.platform_reach(m) + if hits { PLAT_TURNOUT_CLEAR } else { 1.0 };
+                    let (lo, hi, dist) = if w == 0 { (-r, r, s_ref) } else { (len - r, len + r, len - s_ref) };
+                    out.push((m, owner, lo, hi, dist));
+                }
+            }
+        }
+        for p in net.platforms_on(e, PLAT_TURNOUT_CLEAR) {
+            let owner = net.spread_node(p.node);
+            if !ok_owner(owner) {
                 continue;
             }
-            let mut others: Vec<(f64, bool)> = there.iter().filter(|u| u.3 && u.0 != t.0).map(|u| (u.1, u.2)).collect();
-            others.push((mine, !single));
-            let j = beside(t.1, &others);
-            if j != 0 {
-                theirs.push((t.0, j));
+            let hits = slots.as_ref().is_none_or(|sl| sl.iter().any(|&i| p.has_slot(net, e, i)));
+            if hits {
+                let r = net.platform_reach(p.node) + PLAT_TURNOUT_CLEAR;
+                out.push((p.node, owner, p.mid - r, p.mid + r, (p.mid - s_ref).abs()));
             }
         }
-    }
-    if singles_first && !split {
-        theirs = ends_before_double(net, &there);
-    }
-    (own, theirs)
-}
+        out
+    };
+    let hit_on_edge = |e: u32, s: f64, exclude_owner: Option<u32>, slots: Option<Vec<usize>>| -> Option<(u32, u32, f64, f64, f64)> {
+        let reaches = edge_reaches(e, s, exclude_owner, slots);
+        let &(hit_node, owner, _, _, dist) = reaches
+            .iter()
+            .filter(|&&(_, _, lo, hi, _)| s > lo + 1e-6 && s < hi - 1e-6)
+            .min_by(|a, b| a.4.total_cmp(&b.4))?;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(_, o, r_lo, r_hi, _) in &reaches {
+            if o == owner {
+                lo = lo.min(r_lo);
+                hi = hi.max(r_hi);
+            }
+        }
+        Some((hit_node, owner, lo, hi, dist))
+    };
+    let owner_reach_on = |e: u32, s_ref: f64, owner: u32, pick: Option<TrackPick>| -> Option<(f64, f64)> {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (_, o, r_lo, r_hi, _) in edge_reaches(e, s_ref, None, branch_slots(e, s_ref, pick)) {
+            if o == owner {
+                lo = lo.min(r_lo);
+                hi = hi.max(r_hi);
+            }
+        }
+        (lo <= hi).then_some((lo, hi))
+    };
+    let from_node_station = |n: u32, pick: Option<TrackPick>| -> Option<(u32, u32, (f64, f64), u32, f64, bool)> {
+        let owner = net.spread_node(n);
+        let i = n as usize;
+        let (sx, sy, h) = (net.node_x[i], net.node_y[i], net.node_heading[i]);
+        let p = net.node_ports[i];
+        // the port on the side `toward` lies (side 1 leaves along the heading)
+        let want = if (toward.0 - sx) * h.cos() + (toward.1 - sy) * h.sin() >= 0.0 { 1 } else { 0 };
+        let k = (0..p.n as usize).find(|&k| p.side[k] == want && pick.is_none_or(|pk| pk.piece == p.end[k] >> 1))?;
+        let (e, which) = (p.end[k] >> 1, p.end[k] & 1);
+        let len = net.edge_len[e as usize];
+        let dir_fwd = which == 0;
+        let s0 = if dir_fwd { 0.0 } else { len };
+        let d_plat = net.platform_reach(n) + PLAT_TURNOUT_CLEAR;
+        let (lo, hi) = owner_reach_on(e, s0, owner, pick).unwrap_or((len - d_plat, d_plat));
+        let target = if dir_fwd { hi.max(d_plat) } else { lo.min(len - d_plat) };
+        Some((n, owner, (sx, sy), e, target, dir_fwd))
+    };
+    let anchor_walk = |n: u32, e: u32, mid: f64, dir_fwd: bool, target: f64| -> (u32, f64, bool) {
+        // Platform walks may take a different rail at the next joint.
+        if pick.is_some() { return (e, target, dir_fwd); }
+        let d = (target - mid).abs();
+        let side_idx = usize::from(dir_fwd);
+        let keys = net.anchor_keys(n, e);
+        if let Some(h) = net.platform_walk_from(e, mid, &keys, d).and_then(|mut sides| sides[side_idx].hops.pop()) {
+            let left = d - h.covered;
+            (h.piece, if h.end == 0 { left } else { net.edge_len[h.piece as usize] - left }, h.end == 0)
+        } else {
+            (e, target, dir_fwd)
+        }
+    };
+    let slide_from_edge = |e: u32, s: f64, hit_node: u32, owner: u32, lo: f64, hi: f64| {
+        let (px, py, th) = geom::pos_at(net.edge_pieces(e), s);
+        let dir_fwd = (toward.0 - px) * th.cos() + (toward.1 - py) * th.sin() >= 0.0;
+        let (ux, uy) = if dir_fwd { (th.cos(), th.sin()) } else { (-th.cos(), -th.sin()) };
+        let ref_pt = (px - ux, py - uy);
+        let target = if dir_fwd { hi } else { lo };
+        let (e_out, s_out, fwd_out) = match net.anchor_of(hit_node) {
+            Some((ae, mid)) if ae == e => anchor_walk(hit_node, e, mid, dir_fwd, target),
+            _ => (e, target, dir_fwd),
+        };
+        (hit_node, owner, ref_pt, e_out, s_out, fwd_out)
+    };
 
-/// A double drawn out of a node where single ends already are: each single on the far side whose
-/// way the player set joins the track that carries it, as `set_edge_oneway` does, so the double
-/// does not send trains against the way. An end with no way stays unjoined; the next single drawn
-/// there joins it by lateral place (`end_joins`' `theirs`).
-fn ends_before_double(net: &Network, there: &[(u32, f64, bool, bool)]) -> Vec<(u32, u8)> {
-    there
-        .iter()
-        .filter(|t| {
-            let e = (t.0 >> 1) as usize;
-            !t.3 && !t.2 && net.edge_tracks[e] == 1 && !net.edge_crossover[e] && net.edge_join[e][(t.0 & 1) as usize] == 0
-        })
-        .filter_map(|t| match net.edge_oneway[(t.0 >> 1) as usize] {
-            w @ 1..=2 => Some((t.0, crate::track::lanes::join_for((w == 1) == (t.0 & 1 == 0), net.right_hand))),
-            _ => None,
-        })
-        .collect()
-}
-
-fn branch_end(net: &Network, end: End, toward: (f64, f64)) -> Result<(End, Option<(f64, f64)>), Issue> {
-    let station = |n: u32| net.node_ok(n) && net.node_platform[n as usize] > 0 && net.node_ports[n as usize].n > 0;
-    let n = match end {
-        End::Node(n) if station(n) && net.node_ports[n as usize].n >= 2 => n,
+    let mut moved = pick;
+    let ahead = |j: u32, pk: TrackPick| {
+        let h = net.node_heading[j as usize];
+        let dot = (toward.0 - net.node_x[j as usize]) * h.cos() + (toward.1 - net.node_y[j as usize]) * h.sin();
+        pk.ahead(net, j, if dot >= 0.0 { h } else { h + PI })
+    };
+    let (n, owner, ref_pt, e, s, dir_fwd) = match joint.as_ref().map_or(end, |&(j, _)| End::Node(j)) {
+        End::Node(n) if station(n) => {
+            moved = pick.and_then(|pk| ahead(n, pk).map(|v| v.0));
+            if pick.is_some() && moved.is_none() { return Ok((End::Node(n), None, pick)); }
+            match from_node_station(n, moved) {
+                Some(v) => v,
+                None => return Ok((End::Node(n), None, pick)),
+            }
+        },
+        End::Node(n) if net.node_ok(n) && net.platform_len(n) > 0 && net.anchor_of(n).is_some() => {
+            let (e, mid) = net.anchor_of(n).unwrap();
+            let owner = net.spread_node(n);
+            let (sx, sy) = (net.node_x[n as usize], net.node_y[n as usize]);
+            let th = geom::pos_at(net.edge_pieces(e), mid).2;
+            let dir_fwd = (toward.0 - sx) * th.cos() + (toward.1 - sy) * th.sin() >= 0.0;
+            let d_plat = net.platform_reach(n) + PLAT_TURNOUT_CLEAR;
+            let (lo, hi) = owner_reach_on(e, mid, owner, pick).unwrap_or((mid - d_plat, mid + d_plat));
+            let target = if dir_fwd { hi.max(mid + d_plat) } else { lo.min(mid - d_plat) };
+            let (e_out, s_out, fwd_out) = anchor_walk(n, e, mid, dir_fwd, target);
+            (n, owner, (sx, sy), e_out, s_out, fwd_out)
+        }
+        End::Node(j) if joint.is_some() => {
+            let ends = net.node_ports[j as usize].ends();
+            let picked = joint.and_then(|(_, selected)| selected);
+            let hit = ends.iter().filter_map(|&c| {
+                let (e, w) = (c >> 1, (c & 1) as usize);
+                let s = if w == 0 { 0.0 } else { net.edge_len[e as usize] };
+                let slots = if let Some(bp) = &picked {
+                    let mut slots = vec![];
+                    for t in &bp.slots {
+                        if (t.edge, t.w) == (e, w) {
+                            slots.push(t.slot);
+                        } else {
+                            slots.extend(net.joined_ends(t.edge, t.w, t.slot).into_iter()
+                                .filter_map(|(p, end, slot)| (p == e && end == w).then_some(slot)));
+                        }
+                    }
+                    if slots.is_empty() { return None; }
+                    Some(slots)
+                } else {
+                    branch_slots(e, s, pick)
+                };
+                hit_on_edge(e, s, None, slots).map(|h| (e, s, h))
+            }).min_by(|a, b| a.2 .4.total_cmp(&b.2 .4));
+            let Some((je, js, (m, owner, lo, hi, _))) = hit else { return Ok((end, None, pick)) };
+            if let Some(pk) = pick {
+                let Some((out, w)) = ahead(j, pk) else { return Ok((End::Node(j), None, pick)) };
+                moved = Some(out);
+                let distance = if (je == out.piece) == (js == 0.0) { hi - js } else { js - lo };
+                let target = if w == 0 { distance } else { net.edge_len[out.piece as usize] - distance };
+                (m, owner, (net.node_x[j as usize], net.node_y[j as usize]), out.piece, target, w == 0)
+            } else {
+                slide_from_edge(je, js, m, owner, lo, hi)
+            }
+        }
         End::Edge { e, x, y } if net.edge_ok(e) => {
             let (s, _) = net.project(e, x, y);
-            let len = net.edge_len[e as usize];
-            let within = |(w, d): &(u32, f64)| {
-                let m = net.end_node(e, *w);
-                station(m) && *d < net.platform_reach(m) + 1.0
-            };
-            match [(0, s), (1, len - s)].into_iter().filter(within).min_by(|a, b| a.1.total_cmp(&b.1)) {
-                Some((w, _)) => net.end_node(e, w),
-                None => return Ok((end, None)),
-            }
+            let Some((m, owner, lo, hi, _)) = hit_on_edge(e, s, None, branch_slots(e, s, pick)) else { return Ok((end, None, pick)) };
+            slide_from_edge(e, s, m, owner, lo, hi)
         }
-        _ => return Ok((end, None)),
+        _ => return Ok((end, None, pick)),
     };
-    let i = n as usize;
-    let p = net.node_ports[i];
-    let (sx, sy, h) = (net.node_x[i], net.node_y[i], net.node_heading[i]);
-    // the port on the side `toward` lies (side 1 leaves along the heading)
-    let want = if (toward.0 - sx) * h.cos() + (toward.1 - sy) * h.sin() >= 0.0 { 1 } else { 0 };
-    let Some(k) = (0..p.n as usize).find(|&k| p.side[k] == want) else {
-        return Ok((End::Node(n), None));
-    };
-    let (e, which) = (p.end[k] >> 1, p.end[k] & 1);
-    let d = net.platform_reach(n) + BRANCH_CLEAR;
-    let s = if which == 0 { d } else { net.edge_len[e as usize] - d };
+    // A slide through the station's own node continues on its far side.
+    let end_n = net.end_node(e, u32::from(dir_fwd));
+    let crosses_end = if dir_fwd { s > net.edge_len[e as usize] - 1e-6 } else { s < 1e-6 };
+    if crosses_end && station(end_n) && net.spread_node(end_n) == owner {
+        return branch_end(net, End::Node(end_n), toward, moved, tracks, outer_parting);
+    }
     let room = Issue::BranchNoRoom { node: n };
-    match locate_or_stop(net, e, s) {
+    match locate_or_stop(net, e, s, dir_fwd, &mut moved) {
+        Ok(Loc::Loose(m)) => Ok((End::Node(m), None, moved)),
         Ok(Loc::Split(e2, s2)) => {
-            // clear of another station's platform reaching in along that piece
-            let len = net.edge_len[e2 as usize];
-            for (w, dist) in [(0, s2), (1, len - s2)] {
-                let m = net.end_node(e2, w);
-                if station(m) && dist < net.platform_reach(m) + 1.0 {
+            if hit_on_edge(e2, s2, Some(owner), branch_slots(e2, s2, moved)).is_some() {
+                return Err(room);
+            }
+            let (x, y, _) = geom::pos_at(net.edge_pieces(e2), s2);
+            Ok((End::Edge { e: e2, x, y }, Some(ref_pt), moved))
+        }
+        Ok(Loc::Node(m)) => {
+            for &c in net.node_ports[m as usize].ends() {
+                let (me, mw) = (c >> 1, c & 1);
+                let ms = if mw == 0 { 0.0 } else { net.edge_len[me as usize] };
+                if hit_on_edge(me, ms, Some(owner), branch_slots(me, ms, moved)).is_some() {
                     return Err(room);
                 }
             }
-            let (x, y, _) = geom::pos_at(net.edge_pieces(e2), s2);
-            Ok((End::Edge { e: e2, x, y }, Some((sx, sy))))
+            Ok((End::Node(m), Some(ref_pt), moved))
         }
-        Ok(Loc::Node(m)) => Ok((End::Node(m), Some((sx, sy)))),
-        Err(m) if m != u32::MAX && net.node_ports[m as usize].n == 1 && net.node_platform[m as usize] == 0 => Ok((End::Node(m), None)),
+        Err(m) if m != u32::MAX && net.node_ports[m as usize].n == 1 && net.platform_len(m) == 0 => {
+            Ok((End::Node(m), None, moved))
+        }
         Err(_) => Err(room),
     }
 }
@@ -1626,9 +1262,9 @@ fn branch_end(net: &Network, end: End, toward: (f64, f64)) -> Result<(End, Optio
 /// when the route carries on past it, else the split slid in to `SPLIT_ROOM` (a junction, a
 /// station's node, a hairpin, a bare end the route heads back from). A piece too short for that is
 /// left to refuse. Any other end is unchanged.
-fn split_room(net: &Network, end: End, toward: (f64, f64)) -> End {
+pub(super) fn split_room(net: &Network, end: End, toward: (f64, f64)) -> End {
     let End::Edge { e, x, y } = end else { return end };
-    if !net.edge_ok(e) || net.edge_crossover[e as usize] {
+    if !net.edge_ok(e) {
         return end;
     }
     let (s, _) = net.project(e, x, y);
@@ -1640,7 +1276,7 @@ fn split_room(net: &Network, end: End, toward: (f64, f64)) -> End {
     let n = net.end_node(e, which);
     let i = n as usize;
     let p = &net.node_ports[i];
-    if net.node_platform[i] == 0 && net.edge_a[e as usize] != net.edge_b[e as usize] {
+    if net.platform_len(i as u32) == 0 && net.edge_a[e as usize] != net.edge_b[e as usize] {
         if p.n == 2 && p.side[0] != p.side[1] {
             return End::Node(n);
         }
@@ -1663,21 +1299,26 @@ fn split_room(net: &Network, end: End, toward: (f64, f64)) -> End {
     End::Edge { e, x, y }
 }
 
-fn bare_end(net: &Network, n: u32) -> bool {
-    net.node_ok(n) && net.node_ports[n as usize].n == 1 && net.node_platform[n as usize] == 0
+pub(super) fn bare_end(net: &Network, n: u32) -> bool {
+    net.node_ok(n) && net.node_ports[n as usize].n == 1 && net.platform_len(n) == 0
 }
 
 /// T-3713: a bare track end the route reaches from the track's own side (it would turn back on itself
 /// there) becomes a spot `SPLIT_ROOM` + 0.1 m in along that track, a branch as one clicked there. A piece
 /// under twice that is left as it is.
-fn back_on_bare(net: &Network, end: End, toward: (f64, f64)) -> End {
+pub(super) fn back_on_bare(net: &Network, end: End, toward: (f64, f64)) -> End {
     let End::Node(n) = end else { return end };
     if !bare_end(net, n) {
         return end;
     }
     let i = n as usize;
-    let (e, which) = (net.node_ports[i].end[0] >> 1, net.node_ports[i].end[0] & 1);
-    if !net.edge_ok(e) || net.edge_a[e as usize] == net.edge_b[e as usize] || net.edge_crossover[e as usize] {
+    back_on_piece(net, end, n, net.node_ports[i].end[0], toward)
+}
+
+fn back_on_piece(net: &Network, end: End, n: u32, c: u32, toward: (f64, f64)) -> End {
+    let i = n as usize;
+    let (e, which) = (c >> 1, c & 1);
+    if !net.edge_ok(e) || net.edge_a[e as usize] == net.edge_b[e as usize] {
         return end;
     }
     let len = net.edge_len[e as usize];
@@ -1695,23 +1336,9 @@ fn back_on_bare(net: &Network, end: End, toward: (f64, f64)) -> End {
     End::Edge { e, x, y }
 }
 
-/// T-3027: the ramp lengths per level `route_op` tries, m: the target's (up to the kind's top speed),
-/// then 200 m and the kind's floor where shorter.
-pub(super) fn ramp_tries(kmh: f64, kind: TrackKind) -> Vec<u16> {
-    let floor = kind.ramp_floor();
-    let want = ramp_for(kmh.min(kind.spec().v_cap_kmh), floor);
-    let mut out = vec![want];
-    for l in [RAMP_PER_LEVEL as u16, floor as u16] {
-        if l < *out.last().unwrap() {
-            out.push(l);
-        }
-    }
-    out
-}
-
 /// T-3712: a route end on a ramp would split it, and a node has one level: the refusal names the ramp
 /// (`split_plan` reads the same +-1 m).
-fn on_ramp_end(net: &Network, end: End) -> Result<(), Issue> {
+pub(super) fn on_ramp_end(net: &Network, end: End) -> Result<(), Issue> {
     let End::Edge { e, x, y } = end else { return Ok(()) };
     if !net.edge_ok(e) {
         return Ok(());
@@ -1724,15 +1351,15 @@ fn on_ramp_end(net: &Network, end: End) -> Result<(), Issue> {
 }
 
 /// A branch past a platform (`branch_end`) leaves its junction away from the station at `from`.
-fn leave_away(r: &mut Resolved, from: Option<(f64, f64)>) {
+pub(super) fn leave_away(r: &mut Resolved, from: Option<(f64, f64)>) {
     if let Some((sx, sy)) = from {
         r.dirs.retain(|d| d.cos() * (r.x - sx) + d.sin() * (r.y - sy) > 0.0);
     }
 }
 
-/// T-3027: what a drawn piece stores for ramps of `m` per level: 0 for 200 m off high-speed track,
-/// where old track's 200 m ramps (no limit) and new ones (160 km/h) run alike under the track's
-/// cap, so a save with none of the other kinds is as it was.
-pub(super) fn stored_ramp(m: u16, kind: TrackKind) -> u16 {
-    if m == RAMP_PER_LEVEL as u16 && !kind.is_hsr() { 0 } else { m }
+/// T-4776, T-4865: the smallest radius on the centre line of a route of `tracks` of `kind` at `pitch`: the kind's least,
+/// and where the outer tracks lie beyond a standard double's half-pitch, its inner track's (`tight_for`'s rule).
+pub(super) fn route_min_radius(kind: TrackKind, tracks: u8, pitch: f64) -> f64 {
+    let out = outer_offset_at(tracks as usize, pitch);
+    kind.spec().min_radius + if out > TRACK_PITCH_M / 2.0 + 1e-6 { out } else { 0.0 }
 }

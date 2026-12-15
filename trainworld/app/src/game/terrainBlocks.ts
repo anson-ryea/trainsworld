@@ -1,10 +1,10 @@
 // T-2901: the world's terrain as one file per degree block (pipeline/world_terrain.py), read by the
-// clock worker and the page alike. No imports, so a worker can use it.
+// clock worker and the page alike. Pure, so a worker can use it.
+
+import { M_PER_DEG } from "./frame";
 
 /** a block's lattice cells a side (`.terrain` files are 960 x 960) */
 export const BLOCK_CELLS = 960;
-
-const M_PER_DEG = 111_320;
 
 /** A degree block as one number: `(la + 90) * 360 + (lo + 180)`, `la` and `lo` the block's south-west
  * corner in whole degrees. Must match sim `cost::block_key`. */
@@ -15,7 +15,7 @@ export function blockKey(lon: number, lat: number): number {
 }
 
 /** The file of a block, `<la>_<lo>.terrain` by its south-west corner. */
-export const blockFile = (key: number) => `${Math.floor(key / 360) - 90}_${(key % 360) - 180}.terrain`;
+export const blockFile = (key: number) => `${Math.floor(key / 360) - 90}_${(key % 360) - 180}.terrain`; // i18n-ignore: URL or file path
 
 /** The blocks a lon/lat box reaches, `marginM` metres round it. */
 export function blocksTouching(w: number, s: number, e: number, n: number, marginM = 0): number[] {

@@ -34,7 +34,7 @@ roads and under its labels, so under our own network (which is drawn on the over
 everything). Three classes by colour and width, in both themes (`realMain`, `realOther`, `realMetro`
 in `game/shadeTable.ts`): main line, other passenger rail, metro. Light rail is drawn as other rail: the tiles carry no usage, so
 S-Bahn and S-tog track come with Stadtbahn, US light rail, the DLR and Metrolink [T-3285]. Trams, monorails,
-funiculars, narrow gauge, heritage lines and track no line runs over are drawn only under All, which shows every feature the tiles carry, and also freight (usage freight or industrial, yards, sidings, spurs) and abandoned or disused rail from a second archive per region, `<cc>_extra.pmtiles`, built by `pipeline/real_extra.py` [T-3464]: drawn under the region's passenger layer, freight a thin solid line (`realFreight`) and abandoned a thinner dashed one (`realAbandoned`), only for regions `extra.json` lists, never in Passenger. Until the worldwide rebuild runs, All shows no freight. While the track tool snaps, the layer shows only what that track type follows (all but tram rail for train track, all but monorail for tram track, under All, freight and abandoned rail included [T-3495]; the passenger track under Passenger, with every tram line for tram track) [T-3495, T-3069, ui-building.md "Snapping to the real network"]. Lines appear
+funiculars, narrow gauge, heritage lines and track no line runs over are drawn only under All, which shows every feature the tiles carry, and also freight (usage freight or industrial, yards, sidings, spurs), abandoned or disused rail (including lifecycle-prefixed `abandoned:railway` and `disused:railway`) and lines under construction (`railway=construction` or `construction:railway`) from a second archive per region, `<cc>_extra.pmtiles`, built by `pipeline/real_extra.py` [T-3464, T-4853]: drawn under the region's passenger layer, freight a thin solid line (`realFreight`), abandoned a thinner short-dashed one (`realAbandoned`) and construction a long-dashed one (`realConstruction`), only for regions `extra.json` lists, never in Passenger. While the track tool snaps, the layer shows only what that track type follows (all but tram rail for train track, all but monorail for tram track, under All, freight, abandoned and under-construction rail included [T-3495, T-4853]; the passenger track under Passenger, with every tram line for tram track) [T-3495, T-3069, ui-building.md "Snapping to the real network"]. Lines appear
 from zoom 6 [T-2748: from zoom 4 a view of Europe drew 41 regions' tiles, most of a frame's cost on
 the map a new game picks a city on]; each region's tiles are added when the view first touches it, nearest first, and
 nothing is fetched while it is hidden. The lines are noritetsu's per-region tiles (OSM and
@@ -56,6 +56,7 @@ narrow gauge one shows only where those lines do: under All, or while tram track
 line a tram or the like, one a tram) show always, at 0.65 of a station's ring (T-3802). The stations are
 noritetsu's model's (`data/<cc>/stations.json`, junction points left out; the tram test reads the region's
 `lines.json`), fetched per region when the view at zoom 10 or closer first touches it with the setting on.
+Under All, abandoned, disused and under-construction stations from `<cc>_extra_stations.json` (listed under `_stations` in `extra.json`, built by `pipeline/real_extra.py` [T-4853]) are also drawn (`realAbandoned` / `realConstruction` dots, dashed rings while placing), hovered by name, and suggested when placing a station within 150 m.
 Snapping is unchanged.
 
 ## Terrain (hill shading)
@@ -123,7 +124,8 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
   scales its widths by 0.85 / 1.3, so they stay where they were); bare track 0.4, 1.8 and 3; a casing 0.6-2.4 px wider (white, near-black #141517 in
   the dark theme [T-039]; line colours are the same in both), drawn as a fixed margin
   under the stroke and not part of a traffic width [T-267]; a selected line or track 0.5-3 px wider
-  still, and a selected line or group [T-1812, T-2058] draws every other line muted: solid, 45% of
+  still, and a selected line, group or track [T-1812, T-2058, T-5735] draws every other line muted (a selected track
+  draws the lines on it selected, and mixes the other track's colour halfway to the casing's too): solid, 45% of
   its width inside its usual casing, its colour mixed halfway to the casing's (Anita: "thin and
   faded"; solid, so overlapping muted lines do not build up), and their trains at 55% (30%
   while stops are edited or the pointer is on a column of the group view; `?perfOff=muteThin` draws
@@ -131,38 +133,70 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
   group's lines drawn selected together (`selLines`, at most 16; bus lines take the one line only). A stroke thinner than a device pixel is drawn a pixel wide and that much fainter. Line and
   track ends, and the joints between a stroke's segments, are round, casing included [T-673].
 - **Double track as its two tracks, close in** [T-658, `laneState` in `map/renderer.ts`, design
-  notes/T-658.md]: drawing only; the track stays one piece. Where 4 m on the ground is 4 px on
-  screen, a double track's stroke starts growing to its two tracks' width (4 m plus a track's
-  2.4 m), which it reaches at 7 px (bare track is never drawn narrower than its tracks' outer edges, 4 m plus its own
-  width, so its stroke follows the ground from about 2.9 px, zoom 15.5 in New York, T-3533; a line's ramp is as above); from there to 10 px a stripe opens down its middle, widening
-  to 1.6 m while the outline stays the same, each track half of what is left, until the tracks'
-  centres are 4 m apart and each is 2.4 m wide; from 10 px on everything is to scale, except that
-  from 10 to 16 px each track narrows to 1.92 m (80%; `LANE_NARROW`, T-713) so the riders waiting
-  behind show, the pair and its band narrowing with it. A station on double track then has a
+  notes/T-658.md]: drawing only; the track stays one piece. Every track, line, train and pick point sits at the track's
+  true place at every zoom (track-rules R38, T-6143): a double's two tracks 2 m either side of its middle, drawn exactly
+  as two single tracks there would be; only widths depend on the zoom. Track and lines have one width per zoom whatever
+  their piece's track count (`map/strokeWidth.ts`): every built track is `trackPx`, 0.71 of its ramp (the line's ramp
+  in Level/Speed/Profit), and a Line view line `linePx`, 1.24 of a line's width. While a double's two tracks touch (4 m
+  on screen no wider than one track, `bareApart`, about zoom 15.1 in New York) they are drawn as one stroke covering
+  both, a track's width plus 4 m, so far out a double or four-track piece reads as one track; past that each is drawn
+  on its own, a gap showing between them. In the Direction view that one stroke is split lengthwise, each half its own
+  track's colour (Anita 12-11). A line on a double is one stroke a line wide plus 4 m (lines sharing the track side by
+  side keep their slots, taking the pair's width as the bands fold) until 4 m is 7 px; from there each of its two
+  tracks has its own lane at ±2 m, from a line's width narrowing to 2.4 m by 10 px, and from 10 to 16 px to 1.92 m
+  (80%; `LANE_NARROW`, T-713) so the riders waiting behind show. Blueprint track and the ghost follow the same rule at
+  blueprint's width (`bpTrackPx`: its middle 0.71 of its full width, easing to all of it as 4 m goes from 4 to 7 px,
+  between its two rails), parting where built track does; high-speed track's centre line is drawn over its tracks. A
+  station's split on single track is drawn as a double where it has parted. A station on double track has a
   platform each side ("Stations").
-- **One-way legs from their own track** [T-3117, `legShifts` in `map/network.ts`]: where one-way
-  single track meets double track at a junction (a flyover's three), its end is drawn 2 m off its
-  centre line, away from the nearest other track leaving that node its way, easing back over 60 m,
-  so each leg carries on from its own track of the double. Its one-way arrows keep clear of
+- **Each track at its own offset** [T-3955, `trackPoints` in `map/network.ts`]: each track is drawn at its own
+  offset from its piece's centre line, and at each end at the offset where the sim says it meets the node
+  (track-and-service.md "Where tracks are drawn"): single track joined to a double's track, or a one-way leg of a
+  flyover, starts on that track and eases back to its own line over 80 m (the whole piece where shorter), held off
+  the tracks leaving that node beside it on the side it moves away from, as far as double track's tracks are apart,
+  for up to 300 m (T-3120, so two legs leaving at a shallow angle never pinch together); double track meeting single
+  track with no join narrows to it over 40 m. At a station whose platforms take room (track-and-service.md "Platforms
+  take room"), each track it pushes aside is drawn moved along its platforms and over each S beyond them, two equal
+  curves as the sim lays them (T-4828, `ClockEdge.spread` from `TrackApi::spreads`, `spreadAt` in the one offset
+  function every reader of a track's place goes through, `offsetAlong`), as soon as the station is placed, blueprint or
+  built; the station's box covers its tracks there, as wide as they are (`station_slots`). The station tool's ghost does the
+  same for its box before the click (T-4991): `station_pick`'s rows hold each track's offset with the platforms' push (`pick_shifts`,
+  the sim's own `spread_shifts_with_nodes` / `spread_groups`), while the track arrow ends stay at each track's current (pre-spread) drawn position (`pushed_at`, T-5090).
+  Two tracks of a piece are drawn as one stroke
+  at their middle with their gap as its lanes, unless they run ways of their own (T-4038, `ClockEdge.ways`,
+  `Network::drawn_by_track`: one track of the double reversed or two-way) or a station pushes them apart; such a double, and a piece of more tracks,
+  draws each on its own (bare track: each track `trackPx` with a 1 px floor, as single track is,
+  then easing smoothly to its parted width `lt` so neighbouring tracks merge cleanly without
+  jumping into a solid block, at its own offset at every zoom), and there each line's ribbon
+  and its trains follow the same rail, including the approach to a junction. The simulation gives the map
+  both the stroke and the train path. Zoomed out, while the Line view's bands are on (zoom 16 and out), the ribbon
+  and its trains fold back onto the piece's centre line, banded or not (T-5265 `linePoints`), all the way to their
+  ribbon's middle (`ribbonPull`, one pull for strokes, trains, picking and chevrons; T-6147 took off T-2141's cap of half
+  a slot pitch, which left a band-wide gap between two tracks' lines in one ribbon), so a line on a bundle,
+  a crossover section or one rail of a double is one line wide, as on double track. So each leg
+  carries on from its own track of the double. A one-way leg's arrows keep clear of
   junctions as of stations, and of every mark on the track (ramps, flat crossings and junctions,
   unusable one-way track, T-3189): one that would sit on one is skipped. A line is drawn on the track its return run takes too, where that is
   not its path backward (a flyover's other leg): stroked in its colour, in its stretches, and
-  picked out with it when selected. That run's trains are drawn along it, as the sim runs them [T-3250]:
-  the clock worker samples the run on its own (`run_polyline` run 1) into a second half of the line
+  picked out with it when selected; on a piece drawn track by track that its path runs too, on another track, it takes
+  the path's band there, as a return that is the path backward does (T-3967), and its trains move onto that band as it
+  comes on; elsewhere it has no band and its trains keep to its track. That run's trains are drawn along it, as the sim runs them [T-3250]:
+  the clock worker samples the run on its own (`run_samples` run 1) into a second half of the line
   table (row lines + line, `backSlotOf`), and the train shader, `tripAt`, picking and the train guard
-  place them along that row as a run 0 of its own.
-- **Turn-back crossovers** [T-658d, `turnbackStrokes` in `map/network.ts`]: close in only, where
-  a line ends at a double-track station, the crossover the game assumes there (6.2) is drawn in
-  bare-track grey over the line's two tracks, 50 m long: a scissors (both diagonals) just outside
-  a dead-end terminus's platform, and at a through station one diagonal just outside the
-  platform on the side the line arrives from, from the arrival track to the departure track. Not
-  picked, no hover of its own.
-- **Single-lead crossovers** [T-3161, `singleLeadStrokes` in `map/network.ts`]: close in only, where
-  single track that runs both ways joins one track of double track at a junction, the link the move
-  table gives it to the double's other track is drawn as the turn-back crossovers are: one diagonal
-  40 m long along the double leaving the node on the other side, from the joined track at the node
-  to the other track, faded unless both pieces are built. It shows where the flat-junction badge's
-  crossing is. One-way single track draws none.
+  place them along that row as a run 0 of its own. A line that ends or turns at a station placed on a piece without
+  splitting it (T-4037) is drawn only to that station's middle, as at a station between two pieces, and its trains'
+  lanes and the Speed view's fastest train read that stretch of the piece alone (`ClockLine.windows`,
+  `TrackApi::line_path_windows`). A rail line's strokes are the rows the sim draws it with (`line_polylines`, both spines in full and the branches its trains take off them; `ClockRender.lineRails`, `networkLines.ts` `rowStrokes`, T-5854): one stroke per stretch of track along the row's own points, in its band where it shares track; where two or more of a line's rows run one window of a piece (both runs, a run out and back, a branch over a spine), the sim sends one stroke row for them, in its lead row's band, on their rail or on the middle of a double's two rails (track-rules E19), and each of those rows takes its stroke. The return run's train samples take the stroke of the return spine's row under where they run (`backStroke`), or the first stroke on the piece where the run does not lie along its spine. A line the sim sends no rows for (a bus, a ferry, a plan it cannot draw) is stroked on whole pieces. Lines sharing the piece still leave its room in their ribbon past the station (bands
+  are laid out over whole pieces). A line that passes through a station placed on a piece (T-4644) has that piece's stroke cut at the station into one stroke per stretch (`ClockLine.stopS`, the stop's metres along the run), so the Traffic view's widths by stretch change there; a train sample on such a piece takes the stroke, and so the stretch, of the part it is on (the return run's too, cut by `stopS[1]`). A line cut to a region (`diagram/cut.ts`) places a stop beside the track by its metres, and its run takes the whole piece the stop is on.
+- **Single-lead crossovers** [T-3161, `leadStrokes` in `map/networkEdges.ts`, from `TrackApi::rail_polylines` kind 1]: close in
+  only, where single track that runs both ways joins one track of double track at a junction, the link the move
+  table gives it to the double's other track is drawn in bare-track grey over the double's two tracks: one diagonal
+  40 m long (half the double where that is shorter) along the double leaving the node on the other side, from the
+  joined track at the node to the other track, faded unless both pieces are built. Not picked, no hover of its own. It shows where the flat-junction
+  badge's crossing is. One-way single track draws none. A line whose trains take it (coming off that single track onto
+  the other track, or going on to it) is drawn along it: that track's end of the line's stroke starts on the joined
+  track and crosses over as the diagonal does (T-4750, `lineLeads` and `leadLane` in `map/network.ts`). Its trains
+  still keep to their side up to the node.
 - **Passing tracks** [T-2233, `passingTracks` in `map/network.ts`, `passingState` in
   `map/renderer.ts`]: from zoom 14, a station with passing tracks on double track has an outer
   track either side in bare-track grey, along the platform and bowing back onto the running track
@@ -175,7 +209,12 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
   track (about 36 px at zoom 15 against 11.25 for others); clicks, the selection outline and the
   rest take the same width. Not picked, no hover of their own.
 - **Close in, trains keep to their side** [T-319, T-3297]: each line's run 0 is drawn on the track on the
-  game's running side of its direction (the right, or the left where trains keep left) and run 1 on the other. Under a line's two tracks is a band as wide as the pair or its traffic
+  game's running side of its direction (the right, or the left where trains keep left) and run 1 on the other; on a
+  piece drawn track by track (three or more tracks, or a double running ways of its own), on the track it runs on
+  (T-4034, T-4038, above). On a double drawn as one stroke, a line's row on one of its tracks is drawn
+  on that track (folded onto the ribbon's middle until the tracks part), and a line over both tracks of a double is one
+  stroke on the middle of the two, ways of their own included, unless a station's platforms push them apart or one is
+  still planned (track-rules E19, T-6004). Under a line's two tracks is a band as wide as the pair or its traffic
   width, whichever is wider, in the line colour mixed 60% towards the casing, over one casing
   band (Anita, 2026-10-19: the tracks over the traffic width). Bare track is two grey tracks as
   much thinner than 2.4 m as it is thinner than a line; blueprint track is two blueprint tracks,
@@ -185,9 +224,9 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
   station, two-way single track splits into two tracks as double track's are [T-3212,
   `singleSplitEnds` in `map/terminalBays.ts`]: two along the platform (half of it each side of a
   through station, all of a dead end's), easing back to one over 60 m past each end, carried on
-  through plain nodes; tram stops split too, their trams meeting there (T-3540, T-3563). It shows only once double track's two tracks part (from 4 m at 7 px), opening out of single track's width; further
-  out the track and its lines keep single track's width through the station (`F_SPLIT`; Anita,
-  2026-11-11: no thickening before the tracks show). Trains of opposite directions meet there (the capacity's passing points),
+  through plain nodes; tram stops split too, their trams meeting there (T-3540, T-3563). Its two tracks are drawn at their true places at every zoom, as a double's are (`F_SPLIT`; T-6143 replaces Anita's
+  2026-11-11 "no thickening before the tracks show" with her 12-11 rule that a track never moves with zoom), so far out
+  it is a track's width plus 4 m, which is under a pixel. Trains of opposite directions meet there (the capacity's passing points),
   and stand on the two tracks; the station has a platform each side, as on double track (T-3564). A split
   that reaches double track within its 60 m stays two tracks to it, and double track meeting
   single at such a station does not narrow; one that reaches a junction first eases over what
@@ -212,7 +251,7 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
   with the Settings checkbox "Lines side by side" on (on by default, T-2346, a stored choice from before settings version 12
   dropped once since the old default was stored with the rest; `display.lineBands`,
   set on `renderer.lineBands` in main.ts, redrawn at once). In the Line view: on an edge with two or more lines each line is a band 80% of a line's width in its
-  colour less 1 px (`BAND_GAP_PX`, T-2126: the casing's colour, white in the light theme and dark in
+  colour less 15% of its slot, at most 1 px (`bandGapPx`, T-2126, T-6164: the casing's colour, white in the light theme and dark in
   the dark one, shows between bands at every zoom), its sides and round caps smoothed on a sharp
   ramp (1.6 x the distance to the edge, minus 0.5 px) so the gap keeps its width at every angle and
   a gap falling between two pixel columns still leaves them 70% casing, and the caps no fatter than
@@ -221,9 +260,15 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
   segment's normal, so line and track strokes keep no segment under 8 plane m (`MIN_SEG_M` in
   network.ts, T-2258) unless it is all of its edge: a point closer than that to the last one kept
   is dropped, the edge's last point moving the segment before it.
-  Order on each edge, left to right: of two lines, the one turning more to the left where they
-  part, looking ahead in the lower-numbered line's direction, else looking back, else the lower
-  number on the left of that line's travel; an edge's order is by how many of the others each line
+  Order on each edge, left to right: of two lines on different tracks of a piece of three or more, the one on the
+  track further left (T-4034; its band's metres to the ribbon's middle are then taken from that track, and its trains
+  move from their track onto the band as it comes on zoomed out, in the Traffic view too); else of two lines, the one turning more to the left where they
+  part, a piece where they run on different tracks counting as their parting (the one on the track further left of the
+  way looked, T-3967, so lines meet a four-track piece already in their tracks' order), looking ahead in the lower-numbered line's way out, else looking back, else the lower
+  number on the left of that line's way out. A line's way out (T-6117) is its trains' way on their run out; where they
+  come back the way they went (the return run, or the stem back from a loop or balloon terminal, not the loop's far
+  half) it is their way turned, so a pair keeps one order along a stretch whichever of a line's runs or tracks is on it,
+  however its pieces are numbered. An edge's order is by how many of the others each line
   is left of, which is the pairwise order wherever that is one. So bands cross only at a node where
   the two routes part or meet, or where three or more lines' partings go around in a circle (some
   pair has to cross). **Tracks side by side** (corridors, T-1799 stage 3, T-1848; `map/corridors.ts`)
@@ -232,61 +277,80 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
   within 20 m (`CORRIDOR_M`; a four-track trunk is two double tracks 8 m apart, T-1305;
   player-built double tracks beside each other count too), out to 30 m once within 20 m along the
   way (`HOLD`), and not the next stretch of its own track where the two meet at a node; each
-  record is mirrored, so both tracks see each other at the same places. The ribbon at a place is
-  every track linked there, track to track (a line in it once), unless it is over 70 m across (a
-  throat or yard, `SPAN_M`) or over 32 tracks, when each track is left as it is. Its tracks' order
+  record is mirrored, so both tracks see each other at the same places. Then, once per pair of tracks
+  for every reader of the ribbons (T-6079, `steadyBeside`): two tracks beside each other for under
+  200 m (`CORRIDOR_MIN_M`, counted along both, each followed through any joint onto the piece carrying it
+  on, so a pair running on past a junction stays) are not beside at all (a touch at a junction, a branch
+  grazing the track beside its trunk); and where a pair parts for at most 2 km along a
+  track (through joints with exactly two lined pieces) and every place of the gap is within 50 m of
+  the other track's pieces (`HOLD_RUN_M`, `HOLD_M`: a neighbour splaying round a platform, or tracks
+  20-50 m apart for a while), the gap's places see the nearest of those pieces, mirrored onto it. The
+  schematic reads the records unsteadied. The tracks linked at a place, track to track (a line in it once), hold
+  together as a ribbon only where their lines would not fit on their own tracks (T-6147, Anita 12-11: "lines sitting
+  20 m off their tracks is fine and desired as long as there are other lines that are drawn in the way that prevent
+  the line from sitting on their tracks"; `fitGroups` in `map/lineBands.ts`): each track's lines take a band pitch
+  each at zoom 15 (`FIT_UNITS`, the pitch where a line stops growing on screen, 12.4 m at New York), a ribbon of n lines n
+  pitches wide round the mean of its lines' tracks, and two ribbons that would overlap are one, so across a gap
+  wide enough for them (a held gap too) lines go back to their own tracks. A ribbon over 70 m across (a throat or yard,
+  `SPAN_M`) or a place with over 32 tracks leaves each track as it is. In dev builds and on 8800 only (T-6163,
+  `PACK_LINES` in `map/lineBands.ts`, off in a published build until Anita says): a walk splits into ribbons at 70 m across.
+  Within each ribbon, lines keep their network order and move only as far from their tracks as needed to leave one
+  band pitch between neighbours at the zoom and line width in view (T-6238). The stored bends cover the full
+  line width slider range from 0.5 to 2. A lone line narrows gradually from the pitch where
+  the full widths touch to the pitch where the bands meet. Each line's knots hold its position as a function of
+  pitch, with a bend at each merge, so strokes, trains, chevrons and picks follow the same moves without a new walk
+  on zoom. Traffic keeps the reference fit because its widths follow ridership. With the pack on, a pair once
+  beside stays beside where its tracks part (T-6181, `steadyBeside`'s reach): along either track through plain joints
+  while each place is beside the other track (not past its end) within 70 m and 25 degrees, up to 2 km, so a walk opens
+  up as its tracks part. Its tracks' order
   is decided once for the whole network, pair by pair (T-2058, so two lines never swap sides where
   their tracks do not): of two tracks, by their lowest numbered lines, the one whose track is on the
   left over all the places the two are beside each other (offsets summed along the way, in the lower
-  numbered line's travel), and where that averages under 6 m (`COINCIDE_M`: single tracks, or the real
-  New York save's lines each on its own edge) the lower number on the left of its own travel; a pair
+  numbered line's way out), and where that averages under 6 m (`COINCIDE_M`: single tracks, or the real
+  New York save's lines each on its own edge) the lower number on the left of its own way out; a pair
   never beside each other directly takes its order on the ground there; the ribbon's order is by how
-  many of the others each track is left of; each edge's own lines in its order. The ribbon is centred on its tracks' middle at that
-  place at every zoom: a band's shift is its slot in line widths plus the metres from its track to
-  the ribbon's middle, which the shaders draw at the zoom in view (T-2132; `a_band_m`, trains and
-  picking alike). **Along each line** the ribbon it is in changes only where the lines
-  beside it change for at least 200 m (`CORRIDOR_MIN_M`, a platform's length: a neighbour splaying
-  round a platform or touching at a junction is smoothed over), unless a line on the line's own
-  edge would go missing from the ribbon (lines on one edge are always side by side); and a ribbon
-  left and rejoined with the same lines is held across a gap of up to 2 km while the line's track
-  stays within 50 m of a track of each other line in it (`HOLD_RUN_M`, `HOLD_M`; T-2132, so two
-  pairs of tracks 20-50 m apart do not close up and spread again zoomed out; `?perfOff=bandsHold`). **Every change
-  of a band's shift is a long S-curve** (T-2058, Anita: lines "never like suddenly turn or translate
-  if they don't suddenly turn in the actual track"): a smoothstep 250 m long for ribbons of up to two
-  lines and 50 m more per line beyond, at most 800 m (`SMOOTH_M`, `SMOOTH_PER_LINE_M`,
-  `SMOOTH_MAX_M`), every line of the two ribbons there taking the same length so a ribbon moves as
-  one; changes closer than that are added together into one curve (each knot a mix of the pieces
-  around it, the Traffic view's widths mixed by the same weights). Where it sits: a change at a node
-  between ribbons of different sizes starts at the node on the side with fewer lines, counted on the
-  line's own edges first and then in the ribbons (lines part leaving side by side and close up as
-  they curve out, merge the other way; T-1799 stage 4), except that where the ribbon on that side
-  lasts less than the curve's length (a loop track beside a trunk) and the line's own edges keep
-  their lines, it ends at the node on the side with more, so the line is on its own track all along
-  the short stretch (T-2060); a ribbon change along the way where the line's track comes beside
-  tracks it joins at a node within half a curve's length (or leaves one edge just before) is placed
-  as at that node, so the merging lines are in their places where the tracks meet (T-2059); any
-  other change is centred on it. Each line works this out on its own track, where the same change
-  can be at a node on one track and along the way on the one beside, so the changes of one ribbon
-  (by its lines) within 100 m of each other then take one placement (T-2140, `ALIGN_M`; Shinjuku's
-  Traffic view bulged where they did not): that of the line where a line joins its track, else
-  where its change is at a node, else the lowest numbered, its curve's middle at the nearest point
-  of each other line's track (within 80 m, `ALIGN_NEAR_M`), else as far from that line's own change
-  into or out of the ribbon (`?perfOff=bandsAlign`). A line alone keeps its full
-  width; a line's band is drawn by knots (`BandProfile`, `bandPoints` cutting the line's segments
-  at each); `?perfOff=bandsSmooth` gives T-1848's eases (80 m along the track, 30 m at a node) and
-  per-ribbon order, `?perfOff=bandsOrder` the S-curves with per-ribbon order, `?perfOff=bandsPlace`
-  T-2058's placement without those two exceptions. Zoomed out the bands fold into one stroke as a line narrows from
+  many of the others each track's lowest numbered line is left of (T-6148: tracks sharing a lowest numbered line count
+  once, a track's next piece near a joint or a line out on one track and back on another, and sit in their order on the
+  ground), so the order changes only where a track joins or leaves; each edge's own lines in its order. The ribbon is centred on one middle per
+  place at every zoom (T-6147): the mean of its lines' tracks (a line on two of its tracks: their mean), every track's
+  place read from the walk that set the ribbon there (`DepPool`, `RibbonRead.place`), so every line of the ribbon
+  reads the same middle; a band's shift is its slot in line widths plus the metres from its track to that middle,
+  which the shaders draw at the zoom in view (T-2132). Within a walk the middle follows the tracks every 25 m.
+  When a line joins or leaves, including at a 70 m split, the middle moves on the same S-curve as the slot.
+  The published fit still moves its middle over a separate window of up to 250 m. **Along each line** (T-6077, `map/ribbonSlots.ts`) the slots side by side at a place
+  are the lines whose strokes are drawn there, on that track or one beside it, one slot per line (a line drawn both
+  ways, or on both tracks of a double, takes one), in the ribbon's order; nothing per run chooses a line's place. A
+  ribbon of one line is a line alone, which keeps its full width; a line alone on its track narrows to a band only
+  where its track is beside others' (T-6066). A line's strokes joined end to end (at a node, or at one place on a
+  piece) make chains (a circle line's chain has no ends: it eases across every joint alike); where three or more of its stroke ends meet (a split, as at Bastioni) each starts from its slot
+  in the widest ribbon there (ties: the longer piece, then the lower piece number), turned to its own way off the
+  node, so every branch starts where the line is. **A change of walk eases over a long S-curve** (T-2058,
+  Anita: lines "never like suddenly turn or translate if they don't suddenly turn in the actual track"): a
+  smoothstep 250 m long for ribbons of up to two lines and 50 m more per line beyond, at most 800 m (`SMOOTH_M`,
+  `SMOOTH_PER_LINE_M`, `SMOOTH_MAX_M`), on the side with fewer lines (into the chain from a split; centred where
+  both sides have as many), measured along the chain, so a throat's short pieces get no step of their own. It is
+  cut short only where the track itself turns 15 degrees from its heading at the change (taken over its first
+  20 m), and never under 30 m (`BAND_RAMP_M`): on straight track the full curve, on a tram loop it ends inside the
+  first turn. Changes closer than that are added together into one curve (each knot a mix of the ribbons around
+  it; `sweepKnots` in `map/ribbonSlots.ts`). The eases stay in order along the chain (one that would cross the next is
+  cut to their common stretch; a stretch-only step at a stop, where the line's slot does not change, takes no part in
+  cutting a real ease and fits between the ordered eases), so a line never moves outside the slots on either side, and
+  on a narrower stretch shorter than its eases (a short passing loop) the line keeps its place. A line's band is drawn by knots (`BandProfile`, one per stroke,
+  `bandPoints` cutting the stroke at each). Zoomed out the bands fold into one stroke as a line narrows from
   1.75 to 1.25 px (`BAND_FOLD_PX`, about zoom 10 to 9.5), and close in they close up onto the
   centre line as double track grows to its two tracks (from about zoom 16.5), where the lines are
-  drawn over each other on the real tracks again. In the **Traffic view** (stage 2) the same ribbons,
-  order and knots, each band as wide as its own line's riders (`trafficBands` in `map/lineBands.ts`,
-  from `buildLayers`, with each knot's ribbon from `NetworkBuffers.corridor`), so a trunk is the sum
-  of its lines (segments between knots that differ are `F_EASE`). A station's box
+  drawn over each other on the real tracks again. In the **Traffic view** (stage 2) the same ribbons and knots,
+  each slot as wide as its line's riders on that stretch (between two of its stations, T-6060; a line drawn on two
+  stretches at one place takes the wider), so a trunk is the sum of its lines and a line's width changes only at
+  its stations (`trafficBands` in `map/trafficBands.ts`, from `buildLayers`; the ribbons and each line's knots in
+  `NetworkBuffers.corridor`, each segment's ends placed among its line's knots as the Line view places them,
+  `Strokes.knot`; segments between knots that differ are `F_EASE`). A station's box
   or dot stays as wide as for one line (T-1821); through the box (T-236) the bands take the Line
   view's slots, narrowed to fit; a ribbon of many tracks runs past a box on one of them as it is (a
   box holds only the middle bands). A click or hover takes the band under the pointer, else the nearest within the slop; trains
-  run on their line's band (`sampleBand`, or the Traffic view's; `tripAt`'s `bandM`). `CORRIDORS` in
-  `map/lineBands.ts` turns tracks side by side off (only lines on one edge then). Not yet: the
+  run on the band of the stroke they are on, in either view and either way along it (`sampleOnStroke` in
+  `map/bandConstants.ts`, read into `sampleBand` or the Traffic view's; `tripAt`'s `bandM`). `CORRIDORS` in
+  `map/bandConstants.ts` turns tracks side by side off (only lines on one edge then). Not yet: the
   Elevation and Speed views are drawn as below; `?perfOff=bands` turns the bands off whatever Settings says.
 - **Lines sharing track drawn over each other** [T-190, T-533] where they are not side by side
   (the setting off, zoomed out, close in, the other views): one order for all lines: a line with no trains (fleet
@@ -296,7 +360,7 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
 
 ### Track display
 
-- **Track display** [T-105, T-703; on the map under the demand buttons], five choices, remembered per browser:
+- **Track display** [T-105, T-703, T-6069; on the map under the demand buttons], six choices, remembered per browser:
   - **Line** (the default [T-1101]; a stored Traffic from before settings version 10 is dropped
     once, T-1244): uniform width in the line colours.
   - **Traffic**: line colours, width by riders over the day shown
@@ -350,12 +414,14 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
     stops by distance), the hover's chip likewise.
   - **Profit** [T-2420, T-2440, design notes/T-2411.md; hover "Show track profit colors"]: built track coloured by
     how much of its costs its fares cover on the day shown (fares over costs, a ratio, not their difference),
-    worked out only while the view is on (`game/stretchMoney.ts`). A stretch is the track between two stations,
-    junctions or track ends. Each running rail line's money goes onto the edges of its path: its fares, per-km
+    worked out only while the view is on (`game/stretchMoney.ts`). A stretch is the track between two stations
+    (a station inside a piece too [T-6169], which cuts the piece there), junctions or track ends. Each running
+    rail line's money goes onto its path, each amount spread evenly by length over its span: its fares, per-km
     and base alike, by the paid passenger-km on each stretch between its stops, both directions (the line's form
-    of spreading each trip's fare over the km it rides); its running trains' cost a day by length; its share of
-    each edge's upkeep (by trains a day, as the line's upkeep share is split) and of each station's, half to the
-    stretch on each side. Summed over the lines on each edge, a line's edges come to its fares that day and its
+    of spreading each trip's fare over the km it rides); its running trains' cost a day by length between its
+    first and last stop; its share of each edge's upkeep (by trains a day, as the line's upkeep share is split)
+    over the whole edge, and of each station's, half to the stretch on each side. A stretch takes each amount by
+    its share of the amount's span. Summed over the lines on each edge, a line's edges come to its fares that day and its
     upkeep share exactly (`checks/t2411-profit-map.mjs`). Track no running line uses has its own upkeep, so it
     reads 0. Construction and trains bought are left out, as in the Cities tab. A running bus or ferry line
     [T-2452] has no track: each stretch between its stops is coloured by its own money by the same rule (fares
@@ -367,11 +433,30 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
     colour blindness still reads it. Plain track is drawn where there are no figures: blueprint, and any stretch
     a running line is on that demand has no figures for yet (`lineFiguresIn`: the game loading, a new line not
     yet solved). No key (as T-1499): the hover gives the numbers.
-  In Elevation, Speed and Profit the width is uniform and trains keep their line colours. Bus and ferry
+  - **Direction** [T-6069, T-6137; hover "Show track direction colors"]: the track itself is drawn at line width with no
+    line strokes, coloured by each track's local heading blended smoothly along curves (per-vertex tangents interpolated
+    across each segment, as in Level view): red east, purple north, blue west, yellow south (`dirEast` #d64545/#ec6b6b,
+    `dirNorth` #8e44c6/#b583e8, `dirWest` #3f7fd4/#6aa2ea, `dirSouth` #d9a520/#edc54c in `game/shadeTable.ts`), and grey
+    (`dirBoth` #b6b6b6/#d6d6d6) on two-way track. Between two headings the colour turns the short way round the hue
+    wheel (HSV, T-6152), so southwest is green rather than the grey a straight blue-yellow mix gives.
+    Automatic tracks (R55) are drawn paler (mixed 33.75% toward the casing colour, T-6152) than player-set tracks. The
+    strokes, chevrons and hover arrow all take this colour from `map/directionColour.ts`. Every track
+    shows its own colour at every zoom: zoomed out, while a double's two tracks touch and are drawn as one stroke
+    (until about zoom 15.1 in New York), that stroke is split lengthwise, each half its own track's colour (Anita 12-11:
+    "red beside blue. itll read as purple but thats okay"). Every track also gets contrasting chevrons (darker in light
+    theme, lighter in dark theme; outward `< >` on two-way track), from zoom 13 on single track and once parallel tracks
+    are drawn apart (4 m on screen wider than one track) on double and wider track. The track hover colours its
+    direction arrow as the map draws that track (grey for two-way, pale while automatic), adds whether the direction is automatic or set manually
+    (omitted on 2+ track zoomed out where tracks share one stroke), and with the Select tool or no tool lists the
+    direction clicks (`map/directionClicks.ts`, `game/blueprintPick.ts` `directTracks` [T-6135]): right-click flips a
+    one-way track, shift-click makes it two-way, either click on a two-way track sets the way its one-way neighbours
+    agree on (R65), and shift-right-click restores automatic direction (each acting out to the junctions with the same
+    confirmations as the track picture; shift-click there no longer adds to the pick).
+  In Elevation, Speed, Profit and Direction the width is uniform and trains keep their line colours. Bus and ferry
   lines [T-2452] are drawn in every display but Elevation, keeping their own width, casing and dashes; in
   Speed and Profit only their colour is the display's, the plain track grey (#77746f) where a running line
-  has no figure (no vehicles, the game loading) and on a ferry's landing strokes; a planned one keeps its
-  blueprint look.
+  has no figure (no vehicles, the game loading) and on a ferry's landing strokes; in Direction they take that plain
+  track grey; a planned one keeps its blueprint look.
 
 ### Blueprint track, line colours and marks
 
@@ -386,7 +471,11 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
   middle (#383e46) between lighter grey rails (#6c747e) in the dark one, and a station at 30%
   instead of 60%; a planned line's colour and the Elevation and Speed colours are mixed 80%
   towards white (towards #383e46 in the dark theme) in place of 45%. **Picked** with the Select
-  tool, blueprint or built, and the track inspector's piece: a selected station's look along the
+  tool, blueprint or built (T-5735, T-5748: not plain selecting's pick, the selected track, which has no mark: exactly
+  the picked track is drawn selected with its lines, `selEdges`, a narrowed pick lighting only its own track
+  (the stroke shader keeps a point picked where it is nearer the picked track than the rest of its piece,
+  renderer `setPickShapes`), and everything else muted as for a selected line, blueprint rails and every station not
+  selected too, mixed 50% towards the casing): a selected station's look along the
   track, a 2 px map-ink outline 3 px out from the track (or its lines, whichever is wider) with the
   casing's colour between, drawn under the track; it reads apart from a selected line's wider
   stroke [T-1679]. Picked stations get the stations' selection outline. All rails are drawn before any middle, as the casing is, so curves and joints join
@@ -415,25 +504,21 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
   (built):
   - A **flat crossing** (an X) and a **flat junction** (a fork, a node with three or more track ends
     and no station, not a flyover, where two moves through it can cross at its level by the rule of
-    track-and-service.md 6.2: T-3103, `capacity::junction_crosses`, so no badge where every move merges or diverges; on built track also none until two moves lines run cross there, or, for a crossing, until a line is on each of its edges: T-3745, `capacity::conflict_nodes`, `edges_in_use`; blueprint marks and the drawing preview always show) in a round badge with a thin ring. On blueprint track and in the
-    drawing tool's preview (the crossings and junctions the new track would make, from the track
-    model) the badge is big: radius 7 px at zoom 9, 11 at 12, 15 at 15. On built track it is small
+    track-and-service.md 6.2: T-3103, `capacity::junction_crosses`, so no badge where every move merges or diverges; on placed track shown only when active running rail lines actually use both crossing or merging tracks so the junction restricts capacity: T-5204, `capacity::line_active_rail`, `conflict_nodes`, `edges_in_use`, `track_in_use`; unused, blueprint-only, and single-line flat crossings and junctions are hidden once placed, while the drawing tool's preview shows the crossings and junctions the new track would make: T-5245) in a round badge with a thin ring. In the drawing tool's preview the badge is big: radius 7 px at zoom 9, 11 at 12, 15 at 15. On built track it is small
     and quiet from zoom 11, at 85% opacity: 7.5 px at zoom 14, following the square root of the
     map's scale as the ridership circles do (halved two zoom levels out), held between 4.5 and 9.5
     px (`quietBadgeRadius`, T-1772). Its ring and glyph are in the
-    Elevation colour of the level the meeting is on [T-673]. A junction is built once three of its ends are, a crossing
-    once both tracks are. A crossing the model refuses (on a ramp, the tracks less than a level
+    Elevation colour of the level the meeting is on [T-673]. A crossing the model refuses (on a ramp, the tracks less than a level
     apart; [track-and-service.md](track-and-service.md) "The graph") is a red X, hover "Tracks cross
     on a ramp less than a level apart" [T-2226]. Where tram track crosses rail, the X's tram stroke stops short
     either side of the rail's, and where two tram tracks cross both stop short of the centre (hover "Trams yield
-    here"), on built track and in the drawing tool's preview alike (`Network::crossing_trams`) [T-3062, T-3535].
-  - **One-way track no train can use** [T-3164, `Network::node_unusable`]: at a node with no station
-    and two or more track ends, one-way single track pointing in with no move on, or pointing out
-    with no move into it, gets a red badge with two arrows, pointing at each other or apart, sized
+    here") (`Network::crossing_trams`) [T-3062, T-3535].
+  - **One-way track no train can use** [T-3164, T-6081, T-6141, `Network::node_unusable`]: at a node with no station
+    and two or more track ends, a one-way single or a track end paired across the node (T-6081) that
+    no move (including reversing via a stub turn) uses at all gets a red badge with two arrows, pointing at each other or apart, sized
     as the junction badge (big on blueprint, a node counting as built once all its ends are). Hover
     "Unusable converging one-way track" or "Unusable diverging one-way track"; where a node has both,
-    converging. Bare ends (a stub being drawn) and stations (a line may end there) get none. Not
-    hidden by the "Flat junctions and crossings" setting.
+    converging. Bare ends (a stub being drawn) and stations (a line may end there) get none.
   - A **ramp** (a trapezoid, its narrow end a quarter of its wide end, so it does not read as a
     one-way arrow, T-3189) for every change of level along track, 0 to +3, 0 to -3, 1 to 2, -1 to -2
     and the rest. One mark per ramp (a stretch where the height keeps rising or keeps falling), at its
@@ -442,8 +527,8 @@ has no hover of its own; the track tool's tag names the class and its factor [T-
     from zoom 11 at 3.5 px radius, 5 at 13, 7 at 15. A ramp that crosses the ground (-1 to +1) gets
     one mark on each side. The hover says "Ramp up to +2" or "Ramp down to -2" (the level the colour
     shows), then "Blueprint" on blueprint track.
-  The fill is the casing's. The Settings checkbox "Flat junctions and crossings" (on by default,
-  saved with the display settings) hides the crossings and junctions and their hover; ramps
+  The fill is the casing's. The Settings checkbox "Track issues" (on by default,
+  saved with the display settings) controls flat crossings and junctions, converging and diverging one-way track, track gaps and their hovers. Ramps
   and refused crossings stay [T-673].
 
 ## Bus lines
@@ -523,37 +608,57 @@ number) and shows n as its symbol.
 - **Platforms, from zoom 14** [T-204, T-254, T-239, T-553]: a band along its track as long as the
   platform, following the track's centre line sampled at 13 points (`platformShape`,
   `PLATFORM_POINTS`; straight on past an edge that stops short), flat-ended, centred on the station
-  node, or at a dead end running from the node along the track. Its width is fixed on the ground
+  node, or at a dead end running from the node along the track. A station inside a piece of 3 tracks or more (or whose
+  tracks as drawn are shifted, eased or pushed apart by station spread), and its ghost, lie over the tracks it has platforms on (would
+  have, for the ghost), drawing one separate box per contiguous run of covered tracks so uncovered middle tracks stay
+  bare (e.g. tracks 1-2 and 4-5 on a 5-track piece leave track 3 visible, keeping one station label, dot, and click
+  target; T-5063): each box spans its run's drawn track offsets from `station_slot_offs` plus 4 m past an outer side's track centre, or at most half
+  the gap to an adjacent uncovered track so bare tracks stay clear of the box edge (`SPAN_RIM_M`, `spanForRun`, T-5191;
+  `station_slots`, `platformSpans`, `anchorSpans`, `ST_SPAN`, T-4857), and platform faces sit beside each track wherever the piece is drawn track by track (`drawnEach`). Such a box is never narrower than the normal box
+  below, so side-by-side and pushed-apart stations keep the normal width (T-5438), except a box with a track of its piece
+  right beside it that has no platform there (`hemmed`, `ST_HEMMED`): that one keeps its true width, with no tram
+  share and on screen never narrower than the rim plus 1 px (T-4874; `boxHalfPx` and its shader twin). The normal
+  box's width is fixed on the ground
   like its length from zoom 15 (`BOX_WIDTH_ZOOM`): 1.125 times a plain line and its rim
   there (11.25 px, about 24 m at New York's latitude; `BOX_NARROW`, T-652), so its shape never changes with zoom and it is
   never shorter than it is wide. Further out, to zoom 14, it keeps that 11.25 px on screen (white 7.25 px
   across) while its length keeps shrinking with the ground, about 40-55 px at zoom 14. The same
   width in every mode: a wide traffic line or a ribbon of lines side by side can be wider than its
-  stations (T-1821). A tram stop's box, and the bulge of its one platform, are 0.7 of that width
-  (`TRAM_BOX`, T-3540; Anita: 30% narrower). Everything that draws or
+  stations (T-1821). A tram stop's box is 0.7 of that width, and a one-platform tram stop's box (below) 0.7 of its
+  rims (`TRAM_BOX`, T-3540; Anita: 30% narrower). Everything that draws or
   tests a platform (box, crowd fill, track stencil, picking, placement ghost, selection
   outline, the cut-out in the bubbles) uses that one line (`polyFrame` in the shaders,
   `stationShape`, `stationPath`). Blueprint stations are drawn as blueprint track is (T-2930): a light blue
   fill (#a9cdf3) in a dark blue rim (#2f62b3), so they read as blueprint beside white built ones.
 - **Overlapping platforms are one shape** [T-217]: every dark shape first, then every white inside
   its rim, so one outline runs around the whole (a blueprint's rim and fill are its blue).
+- **Tapering wedge platforms** [T-3979]: two anchors of one station on diverging tracks whose inner faces
+  face each other across a 6–80 m gap (at most 45°) fuse into one tapering box with end-cap rims, a faint
+  grey tapered island surface between the inner tracks, and polygon picking across the interior.
 - **Inside the white** [T-236], over the crowd fill: the track and line strokes run through the
-  box (drawn where a stencil marks the white, no wider than 30% of it, without casing). No platform
-  edges are drawn [T-1121].
+  box (drawn where a stencil marks the white, no wider than 30% of it, without casing). Zoomed in (from zoom 14.5), faint grey platform strips show each station's side or island layout [T-5092], with chevrons along any edge set to boarding only (pointing toward its track) or disembarking only (pointing away) [T-4998].
 - **A platform each side, close in** [T-658c]: on a double-track station, or one where single track splits (T-3212, T-3564; flag 16 in the
-  station buffer), as the two tracks part ("Lines and track") each direction's riders stand on their own
-  platform, from the outer edge of its track out to the rim [T-1121], instead of filling half the box:
+  station buffer), each direction's riders stand on their own platform, from the outer edge of its track (2 m off
+  the middle plus half a track, at every zoom, T-6143) out to the rim [T-1121], instead of filling half the box:
   the + side is the right of the platform axis, so with trains keeping right those travelling along the
   axis stand there, and with trains keeping left those travelling against it (T-3297). At a station with passing tracks the platform is an island between
   the running track and the outer track (where trains on both stop, T-2248), so its riders stand
   from the running track's outer edge to the outer track's inner edge [T-2249, `u_pass_in`]; from
   zoom 14 to where the tracks part, from the middle to the outer track.
-- **One platform on single track** [T-3540, `map/stationSide.ts`; Anita, 2026-11-17]: a station whose
-  track is single both ways and does not split round a passing loop (a one-track stop, one-way single track,
-  single track joining one track of a double), rail or tram, is drawn as a one way station on double
-  track is (T-3332): a thin bar centred on its track (`ST_ONE_MID`) with the bulge on one side, filled as
-  its fuller side (`ST_SINGLE`), and a waiting room on that side joined to the bar. A passing station keeps
-  a platform each side (T-3564, Anita: "drawing can go back for this case"). The side is the outside: (1) followed through plain nodes up to 3 km, where the track
+- **One-platform stations** [T-5891, Anita 2026-12-08: "every one platform station to look the same"]: a station
+  whose platforms are all on one track (`ClockNode.slots`), with edges laid on at most one side of it and its track not
+  splitting round a passing loop there, is one box over that track (`oneBox`, `ST_ONE`): any number of tracks, a one
+  way station on double track (T-3332), a stop on single track (T-3540), rail or tram. The box reaches 4 m past
+  the track on the side away from its platform (`SPAN_RIM_M`) and 6.8 m on the platform's side (`ONE_FACE_RIM_M`,
+  Anita: "70% thicker"), each at most half the gap to a track beside it (`spanForRun`), both 0.7 of that on a tram stop.
+  It is hemmed (its true width, no floor). A bulge sits on the platform's side over the middle half of the platform
+  (`ONE_BULGE_K`), a quarter of the box's true width deep (`ONE_BULGE_SHARE`, Anita: "its width can be like 25% the
+  width of the station box"); box and bulge are fixed on the ground, so their shape never changes with zoom. Its riders,
+  both ways' on single track, fill the whole box as its fuller side; its one grey platform strip runs from its track
+  to the rim on the platform's side; its waiting room is sized by the box. The station tool's ghost for one new
+  platform alone is the same box. A passing station keeps a platform each side (T-3564, Anita: "drawing can go back
+  for this case"). The platform's side is its laid face (`station_faces`, the outer side of its track by default on 2+
+  tracks); a single-track stop with no laid face takes the outside (`map/stationSide.ts`; Anita, 2026-11-17): (1) followed through plain nodes up to 3 km, where the track
   leaves one track of a double (its join), the side that track is on, so the two legs of a split double
   face away from each other; (2) else on one-way track the side trains keep to; (3) else south-east of
   the track (east of north-south track, south of east-west), south-west where trains keep left (the
@@ -572,7 +677,8 @@ number) and shows n as its symbol.
   complex view every member, bridge and connector is drawn selected. A click on a station picks it
   even over bubbles [T-1515].
 
-**Station complexes** [T-146, T-1859, `game/complexes.ts`]: stations whose platforms come within
+**Station complexes** [T-146, T-1859, `game/complexes.ts`; the same rule in the track model,
+`sim/src/track/complexes.rs`, gives demand's, T-3962]: stations whose platforms come within
 50 m, centre line to centre line, are linked: the drawn box's line (along the track, curved, from
 the node at a dead end; `workers/platformLines.ts`) or the straight segment of the platform's length
 through the node along the track heading (the older rule, kept so no complex splits). Stations whose
@@ -635,56 +741,50 @@ works out in the clock worker, the inside's geometry `game/buildingLayout.ts`; t
   Width 3 px at zoom 10, 5.25 at 11, 6 at 12, 9 at 15 (linear between, held outside; true width only from
   about zoom 19), shared by pills and cars so the switch never shrinks a train. A pill is never
   shorter than 11, 17.6 and 26.4 px at those zooms and bends with its track along the circle
-  through its ends and middle. Each car is turned along the chord between its ends and bends along its own
+  through its ends and middle; it faces along the chord between its train's real ends, never the longer drawn pill's,
+  so zoomed out it is not turned across a turn back's reversal just ahead of or behind it (T-6088). Each car is turned along the chord between its ends and bends along its own
   circle the same way, so the consist snakes round curves (a tram's street corner too) and stays on the route
   at terminals (notes/T-047.md, T-4075). One instanced draw for all trains, positions from keyframes on the
   GPU, less each train's lag (below). A line's run is sampled every 50 m, and where its track strays more than
-  0.25 m from the straight between two samples the clock worker adds points between them (the interval cut
-  in 2-32 equal parts, `run_bends`), so trains, trams and buses are drawn on their track or road (T-4075). A click on any car selects the train; one drawn
+  0.25 m from the straight between two samples the simulation adds points between them (the interval cut
+  in 2-32 equal parts, `run_samples`), so trains, trams and buses are drawn on their track or road (T-4075). A click on any car selects the train; one drawn
   over a station selects the train.
-- **On its own track** [T-658b]: as double track parts into two (about zoom 17, "Lines and
-  track"), a train moves from the centre line to the right-hand track of its direction of travel
-  (2 m out once apart) and narrows from its pill width to its true 3 m, so two trains passing go
-  by side by side without touching. Where double track narrows to single, or a station's split joins again, the train drifts back
-  to the centre over the taper (`sampleLane`, one value a 50 m sample). A train turning back
-  stands on its arrival track and steps across to the other as its next trip starts. Clicks
-  find it where it is drawn (`laneShiftM`). A train's two ends are each shifted by the lane and
+- **On its own track** [T-6201]. Each sample and bend point gives the train's rail position. On paired tracks
+  it gives the middle and signed distance to the rail instead, so a mirrored return can use the same row
+  with the opposite sign. At a reversal on the same rail the path stays on that rail. Only a single track
+  drawn split at a station gets its separation from the map. As the lanes part, trains narrow to their true width.
+  A train turning back leaves from the platform where it stood. A train held where it
+  reverses (a shunt past the last stop, whose timetable jumps across the turn) is drawn at its stand after the turn,
+  every frame: a trip time within 1/32 s of a phase's start is in that phase (`PHASE_EPS_S`, T-6088). Clicks
+  find it where it is drawn. Each car end takes the track position and
   band there, and it faces along the line between them, so a train easing sideways with its band
   (lines side by side) or onto its own track turns with it (T-2182).
-- **On the outer track at a passing station** [T-2233]: from zoom 14 a train of a line that stops
-  at a station with passing tracks (not at its run's ends) moves out to the outer track on its right
-  as it comes through the lead, stands there, and comes back over the far lead, following
-  the drawn track (`samplePass`: per 50 m sample, metres past the nearest such platform's end).
-  Trains of lines running through stay on the running track, and so do those of a faster line
-  stopping there beside a slower one [T-2248, `innerStops`]: of two lines that stop at the station
-  and share the track through it, the one stopping at fewer of the stations on the stretch they run
-  together stops on the running track, so an express calling where a local stands stops beside it.
-  Lines stopping at as many stations share the outer track.
 - **Never through the train ahead** [T-1965, `map/trainGuard.ts`]: each train is drawn from its
   own line's timetable, which can put a faster train inside a slower one on the same track (an
   edge in one direction). Each frame, for trains in or within 150 px of the view on lines that
   share track with another line, a train's front stays 30 m behind the back of the train ahead on
-  its track (their true lengths; zoomed out, lines sharing track are drawn side by side), and a
-  train does not move onto a merge while another is on it. Order on a track never changes from one
-  frame to the next, but at a station with passing tracks [T-2233]: a train standing on its outer
-  track (its back no more than 20% of the lead short of the platform, its front no further than
-  past the lead) and a train of a line on the running track there (running through, or stopping
-  beside it, T-2248) hold neither of each other, at
-  every zoom, so the faster one is drawn passing. Each direction of a line has one phase while the
-  timetable's holds assume each direction's own (track-and-service.md 6.2), so in one direction a
-  drawn express can catch a local between stations; it is then held behind it to the next station
-  where the local stops on passing tracks, and passes there. A train standing on an outer track waits
-  there for a faster train its timetable has pass it first while that one is drawn late [T-3346,
-  `waitForPassing`]: it takes that train's lag, as far as its stand allows, so the two keep their
-  timetable's order and most of the time between them (a local due out 93 s after its express leaves
-  about 72 s after the drawn one, both making the lag up). A held train is drawn late in its own run (`lag` per trip, an attribute on the
+  its track (their true lengths; a platform track another train is on counts as one block, so a
+  follower not already inside waits 30 m short of the platform's near end [T-5801]; zoomed out,
+  lines sharing track are drawn side by side), and a
+  train does not move onto a merge while another is on it. Passing tracks are real track [T-3972],
+  drawn like any other tracks of the piece. A held train is drawn late in its own run (`lag` per trip, an attribute on the
   GPU), so it keeps its stops and speeds and waits outside a station where the train ahead stands;
   once clear it makes the lag up at 0.3 s a game second, drawn up to 30% faster than its timetable.
-  A train still held when its next trip is due takes that trip late by the rest. At most 20 minutes
-  behind (past that it is let through), and a clock jump of over 15 minutes starts every train on
-  its timetable. Clicks, hover tags, the train panel and following a selected train use the drawn
+  Once clear, a train that reaches a stand its own timetable has (a hold at a merge, which the timetable
+  charges to it already) leaves it when the timetable says, the stand cut by the lag [T-2199]: else the
+  trains queued behind one standing out a merge wait each stand a copy of it, and the lag grows down the queue.
+  A train still held when its next trip is due takes that trip late by the rest, and so on down its
+  train's later trips not started yet, so no train is drawn twice. At most 20 minutes behind: a train
+  that would be held later (a timetable that cannot be drawn, such as an express with nowhere to pass
+  its local) is dropped instead of drawn through the train it waits for, at single track too, and so
+  are its train's later trips already due; it comes back on time at its first departure not yet due
+  [T-3264, `LAG_DROPPED`]. A clock jump of over 15 minutes starts every train on its timetable.
+  Between clock jumps, a train still on the same trip stays visible [T-6350]. A hold at departure
+  keeps it drawn at the platform. If a hold would hide it or move it back at least 1 m and more
+  than 0.01 game seconds, it stays at its last drawn position.
+  Clicks, hover tags, the train panel and following a selected train use the drawn
   place. `?perfOff=follow` or `renderer.follow` turns it off.
-- **Places at a line's end** [T-2980, T-2986, `map/terminalBays.ts`]: where a line ends on double
+- **Places at a line's end** [T-2980, T-2986, `map/terminalBays.ts`]: none where the sim says its trains carry on round into the other run (a loop terminal, `runRows.runsOn`, T-4811); where a line ends on double
   track at a dead end with a terminal (T-1281), its trains use both platforms, and so do those at a through
   station with one (track-and-service.md 6.2). Nothing is drawn past a line's last station (T-3053): a
   train stands whole on its platform, its middle at a dead end's platform middle or at a through
@@ -703,25 +803,31 @@ works out in the clock worker, the inside's geometry `game/buildingLayout.ts`; t
   splits [T-3202, T-3212] has two places there, the split's two tracks, the crossover 60 m
   past where they join, and each arriving train takes the place free longest, so the train it meets
   there stands on the other. A train standing at such an end holds no one on its track; one due at a place still
-  taken (its train standing there, or leaving and not yet off the platform, but not one standing
-  for the single track until it is in) stands short of
-  the crossover, 30 m before it, until it is free. One place only (a through platform without a
+  taken (its train standing there, or leaving and not yet off the platform, or another due there
+  ahead of it and already past its own hold point; but not one standing for the single track until it
+  is in) stands short of the crossover, 30 m before it, until it is free, or where its timetable
+  stands it for the place, if that is further on with its front short of the platform (T-3231). One
+  already past that point stays its length and 30 m behind the one ahead, and one behind a train
+  waiting there stays that far behind it. One place only (a through platform without a
   terminal): the train ahead holds it, as above. A line with places at its ends is guarded
   even alone on its track (`TrainGuard.placeLines`, T-2986), so a stand longer than its headway at a
   one-place end holds the next train back instead of drawing two there. Clicks and the train panel use the
   drawn place.
-- **Taking single track in turn** [T-3202, `map/trainGuard.ts`]: at every zoom, trains of
+- **Taking single track in turn** [T-3202, T-3264, `map/trainGuard.ts`]: at every zoom, trains of
   opposite directions on two-way single track (the capacity's single-track stretches between
   passing points, `TrackApi.guard_singles`) take a stretch in turn. Each train's time on it comes
   from its timetable and lag, from leaving the stop before it to coming to rest at the stop after
-  it (stops within 300 m of its ends). One already on it keeps it; the rest go in the order they
-  are due, and one coming the other way stands at its stop until 5 s after the other is in, so on
-  a two-station line with two trains one runs while the other waits, about a run time late. Trains
-  the same way go together (the train ahead holds them). Every train of a line on single track in
-  view is looked at, wherever it is, since the one coming the other way is often far out of the
-  view. Lag is made up and capped as above. At a station on single track a train is drawn on its
-  own track of the split ("Close in, trains keep right"; its lane is the drawn track's, T-3212), so
-  two meeting there stand side by side.
+  it (stops within 300 m of its ends, excluding no-passing one-track stops inside the stretch). One
+  already on it keeps it; the rest go in the order they first became due (waiting trains keep their
+  first arrival time so later trains cannot cut in), and one coming the other way stands at its stop
+  until 5 s after the other is in, so on a two-station line with two trains one runs while the other
+  waits, about a run time late. Trains the same way go together (the train ahead holds them), and a
+  train held for single track absorbs a later timetabled capacity hold once the stretch ahead is
+  free. Every train of a line on single track in view is looked at, wherever it is, since the one
+  coming the other way is often far out of the view. Lag is made up and capped as above (a train
+  dropped past 20 minutes does not reserve the stretch). At a station on single track a train is drawn
+  on its own track of the split ("Close in, trains keep right"; its lane is the drawn track's,
+  T-3212), so two meeting there stand side by side.
   Drawing only: no figure moves. `?perfOff=singleWait` or `renderer.guard.singles` turns the wait off.
 - **Waiting at flat crossings** [T-1966, `map/trainGuard.ts`]: zoomed in to `CONFLICT_ZOOM` (14,
   where trains are drawn as cars at about their true length), trains in or near the view wait for
@@ -749,8 +855,8 @@ works out in the clock worker, the inside's geometry `game/buildingLayout.ts`; t
   ([track-and-service.md](track-and-service.md) 6.6): this train's riders on the stretch it is
   drawn on, empty at its last stop. Past 100% a second band, the dark shade 65% of the way to the
   warning red, fills from the back again, whole at crush (240 a car, 150%), where the train has a
-  red rim 3.9 px wide (the white rim is 1.7 px). A boat is two cars (480 at crush); a bus a third of a car
-  (53 at the rated load, red-rimmed at its crush of 80) [T-2195, T-2919].
+  red rim 3.9 px wide (the white rim is 1.7 px). A boat is two cars (480 at crush); a Standard bus 7/24 of a car
+  (47 at the rated load, red-rimmed at its crush of 70) [T-2195, T-2919, T-5950].
 - **No figures yet** [T-230, T-324]: a running line demand has no riders for (just after an edit
   changed its stops) is drawn striped in the line colour and white, never solid, and its tag says
   "Calculating demand".
@@ -769,7 +875,7 @@ track, "Stations", T-658c; at a passing station the island inside its outer trac
 fills as one. A side fills from the middle outwards by its riders' share of the room
 (`platformRoom`, [track-and-service.md](track-and-service.md) 6.6: 1,250 a side on 150 m), full to
 both ends at that or more. A side is red instead of grey once it is full [T-559]; the red stays inside the box like the grey (T-713). A standing train covers the box's middle; from zoom 16 the sides show beside it. The crowd
-grows between trains at the steady arrival rate, jumps as riders changing from another line's train
+grows between trains at the hour's steady arrival rate, from the account's own crowd when the hour starts [T-5903], jumps as riders changing from another line's train
 reach it [T-554], and while one of its own trains stands there [T-1123] falls evenly over the stand
 to the riders that train will leave behind, as the train's gauge fills alike [T-1785], growing again
 once it has left; worked out on the main thread at most once a
@@ -843,6 +949,17 @@ those who got on, less the load carried on.
   17), shared down by the arrivals sounding in the last second; a second one sounding together gets
   the note only, and none beyond 3; panned by where the station is on screen. At the second speed
   only the note and two pops; none at the third.
+- **Train sounds** [T-1776; `map/trainSound.ts`]: under the same Sound switch, volume slider and
+  audio context, from zoom 14 (`TRAIN_SOUND_ZOOM`, 15% at 14 ramping quadratically to full at 17),
+  for visible rail/tram lines (not buses or ferries). Sampled from `renderer.draw` every 80 ms
+  (160 ms while panning). Soft pass-by (band-passed pink noise with a gentle Doppler sweep and
+  low triangle rail hum, panned slightly along the train's motion) when a moving train (>= 4 m/s)
+  reaches closest approach near the screen centre; soft acceleration (rising sine traction hum,
+  quiet second harmonic and rising band-passed wheel/air swell) when a train pulls away or starts
+  accelerating in view (>= 0.15 m/s^2). Both pick from four slight pitch/level variants, never the
+  same twice in a row, scale pitch (`mult^0.16`, 0.78-1.32) and duration (`mult^-0.4`, 0.48-2.0)
+  with playback speed, taper off above 4x and stop at 16x and above, capped at 3 concurrent sounds
+  within 0.8 s with per-kind gaps (0.35 s / 0.45 s) and per-trip cooldowns (4 s / 3.5 s).
 - Both are on by default and set in Settings (Stations up close).
 - **Building sounds** [T-1282, T-1413, T-1474, T-1532; `map/buildSound.ts`, voices in `map/buildVoices.ts`,
   recordings in `map/samples.ts`]: under the same Sound switch and volume, with no zoom gain. They
@@ -852,9 +969,9 @@ those who got on, less the load carried on.
   sounded. The exception is the construct sound (below), which plays after the worker accepts, via
   `setAfterEdit`, so a construct refused for cash is the knock alone [T-1683]. A train count step the
   cash will not cover is refused before it is sent (`trainShortfall` in `game/money.ts`, the worker's
-  rule: the cars the line's busiest level needs beyond the cars owned, at the car price, against the
+  rule: the cars the line's busiest row needs beyond the cars owned, at the car price, against the
   cash): the knock alone, nothing changes [T-1797]; so is a headway step (or typed headway) at or
-  over the level's shortest headway (`headwayTrains` in `game/world.ts`, from the limits the line's
+  over the row's shortest headway (`rowHeadwayTrains` in `game/world.ts`, from the limits the line's
   panel last read) whose trains the cash will not cover; a shorter headway, a line whose limits are
   unread and a bus line go to the worker, which may then refuse after the pop [T-1800]. One sound per click however many pieces it places (a pasted schedule or a folded train
   count is one sound per click, not per edit). Recordings (`app/public/sounds/`, with
@@ -1020,8 +1137,12 @@ those who got on, less the load carried on.
   from the boarding account for the day shown (the average day 5 weekdays, a Saturday and a Sunday
   over 7), able to pass 100% up to crush's 150% [T-2186], no row until the account answers or where no trips run [T-2007];
   and on track at capacity in the period in force "Track at capacity in the morning peak" (at midday, in the evening
-  peak, in the evening, at night; T-3542) in red [T-819]. Whatever the display [T-473], the tag also carries one row
-  for the level at that point (an up and down arrow, then "+1" on its Level colour) and
+  peak, in the evening, at night; T-3542) in red [T-819], then its trains per hour against the most it takes, its capacity
+  dot's figures ("15/15 trains per hour", T-4794). Whatever the display [T-473], the tag also carries one row
+  for the level at that point (an up and down arrow, then "+1" on its Level colour), led by the track count's icon
+  (T-3727) and an arrow along the one track under the pointer (`trackUnder`, any count), turned as that track lies on
+  screen and pointing the way its trains run, a filled head at each end where they run both ways, on every track
+  (T-4792, her 11-29; it replaced the "One way" row), and
   the speed limit beside it (two right chevrons, then "120 km/h" on its Speed colour) [T-2007], each colour at
   half strength behind dark text, 2 px short at the bottom so rows' colours leave a gap
   (`map/trackTagRows.ts`, `.tag-chip`, T-1495); in the Speed view a first row says what
@@ -1040,7 +1161,9 @@ those who got on, less the load carried on.
   handles above the network keep it hidden, except on a line, station or train, which come before
   the bubbles [T-1515], and inside a station ridership circle [T-1448]; with a build tool it sits above the pointer, clear of
   the tool's own tag below, and leaves out the station ridership circles. A mark on the track names itself
-  ("Flat crossing" or "Flat junction" with the elevation, "Ramp up to +1", "Tunnel portal down to −1",
+  ("Flat crossing" or "Flat junction" with the elevation and, where trains run through it, its trains per hour against
+  the most it takes, "12/30 trains per hour": its capacity dot's figures, at any load, `TrackApi::flat_loads_in`, T-4794;
+  "Ramp up to +1", "Tunnel portal down to −1",
   "Blueprint" on blueprint track), over the track's own tag; a junction without a mark says nothing. The
   stop editor and the trip tool have no track tag. The track tag and the build tools' tags are
   drawn over the bubbles' tags.
@@ -1078,11 +1201,19 @@ those who got on, less the load carried on.
 Clicks reach only what is drawn on top [T-486]: a click never acts on something drawn beneath
 another clickable thing. Picking follows drawing order [`map/pick.ts`, `main.ts` `selectAt`], top
 first: editing handles (a selected stretch's corner squares, which take their own presses, and the
-select tool's squares on blueprint points, which pass over the bubbles, their hover tags and the
+select tool's squares on selected points, which pass over the bubbles, their hover tags and the
 trains beneath, `map/endMarkers.ts`); the selected station (cut out of the bubbles); demand
 discs (commuter bubbles over longer-trip discs); capacity tags (under
 the discs; one that opens nothing selects what is under it); stations, so a station with a train on
-it is picked, not the train [T-1414]; trains (the selected one first), then lines, junctions and track; within a layer the last drawn wins; hidden layers do not
+it is picked, not the train [T-1414]; badges, small and nearly always on other things, so they come before what lies
+under them and before a demand disc too (a flat junction's or one-way mark on a junction picks the junction, a bus stop its
+panel or station; a mark that opens nothing, a crossing or a ramp, passes the click on) [T-6167]; trains (the selected
+one first), then lines, junctions and track; within a layer what is drawn under the pointer
+wins, the last drawn where several are, else the nearest within 7 px (track, drawn thinner than that, always the
+nearest, measured to its drawn tracks once double track is drawn apart) [T-5823]. A click again on the same spot
+(within 6 px) on track already picked, with nothing left to narrow, takes the next track there, blueprint and built
+alike, in Select, Delete and the blueprint box, so track drawn exactly on top of other track can be reached; with lines
+there, past the last track the lines come round again. Hidden layers do not
 intercept. Station names, airport badges, attraction marks (T-263, docs/ui-demand-views.md
 "Attractions") and the stop editor's markers take no clicks: a click on
 one reaches what is under it (a badge sits on its airport's destination bubble; the stop markers' station
@@ -1092,7 +1223,7 @@ Demand discs
 drawn under 8 px in radius are hit within 8 px of their centre [T-566, `MIN_PICK_PX` in
 `map/demandHover.ts`; the hover tag follows the same test], unless a disc drawn above them holds
 the pointer; where those areas overlap the nearest centre wins.
-Clicking the line already selected selects the track under it. Clicking the station already selected selects track lying under its box that does not touch its node (a siding), T-3629. Where several lines are under the
+Clicking the line already selected selects the track under it. In the Line and Traffic views the view decides what the first click on a line picks, the line; All tracks or One track (and Ctrl, ui-building.md) decides only what the track click after it takes [T-5689]. In the other views, asking for one track picks the track at once, not the line [T-5542]. Clicking the station already selected selects track lying under its box that does not touch its node (a siding), T-3629. Where several lines are under the
 pointer (drawn over each other, or side by side [T-1799]) a click selects the nearest, and between
 lines within 2 px of each other the one with more riders per day on that stretch (more trains an
 hour times cars before demand answers); a click with one of them selected selects the next in that
@@ -1109,12 +1240,13 @@ pointer.
 
 ## Zone outlines
 
-[T-131, T-139, T-310, T-800; `map/cityBoundaries.ts`, `map/boundaryGeometry.ts`,
+[T-131, T-139, T-310, T-800, T-984; `map/cityBoundaries.ts`, `map/boundaryGeometry.ts`,
 `map/coarseOutlines.ts`] Each registered pack's footprint (its dissolved county boundary) has a thin
 solid outline (0.7 px, 36% opacity) at regional zooms, fading between zoom 8.5 and 10.5. Every
-zone has one from the start: `packs/outlines.json` (pipeline/zone_outlines.py: all registered
-zones, simplified to 300 m, a coastal zone's with the sea off its coast, zones.md "Sea off the
-coast") is read at startup and drawn at once, and a zone's own
+shown zone has one from the start: `packs/outlines/<realm>.json` (pipeline/zone_outlines.py:
+registered zones split by realm, simplified to 300 m, a coastal zone's with the sea off its coast,
+zones.md "Sea off the coast"; `packs/outlines.json` kept as fallback and for world-map starts or
+Country View) is fetched per shown realm as realms open, and a zone's own
 boundary replaces its coarse outline when it loads for a view between zoom 5 and 10.5. A border two
 zones share is drawn once, as a line of the first zone loaded, so every edge has the same weight
 (`OutlineEdges`; the coarse file keeps shared runs identical in both zones). The focused zone keeps

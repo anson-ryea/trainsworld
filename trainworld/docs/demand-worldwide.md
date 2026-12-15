@@ -58,9 +58,22 @@ of its proxies where it has them. Measured by building Toronto from tier 0 again
   Gaussian; `POP_BOUND`, `POP_BOUND_SIGMA_M`, T-1150), then the people are scaled back to GHS-POP's
   total over the pack; a pixel with no residential volume keeps GHS-POP's figure. Where GHSL's
   units are sound this moves almost nothing (notes/T-1150.md). A country's census by small area is
-  spread by this bounded figure too.
+  spread by this bounded figure too. A cell centred on the sea just off the outline (stilt villages,
+  a shore clipped tighter than GHSL's coast) gives its people and building volumes to the nearest
+  cell centred on land when that one is in the pack and within 1 km (`GATHER_KM`, T-2099).
   Packs built before T-1150 keep the unbounded GHS-POP until their `<id>.tier0_signals.npz` is
   deleted and the pack rebuilt.
+- **Work from home** (T-6307, her 12-12), one worldwide rule: commuters are jobs x (1 - the country's share) at both
+  ends, the share stored once per country in `pipeline/work_from_home.json` and read by `work_from_home.share(cfg)`
+  for the build and every re-solve alike. Order: a local figure in the config (`wfh`: each US row's ACS 2019-23 over
+  its counties, Sao Paulo's OD 2017, Mumbai's B-28; Toronto and Japan per cell) wins; else the country's entry, at most
+  0.20; else 0. An entry is Eurostat LFS lfsa_ehomp, 2025, employed 15-64, as days at home: 0.6 x "usually" + 0.2 x
+  "sometimes" (judgements, T-289), for 34 European countries and Turkey (France 0.115, Germany 0.101, Italy 0.027,
+  Netherlands 0.150, Finland 0.165, Turkey 0.033); Britain from ONS 2022-23 (0.27, capped to 0.20, so England's metros
+  go from 0.27 to 0.20); New Zealand 0.177 (census 2023) and Brazil 0.079 (PNAD 2024). The cap holds the table only: a
+  local figure above it stays. Canada's other rows and Australia have 0 (their 2021 censuses were in lockdown). A pack
+  built before takes the share at its next re-solve (`work_from_home.py`, docs/world-run.md), which leaves its
+  distance shares as they were.
 - **Jobs** are a proxy: population x the World Bank employment rate, spread 30% by GHSL
   non-residential volume weighted by height^2, 50% by OSM job places, 20% by population (T-360,
   the best joint fit on Toronto's census and London's BRES). The height in that weight stops at 40 m (`HEIGHT_CAP_M`,
@@ -69,12 +82,16 @@ of its proxies where it has them. Measured by building Toronto from tier 0 again
   that cell a city's share. OSM industrial, commercial and retail land counts one job
   place per 5,000 m², one area's weight capped at 1 km² (`land_cap_km2`) and spread over a 0.003
   degree (~330 m) grid inside it (`land_spread_deg`), in every build (T-460); a config may set
-  either to 0 or another value. Where the jobs are this proxy alone (T-583), one OSM place takes at
+  either to 0 or another value. Industrial land (`landuse=industrial`) counts at a quarter, and so does
+  the GHSL non-residential volume on it, by the share of each cell it covers (`INDUSTRIAL_JOBS` 0.25,
+  T-3376): refineries, tank farms and ports drawn one polygon per plant overdrew (Jurong Island about
+  102,000 jobs against 26,000 published, about 39,000 with it); the factor applies before the caps,
+  and a pack picks it up once its OSM jobs and signal caches are remade. Where the jobs are this proxy alone (T-583), one OSM place takes at
   most 0.75% of all jobs and one cell at most 500 x the square root of the jobs in thousands
   (`PLACE_JOBS_CAP`, `CELL_JOBS_K`) through the two building parts; the jobs the caps leave over go
   to the population part, and the pack's jobs source says how many. Only packs where OSM and GHSL
   are thin reach them. A country with workplace counts by small area (England's
-  BRES by LSOA) replaces the total and the proxy only spreads each area's count (tier0's `jobs`
+  BRES by LSOA; New Zealand's employees by SA2, with the World Bank's jobs a resident they leave out added by the proxy) replaces the total and the proxy only spreads each area's count (tier0's `jobs`
   hook). Why it may not carry over: an old mid-rise centre with a large commuter shed defeats it
   (London's proxy gives Westminster and the City a third of their BRES jobs, and no blend fixes it
   without wrecking Toronto, whose centre is towers). The total is the residents' rate, so a pack
@@ -87,7 +104,8 @@ of its proxies where it has them. Measured by building Toronto from tier 0 again
   the proxy's core against any published central job count.
 - **Where workers live** is population x one rate (no source by residence), so student and
   retiree areas send too many commuters.
-- **The distance curve without flows**: with no flow table and no distance bands, the city
+- **National reach** takes precedence over local fits and borrowed curves. See "Commutes between zones".
+- **Without a national reach**, a city with no flow table or distance bands
   borrows one curve (`"curve": "borrowed"`, `tier0.borrowed_curve`): of the fitted cities'
   curves (`pipeline/fitted_curves.json`), the one that misplaces the fewest commuters beyond each
   city's own, averaged by country; today d^-1.8 exp(-d/80 km). Held out a country at a time it
@@ -166,10 +184,8 @@ Tier 0 with two INSEE upgrades; notes/T-289.md has the tables.
   well short in Paris's core, if less than in London's.
 - **Population**: the legal population by commune (geo.api.gouv.fr serves the latest), GHSL
   inside each commune. Filosofi's 200 m squares would refine it (T-384).
-- **Curve**: fitted on the same flows, d^-1.3 exp(-d/20 km). The fit is flat near it (tier 0's
-  one-parameter rule within half a point).
-- **Work from home**: one national share, 0.12, from Eurostat's LFS (lfsa_ehomp: 11.1% usually,
-  24.4% sometimes, France 2025), judged at 0.6 and 0.2 of their days. Ile-de-France works at home
+- **Curve**: France's national reach (16 km).
+- **Work from home**: France's national share (tier 0's rule above). Ile-de-France works at home
   more than France as a whole; not modelled.
 - **Schools**: tier 0's OSM sites; the ministry's files with pupils are T-385.
 
@@ -269,6 +285,14 @@ Tier 0 with census tracts and a household travel survey; notes/T-458.md has the 
   straight-line distances, with the bands under 4 km as one (2 km zones cannot split them):
   d^-1.8 exp(-d/19 km), mean 8.5 km as the survey's. Other Brazilian metros have published OD
   surveys (the odbr R package gathers them); IBGE's census has no workplace table by small area.
+- **Jobs of the plan rows** (T-3747; every row but sao): RAIS's active jobs by establishment (MTE, 2025). A
+  firm's jobs sit at its CEP's work addresses in IBGE's CNEFE 2022 (schools, health, farms, other non-dwellings; a CEP
+  with none at its dwellings), else at its CEP prefix's (five digits) in its municipio, else at the municipio's.
+  Public bodies' jobs (natureza 1xxx, empresas publicas, economia mista) and those of firms working at clients' sites
+  (CNAE 78, 8011, 8111, 8121) are spread over their municipio by the proxy, public ones scaled to PNAD Continua's
+  public employees by state (Brasilia's RAIS holds 2.9 times its own). Then jobs by the proxy bring the row up to
+  its people at work, PNAD's rate by state (0.38 Maranhao to 0.54 Santa Catarina) x its people: informal work,
+  own-account work and employers. A row whose formal jobs pass that keeps them.
 - **Everyday rates** (T-509) are Brazil's from the OD 2017 microdata ("Everyday trip rates"
   below): errands 0.106, social 0.057, medical 0.044 outings a resident; the decay lengths are the
   worldwide set (T-637).
@@ -287,11 +311,8 @@ Tier 0 with three national upgrades; notes/T-290.md has the tables.
   (in-commuters plus those working where they live), so civil servants and the self-employed are
   in, unlike the BA's insured employees. Spread by tier 0's blend inside each Gemeinde, so inside
   Berlin the jobs have the proxy's shape.
-- **Curve**: fitted on the same atlas's flows, which publish each Gemeinde's ten largest in- and
-  out-flows and its own workers (IOP), scored on those pairs only: d^-1.4 exp(-d/28 km). Berlin's
-  own internal commuters are one cell, so the fit says little inside Berlin.
-- **Work from home**: 0.10, Eurostat LFS (lfsa_ehomp: 13.0% usually, 11.7% sometimes, Germany
-  2025), judged at 0.6 and 0.2 of their days.
+- **Curve**: Germany's national reach (12 km).
+- **Work from home**: Germany's national share (tier 0's rule above).
 - **Schools and universities**: tier 0 (schools are per Land in Germany). Berlin holds more than
   its share of Germany's students, so the national tertiary rate likely leaves it short (no
   figure checked).
@@ -313,7 +334,7 @@ Tier 0 with one national upgrade; notes/T-457.md has the sources.
 - **Curve**: length fitted to Statistics Korea's mobile-data mean commute (20.4 km in the capital
   area, read as one way along the route, 15.7 km straight-line): at tier 0's power 1.4 that needs
   a 156 km length, close to a pure power curve.
-- **Work from home**: 0 (telework is uncommon; no figure checked).
+- **Work from home**: South Korea has no entry (telework is uncommon; no figure checked), so 0.
 - **Universities**: Wikidata has student counts for few sites; the national tertiary rate scales
   the total, so only the spread by site area is weak.
 
@@ -349,6 +370,7 @@ notes/T-420.md has the tables.
   the census's unit); in Hokkaido, subprefectures (N03's 振興局 names, `japan.SUBPREFECTURES`), and
   a single municipality where the flows say it belongs (Otaru with Sapporo). N03 draws every pier and rock apart; parts under about 0.02 km² are dropped
   from the outline, and land of no municipality only where it touches one (Tokyo Bay's landfill).
+  Tokyo holds its Izu Islands, and of Ogasawara only the Bonin Islands (`japan.BONIN`, T-4405).
   The 38 non-city zones (T-420 stage 3) also leave out the Russian-administered southern Kurils
   and uninhabited parts under 5 km² more than 50 km from other land. Wards redrawn since the 2020
   census (Hamamatsu, 2024) are read as their whole city on both sides (`japan.CITY_OF_WARD`).
@@ -359,24 +381,25 @@ notes/T-420.md has the tables.
   inside each mesh by tier 0's proxy and scaled per municipality to the 2020 census's employed
   people by place of work (the economic census counts dispatched and multiple jobholders and no
   farms).
-- **Curve**: fitted on the census's municipality flows with the pack's own margins; only the steep
-  end keeps the census's share working in their own municipality: d^-2.2 exp(-d/80 km).
-  Keihanshin's and Chukyo's flows fit it as well as any other (T-431), so it is Japan's metro
-  curve. The regional metros fit a little flatter and shorter, each its own (T-432): Fukuoka
-  d^-2.0 exp(-d/32), Sendai d^-1.8 exp(-d/50), Hiroshima d^-1.9 exp(-d/32); Sapporo ties Tokyo's
-  curve and keeps it. Each non-city zone fits its own over a fixed grid (power 1.2-2.4, length
-  16-160 km; `japan_zones.fit`) on its at-home-corrected margins: most fit flatter and shorter
-  still (d^-1.4 exp(-d/16) the commonest).
+- **Curve**: one for every Japanese pack, d^-1.0 exp(-d/10 km) with no flat near end
+  (`borders.json commute_reach_km`, T-5548 B, Anita 2026-12-09), set against MLIT's travel survey by
+  straight-line distance band: the census fits below sent 1.78x the survey's commutes at 2-5 km
+  and 0.72x at 10-20 km (notes/T-5548.md H, J). Before it, each pack's own fit on the census's
+  municipality flows with its own margins: Tokyo d^-2.2 exp(-d/80 km), which Keihanshin, Chukyo
+  and Sapporo shared (T-431); Fukuoka d^-2.0 exp(-d/32), Sendai d^-1.8 exp(-d/50), Hiroshima
+  d^-1.9 exp(-d/32) (T-432); each non-city zone over a grid (power 1.2-2.4, length 16-160 km),
+  most d^-1.4 exp(-d/16) (its `curve_fit` in pipeline/japan_zones.json).
 - **Work from home**, per cell: the census's share working at home in the cell's municipality of
   work (table 4; 0.5% in Chiyoda, 21% in Suginami: shopkeepers and farmers work at home in the
   suburbs, office workers do not, T-465), then MLIT's 2024 telework survey share of the region's
   employed, judged at 2 days in 5, on the rest: Greater Tokyo 0.15 (37.5%), Keihanshin 0.098
   (Kinki's 24.4%), Chukyo 0.078 (19.6%), every other pack 0.067 (16.8% outside the three).
-- **Commutes between packs**: Japan's 45 packs are one joint commute gravity (docs/zones.md 4), each
-  pair across packs on the home pack's curve, cut at 150 km, times 0.4, so the commuters between
-  packs match the 2020 census's between the same prefectures less telework. Prefecture lines
-  inside a pack take no factor, as the curves were fitted. Why it may not carry over: a symmetric
-  crow-flies gravity misses one-way pulls (Shiga into Kyoto and Osaka) and mountain ranges.
+- **Commutes between packs**: Japan's packs are one joint commute gravity (docs/zones.md 4), each
+  pair across packs on the home pack's curve, cut at 150 km, with no cut at the lines between packs
+  (`commute_reach_km` JP 10 km, T-5548). With the curve above the solve sends
+  1.72x the 2020 census's commuters between packs (less telework; notes/T-5548.md J), shipped so.
+  Prefecture lines inside a pack take no factor. Why it may not carry over: a
+  symmetric crow-flies gravity misses one-way pulls (Shiga into Kyoto and Osaka) and mountain ranges.
 - **Schools**: KSJ P29 points (no pupil counts); each 500 m mesh's children 0-14 x 0.9 go to the
   nearest elementary, junior high, compulsory or secondary school. Universities stay tier 0 (where
   no campus has a Wikidata count, as in Fukuoka, the national total is split by campus area).
@@ -416,21 +439,21 @@ notes/T-420.md has the tables.
 
 - **Distance curve shape.** Work gravity uses a curve d^-a exp(-d/L) carried in each pack: in the
   US d^-0.8 exp(-d/30 km) (T-198, from T-185), one value for the nine US packs, fitted on LODES
-  (notes/T-198.md); elsewhere a curve fitted on the country's flows or distance bands, or borrowed
-  ("Tier 0" above). The flat US near end reflects that people living among many jobs still take
+  (notes/T-198.md). Elsewhere, use the national reach where listed, otherwise a fitted or borrowed curve
+  ("Tier 0" above). London uses the UK's 12 km reach. The US curve reflects that people living among many jobs still take
   jobs about as far down the list of nearest ones as anyone else (two-earner households, matching
   by skill). Why it may not carry over: centre-heavy cities fit steeper curves (Toronto d^-1.2
-  exp(-d/20 km), London d^-1.85 exp(-d/30 km), T-360), and sprawling car cities (Los Angeles,
+  exp(-d/20 km)), and sprawling car cities (Los Angeles,
   Houston) may need both parameters longer; informal-job cities have no workplace register to fit
   to. Check: one commuting-flow table per new country, fit the two parameters, compare with
   T-185's relative measures (local job ratio, nearest-job rank), not absolute density.
-- **The curve flat inside 2 km** (T-1091, Anita 2026-10-23). Every curve but the US one was fitted
+- **The curve flat inside 2 km** (T-1091). The older city and zone curves were fitted
   on units coarser than the 2 km squares (boroughs, municipalities, communes, distance bands with
   everything under 4 km in one), so nothing fitted its near end; extended inward from there, the
   steep ones kept two to three times the census's walking commutes in the home square (London
   18.5% walking against the census's 9.4%, Tokyo 23.9% against 7.5%). So a job in the home square
-  weighs as one in the next square: f(d) = f(max(d, 2 km)), one rule for every non-US pack
-  (`kernel::flat_near_km`). The US curve, fitted on LODES block pairs, matches short commutes
+  weighs as one in the next square, f(d) = f(max(d, 2 km)), except on national reach curves
+  and the US curve. The US curve, fitted on LODES block pairs, matches short commutes
   already (3.2% in the home square against LODES's 3.5%) and keeps its near end. Why it may not
   carry over: where the units are small enough to see the near end (Japan's municipalities, the
   Mumbai and Sao Paulo surveys' bands), the flows want more short commutes than the flat end gives
@@ -438,10 +461,19 @@ notes/T-420.md has the tables.
   Toronto); the gap between those flows and the census's walking is the short-trip modes the game
   lacks (bikes, buses: T-634). Check, for a country with fine flows: its own-unit share with and
   without the flat end.
+- **No trips under 500 m** (T-5980, Anita 2026-12-09). Commutes and outings shorter than 500 m
+  straight line are left out of demand, after the balancing, so no farther pair gains them; for a
+  commute, the share of its zone pair's even spread under 500 m (about a sixth of the home
+  square's own commutes). Mostly walked trips, so the rail share rises a little (Tokyo about 22.7%
+  to 23.6%, notes/T-5548.md section I). Why it may not carry over: travel surveys differ on
+  counting short walks (some drop trips under a few hundred metres or a few minutes, some count
+  every one), so a survey's mode shares may already hold or leave out what this cuts. Check: a
+  survey's share of trips under 0.5 km, and whether its mode shares include them.
 - **Border factor.** Cross-state US commutes are multiplied by 0.23 (Washington 0.45), fitted to
   LODES; outside the US the policy is national borders only, weaker inside Schengen (T-181). It
   does not stop NJ to NYC commuting (Hudson to Manhattan stays near the real figure); it removes
-  the excess the plain gravity produced. Anita is unsure state lines matter much in practice.
+  the excess the plain gravity produced. Anita is unsure state lines matter much in practice; the factor goes when
+  the US is re-solved with no cut (her 12-12, notes/no-cut-plan.md).
   Neither the distance curve, water or toll crossings nor a factor between metros explains the
   gap, so in the US the effect is the state line itself, inside metros too (T-171, T-185, T-198).
   Check: for each new country, whether its regional
@@ -477,6 +509,21 @@ notes/T-420.md has the tables.
   hour trip as worth little, which may undersell a fast intercity line there; the power 3 is
   Anita's choice for play, set against her two ceiling tests, not fitted to any survey. Check: a
   country's rail share by trip length against its travel survey, short and long trips apart.
+- **The long-trip power** (T-5573, docs/regional.md "Mode choice"). Longer trips (visits, business,
+  leisure between places) split among rail, the car and the plane by the ratio curve written for
+  any number of modes, steeper: each weighs 1 / (perceived cost)^8 and takes its weight over the
+  sum; the stored plane-or-car split of a place pair likewise (`LONG_POWER`, sim
+  intercity.rs; app marketRule.ts). It replaced T-495's damped logit there. Power 8 was Anita's
+  pick (2026-12-07) from powers 3 to 10 measured on the real places (notes/T-5573-stage1.md): on
+  ten published corridors its gap in log-odds of rail of rail + air is 0.92 (the logit's 0.86,
+  power 10 0.84, powers 3-6 1.07-1.39), it gives her slow line (60 km/h, New York - Philadelphia)
+  about 5% between the stations' areas, and the plane 8% of New York - Washington (5% published;
+  power 3 gives 26%). No fade: a mode 4 times dearer keeps a sliver, unlike the city curve. Rail's
+  share by train speed and distance: notes/T-5573.md. Why it may not carry over: one power for all
+  lengths and countries, set on a lone line per corridor; no power lifts a 120 km/h line between
+  New York and Philadelphia past about 40% between the stations' areas (access, wait and fare hold
+  it there). Check: the same corridors on the real network, and a country's long-trip survey by
+  distance.
 - **Islands no road reaches** (T-2214, docs/demand-mode.md 4.3 "Between two land parts"). Between
   two land parts of a pack (T-2213: land joined only by a drivable OSM way, from the pack's water
   mask and OSM roads, the same for every country) there is no car and no walk; the player's network
@@ -502,7 +549,7 @@ notes/T-420.md has the tables.
   across against its ferry's riders.
 - **Cost damping** (T-495, docs/demand-mode.md 4.3). The logit's 0.10 a perceived minute falls as
   sqrt(60 / T) past T = 60, T the car's perceived minutes (even where no car can go), for walking's
-  share and the regional market (rail against the car is the ratio curve's). The form and power follow UK WebTAG's cost damping and long-distance mode choice studies;
+  share (rail against the car is the ratio curve's, longer trips the long-trip power's). The form and power follow UK WebTAG's cost damping and long-distance mode choice studies;
   set on European and US rail-air shares, not fitted. Why it may not carry over: the car's minutes
   are the US car's (speed, fuel, occupancy), so where long drives are slower (India, Lagos) a
   trip's scale falls further than its distance warrants; tastes for long trips (luggage, families
@@ -590,7 +637,7 @@ notes/T-420.md has the tables.
   one exists.
 - **Driving to school** (T-3624, Anita 2026-11-18: "about twice", one factor and nothing else). A
   school trip's car counts twice in mode choice, everything a driver pays (the drive, ownership,
-  parking at both ends) times `everyday::SCHOOL_CAR_MUL` 2: pupils don't drive, a parent drives them
+  parking at both ends) times `purpose::SCHOOL_ROW.car_mul` 2: pupils don't drive, a parent drives them
   and makes the trip too. It is read wherever the car is weighed for a school trip: the everyday
   layer's choice against rail and walking, its share walking with no rail, the trip explorer, and
   the outings across zone lines (`intercity/pass.rs`; their walking share with no rail is made by
@@ -750,8 +797,11 @@ notes/T-420.md has the tables.
   rider's stop, riders turn up at random; three quarters take whichever gets them there first
   and a quarter the first train that comes (unless it is sure to arrive after the others would),
   each line's wait uniform over its headway and independent of the others'; lines on one track and
-  stops with nowhere to pass are one evenly spaced service where their riders get off alike (T-4050:
-  two lines every 10 minutes wait 2.5 minutes, not 3.3; docs/demand-kernel.md 4). One rule for every
+  stops with nowhere to pass are one service where their riders get off alike, waiting by the real
+  gaps between their departures (T-4050, Anita 2026-11-27, T-4514: two lines every 10 minutes wait
+  2.5 minutes evenly spaced, not 3.3, and 3.4 two and eight minutes apart), and a dearer one there, by a fare or
+  crowding, loses its riders by degrees (T-4250: of two every 10 minutes, one 5 minutes dearer keeps
+  a quarter, 7.5 none; docs/demand-kernel.md 4). One rule for every
   place. Why it may not carry over: elsewhere real timetables also space lines that share only a
   platform or meet at a junction, and where riders check a live departure board or an app they
   know the next train, which this rule assumes they act on. Check: the split between an express and a local on
@@ -784,7 +834,7 @@ notes/T-420.md has the tables.
 - **Riders left behind** (T-188, docs/demand-kernel.md step 7). A boarding's cost includes the
   average extra wait for full trains, worked out per period with the boarding account's rule:
   arrivals peaking mid-period at the US busiest-hour factors, trains taking riders up to crush
-  (240 a 20 m car, 150% of its rated 160, T-2186; a bus a third of a car, 80, T-2919), the extra wait in plain minutes like any wait (T-585) and
+  (240 a 20 m car, 150% of its rated 160, T-2186; a Standard bus 7/24 of a car, 70, T-2919, T-5950), the extra wait in plain minutes like any wait (T-585) and
   capped at 60 minutes. Riders left behind wait at their station: nobody changes onto a line
   back towards the stop they came from (T-575, T-4064), so nobody rides a full line the other way to
   board upstream (Anita, T-575; a line passing a station twice may be changed onto there towards
@@ -827,7 +877,7 @@ notes/T-420.md has the tables.
   England (NTS) 0.554 / 0.291, France (EMP 2019) 0.497 / 0.375, Germany (MiD 2017) 0.518 / 0.365,
   Japan (Tokyo PT 2018) 0.273 / 0.122 / 0.037, Korea (KTDB 2016) 0.189 / 0.110, Brazil (Sao
   Paulo OD 2017) 0.106 / 0.057 / 0.044; elsewhere (Canada, China, India, Nigeria) the median,
-  0.497 / 0.291 / 0.044. The distance scales are one worldwide set (T-637, `everyday::DECAY`;
+  0.497 / 0.291 / 0.044. The distance scales are one worldwide set (T-637, each `purpose.rs` row's `decay_m`;
   a pack's block carries none; the values in demand-sources.md 4.1), set for the share of trips
   under 2 km, not the mean, since surveys agree on that share (about half of everyday trips in New
   York and London alike; notes/T-637.md). Why the rates may not carry over: surveys
@@ -852,8 +902,13 @@ notes/T-420.md has the tables.
 - **Everyday samples** (T-397, T-1874; demand-sources.md 4.1). A cell's everyday trips go to a
   few sampled cells: one per 8 trips, 2 to 16, and a school's or university's homes one per 30,
   2 to 100, each sample's share varied by a seeded factor (uniform 0.5-1.5) and the cell's total
-  kept. A method with no data of its own, so it carries over as it is. Why it may not: a site far
-  bigger than New York's largest campuses still has 100 homes, each standing for a wider area.
+  kept. Each sample is weighed by its own cells' distance at the purpose's decay, over its part's
+  (local, central) mean weight from 8 draws of its own, so each part keeps its total on average
+  and a cell's expected trips to each destination do not depend on its sample count (T-5953,
+  T-5984; not airports or attractions). Draws under 500 m count in that mean and then drop, so
+  the cut loses its share of the total instead of moving it onto longer trips (T-6031). A method with no data of its own, so it carries over as
+  it is. Why it may not: a site far bigger than New York's largest campuses still has 100 homes,
+  each standing for a wider area.
 - **Social destinations** are population, leisure jobs and parks (46 / 46 / 8%, T-196). ATUS 2023
   puts only 23% of US leisure outings at someone else's home against the model's 46% population
   draw (the population draw also stands for neighbourhood leisure LODES misses), worth a look
@@ -910,16 +965,33 @@ notes/T-420.md has the tables.
   part-of-traffic figures), the newest year outside 2020-22 from 2016 on, else the newest. The newer
   of the two wins; one year in both takes the lower (her rule, 2026-11-12: at or a bit under
   published figures, never over). Passengers / 2 are boardings. An airport in the national table is
-  taken even where OurAirports has no scheduled service. Its terminals snap to a cell within 3 km;
+  taken even where OurAirports has no scheduled service. An airport belongs to the zone whose outline covers
+  it, else (T-6245) to the nearest zone of its own country within 1 km, so a few hundred metres of coast drop
+  none and Gibraltar stays out of Spain's zone. Its terminals snap to a cell within 3 km;
   one that places nothing is warned of in the build log. The O&D share (passengers not connecting)
   is the city's config, else `enrich_airports.HUB_OD_SHARE` (1 minus the published transfer share,
   rounded down: Istanbul and Frankfurt 0.5, Munich 0.55, Amsterdam 0.6, Doha 0.25, Dubai 0.5,
-  Singapore 0.7 by judgement), else DB1B for a US airport (Atlanta 0.45), else 1.
+  Singapore 0.7 by judgement), else DB1B for a US airport (Atlanta 0.45), else 1. The national table
+  also holds an operator's or statistics office's newer year where Wikidata's is old (T-4657: Doha,
+  Jeddah, Riyadh, Dammam, Kuala Lumpur, Sydney, 2024).
+- **Airport staff** (T-4657, Anita 2026-11-28). Where jobs are tier 0's proxy (no workplace counts),
+  each airport's land (the points within 3 km of its OurAirports point) is topped up to its staff:
+  a published count in `enrich_airports.AIRPORT_STAFF` (Incheon 94,000, Hong Kong 60,000), else 800
+  a million passengers both ways (published counts run 500-1,300). The jobs come from the rest of the
+  pack, so its total stays; an airport the proxy already gives more keeps them. Staff are ordinary
+  commuters. Packs with workplace counts (LODES, BRES, INSEE, the Pendleratlas, DENUE, Japan's census
+  mesh, Shanghai's census) have them already and are left alone. It is in tier 0's jobs step, so a pack gets
+  it when it is built again (a world run's row, a hand pack's `build_city.py`); the light pass does
+  not reach it.
 - **Airport trips across zone lines** (T-2896 item 5, Anita 2026-11-11). The pack keeps its share
   of each airport's outings (GHSL people x exp(-d / 20 km) inside its boundary); the rest, the
   people outside it, go to the neighbouring packs through `cross_everyday` (docs/zones.md 4a), so
   Wuhan's airport in the Huangpi zone takes its passengers from Wuhan. Unbuilt land and sea keep
-  their share out (never handed to the built packs).
+  their share out (never handed to the built packs). People in another country (Natural Earth's
+  outlines) count at the border factor the draw gives them (`borders.json`; T-3501), so the pack
+  keeps what its neighbours cannot take: Hong Kong's people in Shenzhen weigh 0.05, and Hong Kong
+  keeps 73% of its airport's outings instead of 42%. A pack whose header has no country takes the
+  registry's in the draw (lon, par, sao, tor were read as US).
 - **Big airports reach farther** (T-3502, issue 6; everyday.rs `air_far`). An airport's O&D
   passengers a year over 10M, kept between 1 and 3, multiply its 20 km decay and its 80 km reach,
   the reach at most 150 km and faded over its last 40 km (today's 40-80 km at 10M and under): 20M
@@ -972,7 +1044,10 @@ notes/T-420.md has the tables.
   jobs otherwise drew a city's social outings as if they were restaurants). A lake, hill or island that Wikidata also tags a tourist attraction counts (West Lake;
   in practice China's AAAAA class); a presidential palace or headquarters counts only with a figure.
   Waterfalls, caves, hot springs, opera houses, Ferris wheels and casinos (also hotels) count too
-  (T-2666), and an attraction takes the nearest cell within 2 km. Of 13,304 places, 1,295 carry a
+  (T-2666), and an attraction takes the nearest cell within 2 km. Where Wikidata lists none, about 18,500
+  OSM places (named `tourism` and `historic` sights within 2 km of a pack cell, 4,000 views a year for each language
+  named, residents' pool only; docs/demand-sources.md 4.1, T-2667) are added, so 19% of built people (from 50%) live
+  in a pack with no attraction. Of 13,304 Wikidata places, 1,295 carry a
   figure (the US 275, Italy 193, France 156, China 21, Japan 25, Nigeria none); against them the
   budget is within 3x for 75%, within 2x for 54%. Why it may not
   carry over: the country factors rest on few figures (China 18, Korea 7), and another country
@@ -994,7 +1069,8 @@ notes/T-420.md has the tables.
   and errands 1.39 and 1.05, social and leisure 1.54 and 1.67, school 0.11 and 0.06, university
   0.30 and 0.14, medical 0.30 and 0.18, trips of 50 miles or more 1.69 and 1.48) and TSA
   checkpoint counts (airport 0.92 and 1.11); each day's timing is the weekday's shifted by NHTS's
-  day/weekday ratio per period. A holiday runs as a Sunday. England's NTS 0504b gives nearly the
+  day/weekday ratio per period. The longer trips also lean towards touristy places (T-5958, below),
+  so they are not one rate for every pair. A holiday runs as a Sunday. England's NTS 0504b gives nearly the
   same for the weekend as a whole, so the shape holds at least for rich car-owning countries. Why
   it may not carry over: the weekend is not Saturday and Sunday everywhere, so each country's legal
   weekend days decide which days run on these rates, its day of rest on Sunday's (T-262,
@@ -1032,11 +1108,20 @@ notes/T-420.md has the tables.
   their own countryside has its home trips short), and one strength everywhere overstates a
   Thanksgiving next to a Spring Festival. Check: a census table of birthplace against residence
   by province or state, where a country's flows look wrong in play.
-- **Superholiday trips to touristy places** (T-1374, docs/demand-market.md "A superholiday's
-  lean"): going out, a zone pair's longer trips lean further towards the zone with more attraction
-  visits a year per resident (none below 3, fully from 30; up to 1.5 times on top of the places'
-  lean, 90/10 at most), coming back the other way. From attractions.json (Wikidata, every
-  country), no tourism table. Why it may not carry over: attractions.json shares a budget by
+- **Weekend, holiday and superholiday trips to touristy places** (T-1374, T-5958,
+  docs/demand-market.md "A superholiday's lean"). A zone's touristiness is its attraction visits a
+  year per resident (none below 3, fully from 30). On a Saturday, a Sunday, a public holiday and a
+  superholiday's days away, a zone pair's longer trips are times 1 + 0.5 x (touristiness of one end
+  + of the other), so up to 1.5 times for one fully touristy end and 2 times for two; the average
+  day takes the weekend's share of that (up to about 1.19 times for one end). A game choice in the
+  longer trips' purpose row (`day_tour`), the same strength as the going-out lean's. A city's and
+  the market's day totals keep the plain weekend rate, so on a weekend they read a few % under
+  what the lines carry. On a superholiday's going-out day a zone pair's longer trips lean further
+  towards the more touristy zone (up to 1.5 times on top of the places' lean, 90/10 at most),
+  coming back the other way; a weekday's and the going-out and coming-back days' trips have no
+  weekend tilt. From attractions.json (Wikidata, every country) and, in Japan, the resort towns'
+  table (T-6048, docs/regional.md "Resort towns"). Why it may not
+  carry over: attractions.json shares a budget by
   Wikipedia page views, so a place few read about reads as untouristy (mainland China, where
   Wikipedia is blocked, reads low); beaches, ski resorts and most lakes are not attractions there
   at all. Check: a country's top destinations by its tourism statistics against the zones that
@@ -1088,6 +1173,12 @@ notes/T-420.md has the tables.
   the size of a station building's saving. Why it may not carry over: a kerbside change between two
   bus stops can be quicker than a station's, with no stairs or gates. Check: none needed; it is the
   player's to buy away.
+- **Bus stop connections** (T-4083, Anita 2026-11-24: free, no upkeep). A bus stop the player connected to a
+  station or another bus stop (a kept stop's connections, up to 1 km) is in that station's complex in the
+  snapshot (`clockDemand.joinConnected`): riders change on foot between them at any distance, the walk plus
+  `CONNECTION_MIN`. Such a place is never folded into a run of merged bus stops (`busmerge::unmerge_connected`),
+  whose walks reach only 150 m. A kept stop joining two stations makes them one complex for demand, not for the
+  app's complexes, as station links through a third station do.
 - **Changes inside a station building** (T-2220, Anita's yes, 2026-11-03: "changes inside it a
   little faster"; T-2276, 2026-11-03: "reduce to 1 minute instead of 2. also it should count as a
   waiting room"). At a station the player has drawn a building round, a change's fixed 2 perceived
@@ -1098,6 +1189,18 @@ notes/T-420.md has the tables.
   change in however big their roof (Shinjuku, Chatelet, Penn Station's levels), where signage,
   stairs and crowds, not the roof, decide the time. Check: published interchange times inside a few
   big single-roof stations (Berlin Hbf, Tokyo, Grand Central) against the rule's.
+- **Island platform changes** (T-3978, T-5166, Anita's 2026-12-02 rule: 0 additional change minutes
+  for island transfers while keeping physical walking distance across or along the platform). A
+  change between two tracks sharing an island platform (adjacent tracks with facing platform edges
+  on one piece or side-by-side pieces, or a tapering wedge island; `TrackApi::demand_islands`,
+  `Network::rn_island`) adds 0 fixed perceived minutes instead of 2, both inside and outside a
+  station building; the physical walk between platform centres still counts (`platform_walk_to`).
+  Side platforms stay 2 minutes (1 inside a station building). Snapshot stations whose route nodes
+  share an island id merge into one demand station even past 100 m (`api::merge_stations`), so long
+  overhanging islands still change at one station with the real lengthwise walk. In the search the
+  expected saving over a station's pooled departures is subtracted by frequency (`platform_adj`),
+  and the trip explorer shows each route's own. Flat judgement figure; reads nothing local. Check:
+  none needed beyond the kernel test and ceiling tests unchanged.
 - **Station upgrades in demand** (T-1281, Anita's yes, 2026-10-25). A park and ride takes 10
   perceived minutes off a ride's fixed 15 to or from that station; a waiting room counts the
   half-headway wait there at 0.8 of its minutes, in route choice as in mode choice. Both are flat
@@ -1188,17 +1291,23 @@ notes/T-420.md has the tables.
   market whose normalisers run over the world field: the NHTS ground curve (0.107 departures,
   onset 25-50 km, max(d, 25)^-2.37, fading out over 300-700 km) and a long-haul tail (0.00473, from
   300-700 km, d^-0.70, toward dense places), both scaled by GDP per head^0.7, a poorer destination damped by its income over
-  the origin's, a border factor 0.26 x origin income^1.5, except 0.5 between two countries of the
-  open-border area (the EU 27, Norway, Iceland, Switzerland, Liechtenstein and the UK; T-809).
+  the origin's, a border factor `max(floor, 0.26 x origin income^1.5)` where `floor` comes from
+  `pipeline/longhaul.json` (`border_floors` per country pair if set, else `open_area_border` = 0.5
+  between two countries of `open_area`: the EU 27, Norway, Iceland, Switzerland, Liechtenstein and the UK;
+  T-809), and 0 across a border closed to crossings (those whose commute factor in `pipeline/borders.json`
+  is 0, including Finland-Russia; T-4634).
   From the world rebuild after 2026-11-11 (T-3240, regional.md 5.1 "The long-trip pull"), a
   destination's attraction is also times its pull, exp(0.6 x its Natural Earth rank above what its
   people predict, at most 3), faded in over 300-700 km (the tail's window), 0.25 for trips from abroad,
   China's at 0.6 of 0.6, within Poland also exp(0.2 x the same) at every distance (its big-city pairs
   under 300 km, T-3254), none for residents of the US, Japan, the UK, Korea, Russia and Turkey: a local
-  factor (Anita, 2026-11-11), fitted at or under published figures, the lower where sources disagree
+  factor (Anita, 2026-11-11), today fitted at or under published figures, the lower where sources disagree
   (Anita, 2026-11-12: Madrid - Barcelona, Berlin - Munich, Paris - Lyon, Milan - Rome, Beijing - Shanghai
   and the national 300 km+ rates of France, Spain, Italy, Germany; T-3254), FR24's airport pairs for the
-  border's. Fitted on NHTS 2017, US, UK, Japanese and Indian residents' trips abroad and flights pairs
+  border's. The refit (T-5960, its world pass pending) reads published counts as floors for long trips: gamma
+  on the all-mode fast-rail pairs the pull reaches (400 km and more today; Madrid - Valencia at 302 km is a
+  reported floor), the open area's floor as a soft minimum over its cross-border pairs
+  (regional.md 5.1). Fitted on NHTS 2017, US, UK, Japanese and Indian residents' trips abroad and flights pairs
   (notes/T-376.md); the area's 0.5 checked on London - Paris, Paris - Brussels and Amsterdam -
   Brussels (notes/T-809.md). Why it may not carry over: one factor for the whole area, island or
   land pair alike, so the land pairs come out low; every other border, open or not (Mercosur, ASEAN, the US-Canada line), keeps the one
@@ -1227,10 +1336,10 @@ notes/T-420.md has the tables.
   end. Where Kontur and a pack's census differ (the Northeast's near pairs rose 2-7% on the switch
   from the zones' own normaliser) the pack's near pairs move by the gap.
 - **A zone's stations** (T-1506, T-1511, docs/regional.md 5.2 and 5.3). Each zone end keeps its 8
-  best-weighted stations, then up to 10 with a slot each for track none of those is on, and its
-  rides take the 6 cheapest lines and then up to 2 more for track those miss, so an inter-city
-  station not linked to a big city's metro is still in the lists of the zones near it and of those
-  that ride to it. Why it may not carry over: a city with
+  best-weighted stations, then up to 10 with a slot each for track none of those is on and for a
+  line longer than any of theirs (T-4567, first), and its rides take the 6 cheapest lines and then up to 2
+  more, the longest line's first (T-3483), then track those miss, so an inter-city station, linked to a big city's metro or not, is still
+  in the lists of the zones near it and of those that ride to it. Why it may not carry over: a city with
   more than two unlinked rail networks near one zone (separate suburban, metro and high-speed
   operators with no shared stations) still loses some. Check: the trip explorer's served share on
   a country's main inter-city pairs, against the share of trips with a station in reach.
@@ -1255,10 +1364,9 @@ notes/T-420.md has the tables.
   T-1430), 750 km/h plus 30 minutes, 60 more with no direct flight, and a fare of $100 + 5 cents a km (T-1521, published average airfares at market rates, one world fare) at each
   income group's minutes a dollar (T-1431, above; a corridor's split between car and plane is
   the mean of its two ways). The fare is one simple rule on purpose (Anita: predictable for the player).
-  Its base was fitted on ten corridors' published rail shares of rail and air (notes/T-1431.md), so
-  it sits as far under real airfares (notes/T-712.md: about $108 in Japan at 766 km, $200 in the US)
-  as the starting rail curve sits under real long-distance rail fares; a player who raises long fares
-  to real levels meets the plane.
+  Its base is published average airfares (T-1521); US routes run dearer (notes/T-712.md: about $108 in
+  Japan at 766 km, $200 in the US). The starting rail curve sits under real long-distance rail fares,
+  so a player who raises long fares to real levels meets the plane.
   Airports from OurAirports (global, public domain), their size and direct routes from FR24 (two
   days in May 2026, offline). Why it may not carry over: fares (the US pays about twice Japan and
   Europe; low-cost India, subsidised routes), airport times (US security is slower than a Japanese
@@ -1291,26 +1399,49 @@ notes/T-420.md has the tables.
   the rule 10.0%). Free flow: dense corridors come out 10-13% fast against traffic. A ferry over open
   water, one simple price everywhere. Check: a fuel price and toll regime per country; a few routed
   drives between its biggest places against OSRM's.
-- **Commutes between zones** (T-276, docs/zones.md 4). One gravity over every zone pack, each
+- **Commutes between zones** (T-276, docs/zones.md 4). Their car, and the outings', is the local car from each
+  end's density (T-4721), so it carries over as the local car does. They walk under the local walk reach (T-4721): where the
+  zones' centres are within 10 km, walking takes its part of the logit with the local walk cost, weight and walk tier, at
+  the centre distance (a local commute walks between six home and six job cells; the walking rule is not applied to
+  them). Why that may not carry over: a straight line over water or a barrier between the zones walks more than it should,
+  as the outings' does. Check: the walking share of the commutes into a zone from across its line, against its census. One gravity over every zone pack, each
   pack's own curve and border factor inside it, region pairs across packs from the pack holding
-  both, else the country's admin-1 default (US 0.23, Japan 0.5), else the pack-line default 0.5
-  (`pack_line_default`; Japan's census fit was 0.4, raised by Anita in T-1163), national borders
-  0.05 (US-Canada, judgement), 0 where a border is closed to crossings (Ukraine with Russia and Belarus,
-  T-2344). A line through one continuous city (10+ km of it with GHS-POP 1 km
-  pixels of 1,500+ people on both sides in one urban centre) eases up to 1 by that centre's people
-  on the smaller side, 50,000 to 200,000 (T-1192, `seamless`, `pipeline/seams.py`; 41 pairs, 38 in
-  China). Why it may not carry over: GHS-POP's 1 km grid and the 1,500 threshold find Chinese
-  cities cut by county lines but no suburb-to-suburb line in Europe or the US (Baltimore -
-  Washington has none); a country whose cities sprawl at lower density gets no lift.
-  Checked, not fitted, against LODES jobs between packs (notes/T-268.md). Why it may not carry over: where
-  commuting crosses national borders freely (Schengen: Basel, Geneva, Luxembourg) 0.05 is far too
-  strong (the long trips' open area, T-809, does not apply to commutes; T-810); a country whose pack lines do not cut commuting as Japan's do would want a lower or
-  higher country value in `admin1_default`. Check: the country's census commuting flows between its zones.
+  both, else 1 for a country listed in `pipeline/borders.json` under `commute_reach_km`, else
+  `admin1_default` (US 0.23), else `pack_line_default` 0.5. Every listed pack takes
+  d^-1 exp(-d/R) without a flat near end when built or jointly solved. R is 16 km for the Netherlands
+  and France, 12 km for Germany and the UK, 9 km for Italy and 10 km for Japan and the other 26 European
+  countries listed. Overseas packs follow their pack country. Existing packs keep their curve until solved.
+  National borders default to 0.05. Open-area land borders take 0.07 except Italy–Slovenia (0.05).
+  Mexico-US takes 0.08 (T-2578), closed borders 0 (Ukraine with Russia and Belarus,
+  T-2344). A line through one continuous city (more than 5 km of it with GHS-POP 1 km
+  pixels of 1,500+ people on both sides in one urban centre, bridging 1-pixel non-urban gaps such as rivers,
+  excluding US and `domestic_taper_off`) eases up to 1 by a 5-10 km length ramp times the smaller-side people ramp,
+  50,000 to 200,000 (T-1192, `seamless`, `pipeline/seams.py`, keeping 10+ km pairs at full length lift).
+  An optional near-line domestic commute taper (`borders.json` `domestic_taper_km`, 0 off by default until fitted;
+  US and `domestic_taper_off` off) smoothly eases domestic pack-line pairs near the boundary via
+  `base + (1 - base) * exp(-(d_g + d_h) / L)` and records `taper_km` in each solved pack's `gravity.joint`.
+  Why it may not carry over: GHS-POP's 1 km grid and the 1,500 threshold find dense
+  cities cut by county lines but no low-density suburb-to-suburb line.
+  Checked against LODES jobs between packs (notes/T-268.md). Check cross-border flows against
+  published worker counts, especially around Basel, Geneva and Luxembourg.
+  **Cross-border job-magnet hubs** (`pipeline/net_commuting.json`, `sim/src/demand/border_slice.rs`,
+  `bin/joint_gravity.rs`): where a published cross-border worker count exists (e.g. Luxembourg, Swiss
+  cantons, Hong Kong, Macau; Monaco stays inside Nice with no separate pack), a fixed border-commuter
+  slice places each row's one-way count from feeder zones in `from_country` within `cut_km` (150 km),
+  weighted by `o_g x f_home(d) x jobs_j` with no border damping. Cumulative outflow per feeder zone
+  across all hub rows is capped at `max_feeder_share` (0.5) of its workers by water-filling; any 6 km
+  home square with no slice pair at or above `--min` returns its workers to `ob` before `kappa` and
+  Furness balancing so worker conservation holds and every pack's balanced layer stays square. Solve-only
+  for now (hub city panels and parking stay at their proxy counts until a pack rebuild). Each sliced
+  cross-country pack pair records its blended creation factor in `slice_named`, which `market_zones.py`
+  merges into `registry.market.national.named` so sandbox open borders hold sliced pairs near 1x instead
+  of 20x while closed borders still scale them to 0. For packs in solves where no row's hub is loaded
+  (US, CA, MX, JP, and every solve outside a hub group), nothing changes to the bit.
   **Which packs share a gravity** (T-539): those whose outlines come within 50 km of each other,
   chained, formed by `intercity.py --group auto` (pairs more than 50 km apart carry well under 1%
   of the commuters crossing a pack line). Why it may not carry over: two cities 50-150 km apart
-  with nothing between them exchange no one, and a pack line between packs in a country with no
-  fitted factor takes the default 0.5 (T-584, T-1163). Check: the country's census commuting flows between the packs,
+  with nothing between them exchange no one, and an unlisted country with no fitted factor takes
+  the default 0.5. Check the country's census commuting flows between the packs
   when one is fitted.
 - **Everyday outings across zone lines** (T-1163, T-1175, docs/zones.md 4a). The everyday draw
   (errands, social, school, university, medical) runs over the neighbouring packs' zones within
@@ -1337,4 +1468,3 @@ notes/T-420.md has the tables.
   250 km or more apart are dealt over both places' zones (T-2641, regional.md 5.1): about 1.7-1.9 times
   on the market's pass over North America, 1.1 on all Japan; a far city's stations get their
   long-distance riders in lumps, a few small lines (1,000-3,000 riders a day) move 2-5%.
-  `?perfOff=farChunks` turns it off.

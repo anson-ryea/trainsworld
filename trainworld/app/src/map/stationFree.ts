@@ -8,11 +8,15 @@ import { EARTH_R } from "../game/frame";
 import { lngLatToPack } from "../game/coords";
 import { describeIssues } from "../game/issues";
 import { length, moneyShort } from "../game/format";
-import { buildLevel, buildPlatform, buildTramPlatform, quadTrack, stationOnTram, trackType } from "../game/ui";
+import { buildLevel, buildPlatform, buildTramPlatform, stationOnTram, trackType } from "../game/ui";
+import { buildMode } from "../game/buildMode";
 import { edit, say, world } from "../game/world";
 import type { StationAt } from "../workers/protocol";
-import { strokesFromParts } from "./network";
-import { toLngLat, toLocal } from "./geo";
+import { drawnEdge } from "./networkEdges";
+import { F_BAD, F_BLUEPRINT, F_PLACEMENT } from "./networkTypes";
+import { strokesFromDrawnPiece } from "./trackStrokes";
+import { platformSpans, type PlatformSpan } from "./stationGeometry";
+import { anchor, toLngLat, toLocal } from "./geo";
 import { playBuild } from "./buildSound";
 import { touchInput } from "./touch";
 import type { Snap } from "./toolParts";
@@ -23,8 +27,6 @@ import type { Naming } from "./stationTool";
 /** the piece runs this far past each platform end: the track model wants a metre clear, and room for a later route
  * to join without a short piece at the end */
 const FREE_MARGIN_M = 10;
-/** the express pair's spacing on quad track (sim `QUAD_SPACING`) */
-const QUAD_SPACING_M = 8;
 /** the pointer this near the first end keeps the last heading */
 const SAME_PX = 8;
 
@@ -40,7 +42,7 @@ const firstAt = (): Free | null => {
 };
 let lastHeading = 0;
 /** the worker's answer for the last piece asked about, and the piece drawn as the track preview (its key) */
-let ans: { key: string; ok: boolean; why: string; cost: number } | null = null;
+let ans: { key: string; plat: number; ver: number | undefined; tracks: number; ok: boolean; why: string; cost: number; drawn?: { rails: Float32Array[]; offs: Float64Array } } | null = null;
 let asked = "";
 let drawn = "";
 
@@ -53,12 +55,16 @@ export const freeOk = () => (ans && ans.key === asked ? ans.ok : null);
 export function freeStart(tk: Tools, h: Free) {
   const [lng, lat] = toLngLat(h.lx, h.ly);
   first = { lng, lat };
+  ans = null;
+  asked = "";
   tk.place();
 }
 
 /** Drop the first end and the piece's preview. */
 export function freeCancel(tk: Tools) {
   first = null;
+  ans = null;
+  asked = "";
   clearPreview(tk);
 }
 
@@ -87,7 +93,8 @@ function piece(h: Free, phi: number) {
   const plat = platform();
   const [lng0, lat0] = toLngLat(h.lx, h.ly);
   const cos = Math.cos((lat0 * Math.PI) / 180), deg = 180 / Math.PI;
-  const level = buildLevel.peek(), quad = quadTrack.peek() && !tram(), z = level * 8, tt = tram() ? "tram" : trackType.peek() === "hsr" ? "hsr" : "regular";
+  // T-5447: a tram stop's piece takes the track bar's count as a station's does
+  const level = buildLevel.peek(), tracks = Math.max(2, buildMode(true).count), z = level * 8, tt = tram() ? "tram" : trackType.peek() === "hsr" ? "hsr" : "regular";
   // ground metres east and north of the first end to lng, lat
   const at = (e: number, n: number): [number, number] => [lng0 + (e / (EARTH_R * cos)) * deg, lat0 + (n / EARTH_R) * deg];
   const ce = Math.cos(phi), sn = Math.sin(phi);
@@ -95,42 +102,50 @@ function piece(h: Free, phi: number) {
   const a = at(s0 * ce, s0 * sn), b = at(s1 * ce, s1 * sn);
   const loc = (p: [number, number]) => toLocal(p[0], p[1]);
   const [ax, ay] = loc(a), [bx, by] = loc(b), [mx, my] = loc(at(sm * ce, sm * sn));
-  const track = [new Float32Array([ax, ay, z, bx, by, z])];
+  const line = new Float32Array([ax, ay, z, bx, by, z]);
   const ways = [new Float32Array([mx, my, z, bx, by, z]), new Float32Array([mx, my, z, ax, ay, z])];
-  if (quad) {
-    // the express pair to the left, as the track model lays it; the station is on the drawn pair only (T-1687)
-    const ox = -sn * QUAD_SPACING_M, on = ce * QUAD_SPACING_M;
-    const [qax, qay] = loc(at(s0 * ce + ox, s0 * sn + on)), [qbx, qby] = loc(at(s1 * ce + ox, s1 * sn + on));
-    track.push(new Float32Array([qax, qay, z, qbx, qby, z]));
-  }
   const pa = lngLatToPack(...a), pb = lngLatToPack(...b);
-  const stationAt: StationAt = { kind: "free", x0: pa.x, y0: pa.y, x1: pb.x, y1: pb.y, level, quad, hsr: tt === "hsr", tram: tt === "tram" };
+  const stationAt: StationAt = { kind: "free", x0: pa.x, y0: pa.y, x1: pb.x, y1: pb.y, level, tracks, hsr: tt === "hsr", tram: tt === "tram" };
+  const key = `${JSON.stringify(stationAt)}:${plat}:${world.peek()?.version}:${anchor().version}`;
+  const hit = ans?.key === key ? ans.drawn : undefined;
+  // Capture the drawn rails once here so `freeClick` can clear `ans` before calling `p.track(false)`.
+  const drawnPiece = hit ? drawnEdge(false, line, hit.rails, hit.rails.map((_, i) => i)) : null;
+  // T-4776 / T-5858: box span from the sim's station slot offsets (same width for any heading, so the newest answer for
+  // this track count serves the next spot too).
+  const offs = tracks > 2 && ans?.tracks === tracks && ans.drawn?.offs.length === tracks ? Array.from(ans.drawn.offs) : null;
+  const span: PlatformSpan | null = offs ? (platformSpans(offs, Array.from({ length: tracks }, (_, k) => k))[0] ?? null) : null;
+  /** the piece's track as the preview (`ghost`) or drawn ahead of the network */
+  const track = (ghost: boolean, bad = false) =>
+    strokesFromDrawnPiece(line, 0xffffffff, F_BLUEPRINT | (ghost ? F_PLACEMENT : 0) | (bad ? F_BAD : 0), tracks, 0, drawnPiece);
   const mid: Free = { kind: "free", lx: mx, ly: my };
-  return { stationAt, plat, mid, track, ways, perM: 1 / cos, lengthM: s1 - s0, key: `${JSON.stringify(stationAt)}:${plat}:${world.peek()?.version}` };
+  return { stationAt, plat, mid, track, ways, span, perM: 1 / cos, lengthM: s1 - s0, key, hasRails: !!drawnPiece };
 }
 
 /** After the first click: the station and its piece as they would be placed toward the pointer, the worker asked
  * whether it would be taken. `box` draws the platform ghost. */
-export function freeGhost(tk: Tools, box: (lx: number, ly: number, ways: ArrayLike<number>[], perM: number, bad: boolean, plat: number, tram: boolean) => void): { ok: boolean | null; why: string; text: string; mid: Free } | null {
+export function freeGhost(tk: Tools, box: (lx: number, ly: number, ways: ArrayLike<number>[], perM: number, bad: boolean, plat: number, tram: boolean, span: PlatformSpan | null) => void): { ok: boolean | null; why: string; text: string; mid: Free } | null {
   const freeAt = firstAt();
   if (!freeAt) return null;
   const p = piece(freeAt, heading(tk, freeAt));
+  const ver = world.peek()?.version;
   if (asked !== p.key) {
     asked = p.key;
-    tk.client.checkStation(p.stationAt, p.plat, (ok, issues, cost) => {
-      ans = { key: p.key, ok, why: ok ? "" : describeIssues(issues, undefined, undefined, true) || tr("tools.cannotPlace"), cost };
+    tk.client.checkStation(p.stationAt, p.plat, (ok, issues, cost, _pick, _way, drawn) => {
+      ans = { key: p.key, plat: p.plat, ver, tracks: p.stationAt.tracks, ok, why: ok ? "" : describeIssues(issues, undefined, undefined, true) || tr("tools.cannotPlace"), cost, drawn };
       if (first) tk.place();
     });
   }
-  const a = ans?.key === p.key ? ans : null, bad = a?.ok === false;
-  const d = `${p.key}:${bad}`;
+  const a = ans?.key === p.key ? ans : null;
+  const staleBad = !a && !!ans && !ans.ok && ans.plat === p.plat && ans.ver === ver;
+  const bad = a?.ok === false || staleBad;
+  const d = `${p.key}:${bad}:${p.hasRails}`;
   if (drawn !== d) {
     drawn = d;
-    tk.overlay.renderer.setPreview(strokesFromParts(p.track, bad, true));
+    tk.overlay.renderer.setPreview(p.track(true, bad));
     tk.overlay.invalidate();
   }
-  box(p.mid.lx, p.mid.ly, p.ways, p.perM, bad, p.plat, tram());
-  return { ok: a ? a.ok : null, why: a?.why ?? "", text: a?.ok ? tr("tools.freePiece", { track: length(p.lengthM), cost: moneyShort(a.cost * 1e6) }) : "", mid: p.mid };
+  box(p.mid.lx, p.mid.ly, p.ways, p.perM, bad, p.plat, tram(), p.span);
+  return { ok: a ? a.ok : staleBad ? false : null, why: a ? a.why : staleBad ? ans!.why : "", text: a?.ok ? tr("tools.freePiece", { track: length(p.lengthM), cost: moneyShort(a.cost * 1e6) }) : "", mid: p.mid };
 }
 
 /** The instruction for the next click on open ground. */
@@ -144,10 +159,12 @@ export async function freeClick(tk: Tools, e: MapMouseEvent, nameLater: (px: num
   const phi = heading(tk, h), p = piece(h, phi), bad = ans?.key === p.key && ans.ok === false;
   if (!bad) playBuild("station");
   first = null;
+  ans = null;
+  asked = "";
   lastHeading = phi;
   clearPreview(tk);
   // T-4146: the station and its piece drawn at the click, gone again if refused
-  const shown = ahead(bad ? {} : { stations: [{ lx: p.mid.lx, ly: p.mid.ly, ways: p.ways, perM: p.perM, plat: p.plat, side: 0, tram: tram() }], track: [strokesFromParts(p.track, false, false)] });
+  const shown = ahead(bad ? {} : { stations: [{ lx: p.mid.lx, ly: p.mid.ly, ways: p.ways, perM: p.perM, plat: p.plat, side: 0, tram: tram(), span: p.span }], track: [p.track(false)] });
   tk.place();
   // T-4214: sent at once, its name after it
   const naming = nameLater(...tk.screen(p.mid.lx, p.mid.ly));

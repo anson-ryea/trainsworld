@@ -23,18 +23,18 @@
 // Asked for, not pushed, and asked again whenever `demandView` changes, keeping the last answer
 // meanwhile.
 
-import { t as tr } from "../i18n";
+import { t as tr, tSeries } from "../i18n";
 import { tPlace } from "../i18n/places";
 import { computed, effect, signal, untracked } from "@preact/signals";
-import { mapBlank, zoneLoads } from "../game/loading";
+import { mapBlank, tripsOff, zoneLoads } from "../game/loading";
 import type { Map as MlMap } from "maplibre-gl";
 import { activeCity, cityById, CITIES, type City } from "../game/cities";
 import { shownRealms, zoneShown } from "../game/realms";
 import { groundScale, lngLatToPack, packToLngLat } from "../game/coords";
-import { openFarTrip, tripOpenedFrom } from "../game/trip";
-import { cityDemandViews, demandView, intercityDemand, INTERCITY_PLACES, intercitySelection, rowsLanded, rowsOf, type IntercitySelection, type PlaceFlows } from "../game/demand";
+import { askMarketTrip, marketKinds, openFarTrip, tripOpenedFrom, workedOut } from "../game/trip";
+import { cityDemandViews, demandView, intercityDemand, INTERCITY_PLACES, intercitySelection, retryStale, rowsLanded, rowsOf, type IntercitySelection, type PlaceFlows } from "../game/demand";
 import { builtCities } from "../game/worldTotals";
-import { marketPairs, Z, zoneOf, zoneRowOf, type MarketPairs } from "../game/corridorFigures";
+import { ROW, rowKinds, shownMarket, Z, zoneOf, zoneRowOf, type MarketPairs } from "../game/corridorFigures";
 import { count } from "../game/format";
 import { BUBBLE_ALPHA, bubbleColour, purposeColour3, purposeSchemeOn, rgb, setBubbleColours, setBubbleShade, START_TIER_FILL, UNBUILT_FILL } from "../game/palette";
 import { openedZones } from "../game/openedZones";
@@ -46,7 +46,7 @@ import { DISC, RES_AREA_M2 } from "../workers/commutersProtocol";
 import { anchorVersion } from "./anchorVersion";
 import { localModes, modeBar, purposeLines } from "./modeBar";
 import { zoneTransit } from "../game/transitModes";
-import { addFinder, discAt, pointerAt } from "./demandHover";
+import { addFinder, discAt, pointerAt, refreshHover } from "./demandHover";
 import { BUBBLE_BASE, bubbleLevel, LINE, splitEdge, type DemandOverlay } from "./demandOverlay";
 import { labelFont, type LabelFont } from "./labelLayout";
 import { anchor, kAtLat, pxPerUnitAt, toLocal, toLngLat, type Anchor } from "./geo";
@@ -232,6 +232,13 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
   /** each disc's label, in disc order; an element only for each label placed (T-1026: the overview
    * has one per zone, and making them all took 10-20 ms a render) */
   let texts: (string | (() => string))[] = [];
+  let viewW = map.getContainer().clientWidth, viewH = map.getContainer().clientHeight;
+  const labelPool: { el: HTMLElement; text: string; tf: string; shown: boolean }[] = [];
+  const onResize = () => {
+    const c = map.getContainer();
+    viewW = c.clientWidth; viewH = c.clientHeight;
+    placeLabels();
+  };
   const placeLabels = () => {
     const used: { x: number; y: number; w: number; h: number; px: number; py: number }[] = [];
     if (marks) {
@@ -240,7 +247,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
       if (marks.first !== undefined && marks.first > 0) order.unshift(...order.splice(marks.first, 1));
       // T-871: a label off screen is passed over unmeasured, since each measure after a write lays
       // the page out again
-      const W = map.getContainer().clientWidth, H = map.getContainer().clientHeight;
+      const W = viewW, H = viewH;
       let font: LabelFont | null | undefined;
       const lls = lngLats(marks), k = pxPerUnitAt(map.getZoom()) * view.bubbleSize;
       // T-2749: on the flat north-up map the discs beyond the margin below are found from their
@@ -254,26 +261,33 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
         const p = map.project(ll);
         const r = marks.discs[i * DISC + 2] * k;
         if (used.some((a) => Math.hypot(a.px - p.x, a.py - p.y) < LABEL_SEPARATION) || p.x < -r - W || p.x > W + r + W || p.y < -r - H || p.y > H + r + H) continue;
-        let el = labels.children[used.length] as HTMLElement | undefined;
-        if (!el) {
-          el = document.createElement("div");
+        const tx = texts[i], text = typeof tx === "function" ? (texts[i] = tx()) : tx;
+        const f = (font ??= labelFont(labels));
+        let slot = labelPool[used.length];
+        if (!slot) {
+          const el = document.createElement("div");
           el.className = "intercity-label";
           labels.appendChild(el);
+          labelPool.push((slot = { el, text: "", tf: "", shown: true }));
         }
-        const tx = texts[i], text = typeof tx === "function" ? (texts[i] = tx()) : tx;
-        if (el.textContent !== text) el.textContent = text;
-        const f = (font ??= labelFont(labels));
         // the canvas gives the size without the layout that a read after a write forces (T-2749); 2 px of padding each side
-        const w = f ? Math.round(f.ctx.measureText(text.trim()).width) + 4 : el.offsetWidth, h = f ? f.h : el.offsetHeight;
+        if (!f && slot.text !== text) slot.el.textContent = slot.text = text;
+        const w = f ? Math.round(f.ctx.measureText(text.trim()).width) + 4 : slot.el.offsetWidth, h = f ? f.h : slot.el.offsetHeight;
         const positions = [[p.x + r + 5, p.y - h / 2], [p.x - w - r - 5, p.y - h / 2], [p.x - w / 2, p.y + r + 5], [p.x - w / 2, p.y - h - r - 5]];
         const at = positions.find(([x, y]) => x >= 0 && y >= 0 && x + w <= W && y + h <= H && !used.some(a => x < a.x + a.w + LABEL_GAP_X && x + w + LABEL_GAP_X > a.x && y < a.y + a.h + LABEL_GAP_Y && y + h + LABEL_GAP_Y > a.y));
         if (at) {
-          el.style.transform = `translate(${Math.round(at[0])}px, ${Math.round(at[1])}px)`;
+          if (slot.text !== text) slot.el.textContent = slot.text = text;
+          if (!slot.shown) { slot.el.style.display = ""; slot.shown = true; }
+          const tf = `translate(${Math.round(at[0])}px, ${Math.round(at[1])}px)`;
+          if (slot.tf !== tf) slot.el.style.transform = slot.tf = tf;
           used.push({ x: at[0], y: at[1], w, h, px: p.x, py: p.y });
         }
       }
     }
-    while (labels.children.length > used.length) labels.lastChild!.remove();
+    for (let i = used.length; i < labelPool.length; i++) {
+      const slot = labelPool[i];
+      if (slot.shown) { slot.el.style.display = "none"; slot.shown = false; }
+    }
   };
   const label = (text: string | (() => string)) => { texts.push(text); };
   /** T-2748: the overview's points, kept while what they are made from is the same (`inputs`), and
@@ -282,7 +296,23 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
 
   // ---- the market's corridors ----
   let market: MarketPairs | null = null;
-  /** a selected zone's rows were asked for and are not in yet */
+  // T-4606: a zone pair's three kinds of trips as the trip explorer counts them (the workers' answer
+  // for the pair, asked when it is first hovered); null: not worked out (`workedOut`), so the hover reads the bubble's row (`rowKinds`)
+  let pairKinds: { src: MarketPairs | null; got: Map<string, ReturnType<typeof marketKinds> | null | "asking"> } = { src: null, got: new Map() };
+  const pairKindsOf = (a: number, b: number) => {
+    if (pairKinds.src !== market) pairKinds = { src: market, got: new Map() };
+    const key = `${a}:${b}`, had = pairKinds.got.get(key);
+    if (had !== undefined) return had;
+    const mine = pairKinds;
+    mine.got.set(key, "asking");
+    void askMarketTrip("home", new Uint32Array(0), b, -1, { place: a, gid: -1 }).then((ps) => {
+      const done = workedOut(ps);
+      mine.got.set(key, done ? marketKinds(done) : null);
+      if (pairKinds === mine) refreshHover();
+    });
+    return "asking" as const;
+  };
+  /** a selected zone's rows or everyday partners were asked for and are not in yet */
   let rowWanted = false;
 
   /** What the city view draws: the overview, a selected city, or neither. */
@@ -308,10 +338,13 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     const ownZone = own ? zoneOf(own.place) : -1;
     // T-2136: the selected zone's rows come from a worker; drawn again as they land (`rowWanted`)
     const row = pairsIn && ownZone >= 0 ? zoneRowOf(pairsIn, ownZone) : null;
-    rowWanted = !!pairsIn && ownZone >= 0 && !row;
-    const at = (m: Float64Array | null, z: number) => (!m || z < 0 ? { all: 0, rail: 0, air: 0 } : { all: m[3 * z], rail: m[3 * z + 1], air: m[3 * z + 2] });
+    rowWanted = !!pairsIn && ownZone >= 0 && !pairsIn.rows.has(ownZone);
+    const at = (m: Float64Array | null, z: number, w = 3) => (!m || z < 0 ? { all: 0, rail: 0, air: 0 } : { all: m[w * z], rail: m[w * z + 1], air: m[w * z + 2] });
     // (only ever the selected zone's pairs)
-    const pair = (a: number, b: number) => at(zoneOf(a) === ownZone ? row : null, zoneOf(b));
+    const pair = (a: number, b: number) => {
+      const z = zoneOf(b), r = zoneOf(a) === ownZone ? row : null;
+      return { ...at(r, z, ROW), walk: r && z >= 0 ? r[ROW * z + 3] : 0 };
+    };
     const total = (a: number) => at(totals, zoneOf(a));
     // T-3503: a zone's everyday outings across its lines on foot
     const interWalk = (a: number) => (pairsIn && zoneOf(a) >= 0 ? pairsIn.walk[zoneOf(a)] : 0);
@@ -330,7 +363,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     if (!cityPoints || perfOff("overviewCache") || inputs.some((x, k) => x !== cityPoints!.inputs[k])) {
       cityPoints = { inputs, all: CITIES.flatMap((c) => {
       const isOwn = c === own;
-      let t = { ...(!own || isOwn ? total(c.place) : pair(own.place, c.place)), walk: 0, none: 0 };
+      let t = { walk: 0, ...(!own || isOwn ? total(c.place) : pair(own.place, c.place)), none: 0 };
       if (!own) {
         // T-576: a zone's local walking is green; a zone not opened has no walk split (its walk is
         // inside `all`, so it draws as the rest)
@@ -345,25 +378,32 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
       const tier = unbuilt && tiered ? startTier(c.id) : null;
       // T-494: a zone's local and inter-region trips are two figures, each with a mode bar; written
       // when hovered (T-2748: writing every zone's on each zoom step was most of a step)
+      const pairTag = (a: City, b: City) => {
+        const asked = pairKindsOf(a.place, b.place);
+        if (asked === "asking") return [tr("cityInspector.calculating"), tr("intercityView.explore")];
+        const k = asked ?? rowKinds(row!, zoneOf(b.place));
+        const kinds = ([["inter", k.long], ["commute", k.commute], ["everyday", k.everyday]] as [string, number][]).filter(([, n]) => n >= 0.5)
+          .map(([kind, amount]) => tr("intercityView.kind", { kind, amount: count(amount) }));
+        const between = tr("intercityView.between", { count: count(k.total), when: day, a: tPlace(a.id, a.name), b: tPlace(b.id, b.name) });
+        return [between, modeBar(k.rail, k.walk, Math.max(0, k.total - k.rail - k.walk), 0, 1, null), tSeries(kinds), tr("intercityView.explore")];
+      };
       const tag = () => {
+        if (own && !isOwn) return pairTag(own, c);
         const v = local.get(c.id);
         const localAll = v ? v.tripsPerDay : c.localTrips ?? 0;
         const localLine = tr("intercityView.within", { count: count(localAll), when: day, name: tPlace(c.id, c.name) });
         const lm = localModes(v);
         const localBar = lm ? modeBar(lm.train, lm.walk, lm.drive, lm.none, 1, zoneTransit(v, c.id)) : "";
-        const inter = !own || isOwn ? total(c.place) : t;
+        const inter = total(c.place);
         const interLine = tr("intercityView.interCity", { count: count(inter.all), when: day, name: tPlace(c.id, c.name) });
-        const iw = !own || isOwn ? interWalk(c.place) : 0;
-        // T-3695: a pair of zones has no split of its own by kind of line, so its bar keeps one transit part
-        const interBar = modeBar(inter.rail, iw, Math.max(0, inter.all - inter.rail - iw), 0, 1, !own || isOwn ? zoneTransit(demandView.peek(), c.id, true) : null);
+        const iw = interWalk(c.place);
+        const interBar = modeBar(inter.rail, iw, Math.max(0, inter.all - inter.rail - iw), 0, 1, zoneTransit(demandView.peek(), c.id, true));
         // T-3074: before any market result the inter-city figure is unknown, not 0: leave its row out
         // T-3658: a 0 just means it is not calculated yet: leave the row out then too
         const known = pairsIn && Math.round(inter.all) > 0;
         return !own
           ? [localLine, localBar, ...(known ? [interLine, interBar] : []), ...(tier ? [tr("intercityView.startTier", { tier })] : [])]
-          : isOwn
-            ? (known ? [interLine, interBar, `(${localLine})`] : [localLine, localBar])
-            : [tr("intercityView.between", { count: count(t.all), when: day, a: tPlace(own.id, own.name), b: tPlace(c.id, c.name) }), interBar, tr("intercityView.explore")];
+          : known ? [interLine, interBar, `(${localLine})`] : [localLine, localBar];
       };
       return [{ ...t, city: c, isOwn, tag, unbuilt, tier }];
     }).sort((a, b) => b.all - a.all), zq: NaN, spaced: [] };
@@ -421,6 +461,12 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
       view.setDiscs("inter", null);
       return;
     }
+    // T-4664: opened without calculating trips, the zones' bubbles would all be one flat colour and say nothing
+    if (tripsOff.peek()) {
+      cityOverview.value = false;
+      view.setDiscs("inter", null);
+      return;
+    }
     // the regional market has no purposes: its bubbles show for all purposes only (T-158, T-305);
     // the inspector keeps the numbers
     const filter = purposeFilter.peek();
@@ -474,7 +520,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     const schoolAt = new Map<string, number>(), errandsAt = new Map<string, number>();
     if (byPurpose && shown) {
       const dir = current.end === "work" ? "ends" : "starts";
-      for (const [k, into] of [["school", schoolAt], ["shopping", errandsAt], ["social", errandsAt]] as const) {
+      for (const [k, into] of [["school", schoolAt], ["errands", errandsAt], ["social", errandsAt]] as const) {
         const part = current.by?.get(k)?.[dir];
         if (!part) continue;
         for (const q of regional ? part.places : part.zones) {
@@ -516,6 +562,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     loadingZones.value;
     shownRealms.value;
     mapBlank.value;
+    tripsOff.value;
     farAreaPerTrip.value;
     render();
   });
@@ -524,12 +571,12 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
   map.on("zoom", zoomed);
   zoomed();
   map.on("move", placeLabels);
-  map.on("resize", placeLabels);
+  map.on("resize", onResize);
 
   effect(() => {
     const r = intercityDemand.value;
     if (!r) return;
-    market = marketPairs(r.corridors, r.everyday);
+    market = shownMarket.value;
     if (cityMode()) untracked(render);
     // T-2136: the zone in view's rows and the built zones', asked as a market's book comes (kept by its
     // key, so once a market), since a question waits for a worker's next break while trips are calculated
@@ -556,6 +603,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
   // ---- what is selected ----
   let seen: Selection = null;
   let ask = 0;
+  const retry = signal(0);
   const show = (flows: PlaceFlows, verb: string, own: number, by?: IntercitySelection["byPurpose"], end?: "home" | "work", parts?: { home: PlaceFlows; work: PlaceFlows }) => {
     current = { flows, verb, own, by, end, parts };
     render();
@@ -569,6 +617,7 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     const sel = selection.value;
     const dv = demandView.value;
     const focus = activeCity.value;
+    retry.value;
     if (sel?.kind !== "commuters" || !dv) {
       ask++;
       seen = null;
@@ -586,9 +635,10 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
       const cells = Uint32Array.from(sel.cells);
       // T-2746: a selection gone by the time its far end is on its way asks the workers nothing
       const still = () => selection.peek() === sel;
+      const one = (end: "home" | "work") => retryStale(intercitySelection(end, cells, still), retry, () => mine === ask);
       if (sel.end === "both") {
         // T-1903: Total draws the trips starting here and those ending here as one far end
-        const [h, w] = await Promise.all([intercitySelection("home", cells, still), intercitySelection("work", cells, still)]);
+        const [h, w] = await Promise.all([one("home"), one("work")]);
         if (mine !== ask || !h || !w || selection.peek() !== sel) return;
         const by = new Map<PurposeKey, { starts: PlaceFlows; ends: PlaceFlows }>();
         for (const k of new Set([...(h.byPurpose?.keys() ?? []), ...(w.byPurpose?.keys() ?? [])])) {
@@ -601,8 +651,8 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
         show(all, "both", own, by, "home", { home: h.starts, work: w.ends });
         return;
       }
-      const r = await intercitySelection(sel.end, cells, still);
-      // null: the workers moved on, and the next demandView asks again
+      const r = await one(sel.end);
+      // null: the workers moved on, and the next demandView or `retryStale` asks again
       if (mine !== ask || !r || selection.peek() !== sel) return;
       intercityPick.value = { sel, data: r, own };
       // homes: where their trips go; jobs: where the trips to them come from

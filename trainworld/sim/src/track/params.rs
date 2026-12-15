@@ -49,37 +49,85 @@ pub const HEADING_TOL: f64 = 0.003;
 pub const FIT_TOL: f64 = 0.01;
 /// Intersections closer than this to a node both edges share are the node itself, not a crossing.
 pub const SHARED_NODE_CLEAR: f64 = 25.0;
-/// A crossover (T-338): its length along the track, m, the farthest apart the two tracks it joins
-/// may be (centre to centre, m; the nearest is `CROSSOVER_MIN_GAP`), and its speed limit, m/s.
-pub const CROSSOVER_LEN: f64 = 120.0;
-pub const CROSSOVER_REACH: f64 = 15.0;
-pub const CROSSOVER_MIN_GAP: f64 = 6.0;
-pub const V_CROSSOVER: f64 = 50.0 / 3.6;
-/// Double track's two tracks lie this far either side of its centre line, m (4 m apart, T-319);
-/// `lanes.rs`.
-pub const LANE_HALF_M: f64 = 2.0;
-/// Each edge end's slot across a node, m (T-3137): wider than a double end's two lanes, so the
-/// ends' lanes never interleave.
-pub const PORT_PITCH_M: f64 = 8.0;
+/// A piece's neighbouring tracks lie this far apart by default, m (double track 2 m either side of its centre
+/// line, T-319); `compile.rs`.
+pub const TRACK_PITCH_M: f64 = 4.0;
+/// T-4865: the widest centre-to-centre spacing between parallel tracks the track tool sets, m.
+pub const TRACK_PITCH_MAX_M: f64 = 20.0;
+/// How far the outer tracks of a piece of `n` tracks `pitch` m apart lie from its centre line, m.
+pub fn outer_offset_at(n: usize, pitch: f64) -> f64 {
+    (n.max(1) as f64 - 1.0) / 2.0 * pitch
+}
+/// Across a node, the gap between the outer tracks of two neighbouring piece ends, m (T-3444 05-sim
+/// "Node positions"): two double ends' centres 8 m apart, so their tracks never interleave.
+pub const END_GAP_M: f64 = 4.0;
+/// T-3976: the strip a platform between two tracks stands on, m (an island's, notes/T-4758.md decision 7): the tracks
+/// either side are pushed apart to `TRACK_PITCH_M` plus this (`Network::station_spread`).
+pub const PLATFORM_STRIP_M: f64 = 6.0;
+/// T-3976: the least a spread's S keeps from a node, another station's platform or a ramp, m.
+pub const SPREAD_CLEAR_M: f64 = 20.0;
+/// T-4940: the least speed a spread's S is laid for where its room is short, m/s; less room refuses the spread. A drawn
+/// crossover and a parted double shorten theirs to the same 40 km/h (draw.rs `crossover_span`, `part_route`).
+pub const S_LEAST_V: f64 = 40.0 / 3.6;
+/// T-5462: the speed an auto-laid crossover is sized and priced for, or its track's own where lower, m/s (58 m on 4 m
+/// pitch, not the ~170 m 160 km/h would take). Drawn crossovers keep the length the player draws.
+pub const AUTO_XO_V: f64 = 55.0 / 3.6;
+/// T-6124 (R73): top speed of a train running against its track's way more than `throat::THROAT_MAX_M` from where it
+/// turns back, m/s (40 km/h, on-sight / restricted speed, matching `EDGE_LIMIT_MIN`).
+pub const WRONG_WAY_V: f64 = 40.0 / 3.6;
+/// Base length of a new end ease, m.
+pub const EASE_M: f64 = 80.0;
+/// Match the steepest slope of a single leaving the outer track of a quad.
+pub const EASE_JUMP_M: f64 = 6.0;
+/// Linear reach of leads and old bundle ramps, m.
+pub const TAPER_M: f64 = 40.0;
+/// T-3955 / T-5168: polyline sampling step where track offsets vary (easing, tapering, or station spread S-curves), m (`network.ts::OFFSET_STEP_M`).
+pub const OFFSET_STEP_M: f64 = 5.0;
+/// T-3120 / T-5171: how far from a junction a single track's shifted end may be held off its line beside a neighbouring track, m (`network.ts::LEG_REACH_M`).
+pub const LEG_REACH_M: f64 = 300.0;
 
 // ---- levels (SPEC 6.1) ----
 
-pub const MIN_LEVEL: i8 = -3;
-pub const MAX_LEVEL: i8 = 3;
+/// T-4711: -30 to +30 (240 m), the app's "Any level"; its other choices offer -3 to +3 and -5 to +5
+/// (`TrackApi::set_level_reach`).
+pub const MIN_LEVEL: i8 = -30;
+pub const MAX_LEVEL: i8 = 30;
+/// A table by level lists -5 to +5 (T-3691), `LEVELS` values; `at_level` carries it past them.
+pub const TABLE_REACH: i8 = 5;
+pub const LEVELS: usize = (2 * TABLE_REACH + 1) as usize;
+/// The highest level up or down the game's own tools (a ramp over track, a flyover) go to with the app's
+/// choice of -3 to +3 (`TrackApi::set_level_reach`).
+pub const BASE_REACH: i8 = 3;
+/// T-4711: a table by level's value at `level`: past the table's ends, its outermost step again for each level
+/// further (rail's track 0.5 a level up and 0.4 down, a station's 15 and 25).
+pub fn at_level(t: &[f64; LEVELS], level: i8) -> f64 {
+    let (r, n) = (TABLE_REACH, LEVELS - 1);
+    if level > r {
+        t[n] + (t[n] - t[n - 1]) * (level - r) as f64
+    } else if level < -r {
+        t[0] + (t[0] - t[1]) * (-r - level) as f64
+    } else {
+        t[(level + r) as usize]
+    }
+}
 /// Height between levels, m.
 pub const LEVEL_H: f64 = 8.0;
 pub const MAX_GRADE: f64 = 0.04;
-/// Ramp length per level of height change, m (8 m at 4%): every ramp before T-3027, and the ramps
-/// laid by tools other than the drawing tool (a flyover's, T-3120).
+/// Ramp length per level of height change, m (8 m at 4%): every ramp before T-3027, and the
+/// default stored as 0 off high-speed track.
 pub const RAMP_PER_LEVEL: f64 = LEVEL_H / MAX_GRADE;
 /// T-3027 (Anita, 2026-11-20): a ramp's speed limit, km/h per metre of ramp per level, so 200 m a
 /// level is 160 and 400 m is 320. The lie: real ramps this short would need vertical curves good
 /// for about 65 km/h at 200 m (DECISIONS.md).
 pub const RAMP_KMH_PER_M: f64 = 0.8;
-/// T-3027: the shortest ramp per level where there is no room for a longer one, m: 5% on rail
-/// (128 km/h), 8% on tram track (80, over its 75 cap).
-pub const RAMP_FLOOR: f64 = 160.0;
-pub const TRAM_RAMP_FLOOR: f64 = 100.0;
+/// T-3027, T-6484: the shortest ramp per level where there is no room for a longer one, m: 120 m
+/// on rail (6.67%, 96 km/h), 80 m on tram and busway track (10%, 64 km/h).
+pub const RAMP_FLOOR: f64 = 120.0;
+pub const TRAM_RAMP_FLOOR: f64 = 80.0;
+/// T-6484: the least ramp length per level tools and automatic flyovers aim for where there is
+/// room, m: 5% on rail (128 km/h), 8% on tram and busway track (80 km/h).
+pub const RAMP_AIM_FLOOR: f64 = 160.0;
+pub const TRAM_RAMP_AIM_FLOOR: f64 = 100.0;
 
 /// T-3027: the ramp per level the drawing tool aims for at a target of `kmh`, m: the length whose
 /// speed limit is that target (400 m at 320), never under `floor`.
@@ -117,9 +165,11 @@ pub const TRAM_BRAKE: f64 = 0.9;
 /// Anita 2026-11-02, notes/T-1897.md): ground is 0.5 of it (US$37.5M; T-2017), bored tunnels 1.6 and 2.0, a
 /// bored tunnel near cheap-country metros (Korea, Spain: about $100-150M a tunnelled km with stations).
 pub const BASE_COST_PER_KM: f64 = 75.0;
-/// Multiplier per level, index `level + 3` (-3 .. +3): up and down mirror each other.
-pub const LEVEL_MULT: [f64; 7] = [2.0, 1.6, 1.0, 0.5, 1.0, 1.5, 2.0];
+/// Multiplier per level, -5 to +5 (`at_level`): 0.5 a level up from +1, 0.4 a level down from -2 (T-3691).
+pub const LEVEL_MULT: [f64; LEVELS] = [2.8, 2.4, 2.0, 1.6, 1.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 pub const SINGLE_TRACK_COST: f64 = 0.6;
+/// Each additional track shares the same alignment with the first.
+pub const TRACK_SHARE_PER: f64 = 0.4;
 /// High-speed track's price over double track at the same level (T-817, notes/T-817.md).
 pub const HSR_COST: f64 = 1.5;
 /// The track count a blueprint quote row gives high-speed track (`blueprint_cost_items`).
@@ -134,10 +184,10 @@ pub const SINGLE_ROW_OFFSET: u8 = 3;
 pub const BUSWAY_ROW: u8 = 9;
 pub const WATER_COST: f64 = 2.0;
 /// 200 m station with two platform tracks: the part every station has wherever it is (platforms,
-/// halls, systems), plus its structure's part by level, index `level + 3`: 50 + 25 a level down,
+/// halls, systems), plus its structure's part by level, -5 to +5 (`at_level`): 50 + 25 a level down,
 /// 25 + 15 a level up. Ground to -2 is 75 to 150, half, where track is 0.45 (T-1267).
 pub const STATION_FIXED_200: f64 = 50.0;
-pub const STATION_LEVEL_200: [f64; 7] = [125.0, 100.0, 75.0, 25.0, 40.0, 55.0, 70.0];
+pub const STATION_LEVEL_200: [f64; LEVELS] = [175.0, 150.0, 125.0, 100.0, 75.0, 25.0, 40.0, 55.0, 70.0, 85.0, 100.0];
 pub const SINGLE_TRACK_STATION: f64 = 0.7;
 pub const JUNCTION_KM: f64 = 0.25;
 pub const FLYOVER_KM: f64 = 0.6;
@@ -157,7 +207,7 @@ pub const WATER_SURCHARGE: f64 = 2.5;
 /// The most unbroken water a viaduct or a cut and cover tunnel may cross, m (T-1930): Hangzhou Bay's
 /// rail bridge is 29 km. Bored tunnels have no limit.
 pub const WATER_SPAN_MAX: f64 = 30_000.0;
-/// The lowest level the terrain surcharge applies to: bored tunnels (-2, -3) cost the same anywhere.
+/// The lowest level the terrain surcharge applies to: bored tunnels (-2 and down) cost the same anywhere.
 pub const TERRAIN_MIN_LEVEL: i8 = -1;
 /// Terrain sampling step along track, m: under a quarter of the class grid's ~115 m cell (T-1854).
 pub const TERRAIN_STEP: f64 = 25.0;
@@ -191,11 +241,11 @@ pub const HS_RUN_COST_TRAIN_KM: f64 = 5.0;
 pub const HS_RUN_COST_CAR_KM: f64 = 3.0;
 /// Upkeep a day, real US$ (US$35k, 50k, 100k, 130k, 50k and 200k a game day at `ECONOMY`), charged
 /// whether trains run or not (T-867, notes/T-867.md): per route-km of constructed double track,
-/// times `track_factor` (so quad track, two pairs, pays twice), and per constructed station.
-/// Track pays by structure (T-1931, Anita 2026-11-02): ground, viaduct (+1 to +3), cut and cover
-/// (-1), bored tunnel (-2, -3); an edge pays the dearest it touches (`cost::track_upkeep_km`). A
+/// times `track_factor`, and per constructed station.
+/// Track pays by structure (T-1931, Anita 2026-11-02): ground, viaduct (+1 to +5), cut and cover
+/// (-1), bored tunnel (-2 to -5); an edge pays the dearest it touches (`cost::track_upkeep_km`). A
 /// station pays `UPKEEP_STATION` at grade or above and `UPKEEP_STATION_UNDER` below ground, -1 to
-/// -3, where its construction price takes the dearer per-level step (`cost::station_upkeep`).
+/// -5, where its construction price takes the dearer per-level step (`cost::station_upkeep`).
 /// Anita's figures (T-2619, 2026-11-06; research/upkeep-france.md).
 pub const UPKEEP_GROUND_KM: f64 = 350.0;
 pub const UPKEEP_VIADUCT_KM: f64 = 500.0;
@@ -206,7 +256,7 @@ pub const UPKEEP_STATION_UNDER: f64 = 2000.0;
 /// A station with one platform track (a one way station, or a stop on single track with no passing
 /// loop) pays this share of either station figure (Anita, 2026-11-13); `Network::one_platform`.
 pub const UPKEEP_ONE_PLATFORM_SHARE: f64 = 0.6;
-/// The economy runs at 100x (T-081; Anita, 2026-10-09, as Subway Builder does): fares and running
+/// The economy runs at 100x (T-081; Anita, 2026-10-09): fares and running
 /// costs per game day are this many times the real figures, so a line pays back in about a game
 /// week. Construction and train prices stay real. The one constant: running costs here, fares in
 /// app/src/game/money.ts (which reads it through `TrackApi.money_params`).
@@ -242,8 +292,11 @@ pub const BRT_STATION_PLATFORM: u16 = 40;
 pub const BRT_STATION_STOP_S: f64 = 18.0;
 /// Street tram track's upkeep over double track's (its `TrackSpec::upkeep`).
 pub const STREET_TRAM_UPKEEP: f64 = 0.6;
-/// A bus's riders at crush: a third of a train car (T-2919; demand's `BUS_CARS`), 53 at the rated load.
-pub const BUS_CRUSH: f64 = 80.0;
+pub use crate::shared::frame::EARTH_R;
+pub use crate::shared::{BUS_CRUSH, PEAK_HOUR_FACTOR, PERIOD_HOURS, PERIOD_ROW};
+/// T-5565: an Articulated bus's price, US$M, and running cost per bus-km, real US$ (Anita 12-06; `bus::BusSize`).
+pub const ART_BUS_PRICE: f64 = 0.9;
+pub const ART_RUN_COST_BUS_KM: f64 = 8.0;
 
 // ---- ferries (T-2193, notes/T-2177.md 3.1, 3.4, 3.5) ----
 
@@ -263,10 +316,10 @@ pub const RUN_COST_BOAT_KM: f64 = 30.0;
 pub const SMALL_RUN_COST_BOAT_KM: f64 = 30.0;
 pub const LARGE_RUN_COST_BOAT_KM: f64 = 75.0;
 /// A Medium boat's riders at crush: two train cars (T-2195), 320 at the rated load; `ferry::Boat::cars`.
-pub const BOAT_CRUSH: f64 = 2.0 * super::boarding::CRUSH_PER_CAR;
+pub const BOAT_CRUSH: f64 = 2.0 * crate::shared::CRUSH_PER_CAR;
 
 pub fn level_mult(level: i8) -> f64 {
-    LEVEL_MULT[(level.clamp(MIN_LEVEL, MAX_LEVEL) + 3) as usize]
+    at_level(&LEVEL_MULT, level)
 }
 
 // ---- track kinds (T-2921 section 5, T-2925) ----
@@ -327,8 +380,8 @@ pub struct TrackSpec {
     pub family: u8,
     pub v_cap_kmh: f64,
     pub min_radius: f64,
-    /// Price multiplier per level, index `level + 3`, in the units of `LEVEL_MULT`.
-    pub level_mult: [f64; 7],
+    /// Price multiplier per level, -5 to +5 (`at_level`), in the units of `LEVEL_MULT`.
+    pub level_mult: [f64; LEVELS],
     /// What terrain (hills, mountains) and what water add to a level's multiplier are scaled by.
     pub terrain_mult: f64,
     pub water_mult: f64,
@@ -353,8 +406,18 @@ pub struct TrackSpec {
     pub car: CarSpec,
 }
 
-const fn scaled(m: [f64; 7], k: f64) -> [f64; 7] {
-    [m[0] * k, m[1] * k, m[2] * k, m[3] * k, m[4] * k, m[5] * k, m[6] * k]
+/// Tram track's multipliers by level: rail's less 0.4 off the ground (T-2926), on streets 0.1 at ground (T-2927).
+const TRAM_MULT: [f64; LEVELS] = [2.4, 2.0, 1.6, 1.2, 0.6, 0.5, 0.6, 1.1, 1.6, 2.1, 2.6];
+const STREET_TRAM_MULT: [f64; LEVELS] = [2.4, 2.0, 1.6, 1.2, 0.6, 0.1, 0.6, 1.1, 1.6, 2.1, 2.6];
+
+const fn scaled(m: [f64; LEVELS], k: f64) -> [f64; LEVELS] {
+    let mut out = m;
+    let mut i = 0;
+    while i < LEVELS {
+        out[i] = m[i] * k;
+        i += 1;
+    }
+    out
 }
 
 pub static TRACK_SPECS: [TrackSpec; TRACK_KINDS] = [
@@ -404,7 +467,7 @@ pub static TRACK_SPECS: [TrackSpec; TRACK_KINDS] = [
         family: 1,
         v_cap_kmh: 60.0,
         min_radius: TRAM_MIN_RADIUS,
-        level_mult: [1.6, 1.2, 0.6, 0.1, 0.6, 1.1, 1.6],
+        level_mult: STREET_TRAM_MULT,
         // T-2928: half the water street tram track pays (Anita, 2026-11-09)
         terrain_mult: TRAM_TERRAIN,
         water_mult: 0.5,
@@ -427,7 +490,7 @@ pub static TRACK_SPECS: [TrackSpec; TRACK_KINDS] = [
         family: 1,
         v_cap_kmh: TRAM_V_CAP_KMH,
         min_radius: TRAM_MIN_RADIUS,
-        level_mult: [1.6, 1.2, 0.6, 0.5, 0.6, 1.1, 1.6],
+        level_mult: TRAM_MULT,
         terrain_mult: TRAM_TERRAIN,
         water_mult: 1.0,
         price_scale: 1.0,
@@ -450,7 +513,7 @@ pub static TRACK_SPECS: [TrackSpec; TRACK_KINDS] = [
         family: 2,
         v_cap_kmh: BUSWAY_KMH,
         min_radius: BUSWAY_MIN_RADIUS,
-        level_mult: scaled([1.6, 1.2, 0.6, 0.5, 0.6, 1.1, 1.6], BUSWAY_COST),
+        level_mult: scaled(TRAM_MULT, BUSWAY_COST),
         terrain_mult: TRAM_TERRAIN,
         water_mult: 1.0,
         price_scale: 1.0,
@@ -485,6 +548,13 @@ impl TrackKind {
         self.spec().v_cap_kmh / 3.6
     }
 
+    /// Top speed of this kind of track along an alignment with height breakpoints `vert`, m/s: street
+    /// tram track keeps its 60 km/h only at grade; raised or sunk it is priced as tram track and
+    /// takes tram track's cap (T-4438, Anita 2026-11-27).
+    pub fn v_cap_on(self, vert: &[[f64; 2]]) -> f64 {
+        if self == TrackKind::StreetTram && super::roads::off_ground(vert) { TrackKind::Tram.v_cap() } else { self.v_cap() }
+    }
+
     pub fn is_hsr(self) -> bool {
         self == TrackKind::HighSpeed
     }
@@ -499,9 +569,14 @@ impl TrackKind {
         self.spec().family == 1
     }
 
-    /// T-3027: the shortest ramp per level this kind takes where room is short, m.
+    /// T-3027, T-6484: the shortest ramp per level this kind takes where room is tight, m.
     pub fn ramp_floor(self) -> f64 {
         if self.spec().family != 0 { TRAM_RAMP_FLOOR } else { RAMP_FLOOR }
+    }
+
+    /// T-6484: the least ramp length per level this kind aims for where there is room, m.
+    pub fn ramp_aim_floor(self) -> f64 {
+        if self.spec().family != 0 { TRAM_RAMP_AIM_FLOOR } else { RAMP_AIM_FLOOR }
     }
 
     /// The kind a high-speed flag stands for.
@@ -516,22 +591,22 @@ impl TrackKind {
 pub const SECTION_BASE_S: f64 = 70.0;
 /// Signalling braking rate behind the block length term `v / 0.6`.
 pub const SIGNAL_BRAKE: f64 = 0.6;
-pub const SINGLE_TRACK_MARGIN_S: f64 = 240.0;
+pub const SINGLE_TRACK_MARGIN_S: f64 = 120.0;
 pub const PLATFORM_MARGIN_S: f64 = 60.0;
 pub const PASSING_S: f64 = 40.0;
 pub const TERMINUS_MARGIN_S: f64 = 60.0;
+/// Extra time per turn standing on another line's platform track, s: a 150 m train plus a 60 m crossover at ~30 km/h
+/// clears the other track's fouling points in ~25 s.
+pub const CROSS_TURN_S: f64 = 25.0;
 pub const CONFLICT_S: f64 = 120.0;
-/// A reversal's cost to the route search (s) and its least cost to the stop insertion (m; more on
-/// a longer route, `order_cost`), so a route without one wins unless it is much longer (T-797).
-pub const REVERSAL_SEARCH_S: f64 = 600.0;
-pub const REVERSAL_INSERT_M: f64 = 5000.0;
-/// How much more track time a loop's closing hop may take to carry on round rather than turn back
-/// at the first stop (T-3021): about the turnaround it saves and two minutes, the slack a turn
-/// round a loop at a line's end is allowed (`turn_allowance`).
-pub const CARRY_SLACK_S: f64 = 300.0;
-/// A turn round a loop at a line's end may make its round trip this much longer, s, or 10%
-/// (T-3021).
-pub const TURN_SLACK_S: f64 = 120.0;
+/// The least a train stands at its last stop when its own timetable ran longer than the slot's (s): it takes its next
+/// departure as the slot's train would where this allows.
+pub const TURN_MIN_S: f64 = 60.0;
+/// T-5415: what an unbuilt crossover costs the full-cycle search on top of its running time, once however often the
+/// cycle crosses it (s): an existing turnback wins every tie, and every near-tie inside this.
+pub const XO_TIE_S: f64 = 20.0;
+/// The most states one full-cycle pass settles across all starts before returning its best cycle so far.
+pub const CYCLE_SETTLE_MAX: usize = 200_000;
 /// How far short of a bare track end a reversing train's tail stops, m (T-797 B3).
 pub const BARE_END_CLEAR_M: f64 = 20.0;
 pub const KINGMAN_C0: f64 = 0.2;
@@ -574,12 +649,6 @@ pub const ROWS: usize = 3;
 /// read, so a game of 3-row lines costs what three levels did. The app's copy is
 /// app/src/map/profiles.ts `SLOTS` (a trip's profile is `(line * 2 + run) * SLOTS + slot`).
 pub const SLOTS: usize = 5;
-/// The five periods of SPEC 4.2 in the demand kernel's order (morning peak, midday, evening
-/// peak, evening, night): start and end hour, and which row schedules them. High runs 6-20,
-/// medium 20-24, low 0-6 (Anita, 2026-10-27, T-1536). A row is a set of whole periods: demand
-/// solves each period on its own row's trains.
-pub const PERIOD_HOURS: [(f64, f64); 5] = [(6.0, 10.0), (10.0, 16.0), (16.0, 20.0), (20.0, 24.0), (0.0, 6.0)];
-pub const PERIOD_ROW: [usize; 5] = [0, 0, 0, 1, 2];
 /// The slot that serves each period when every line sets three rows: its row's first period's.
 pub const PERIOD_SLOT_3: [usize; 5] = if SLOTS == 5 { [0, 0, 0, 3, 4] } else { [0, 0, 0, 1, 2] };
 /// The slot each row is kept in (its first period's), for a line of three rows.
@@ -726,9 +795,14 @@ pub fn row_of_day(day: i64) -> usize {
         _ => WEEKDAYS,
     }
 }
-/// Each period's busiest hour against its mean hour (T-087): how riders arrive over it (the
-/// boarding account's shape, demand's crowding).
-pub const PEAK_HOUR_FACTOR: [f32; 5] = [1.4, 1.15, 1.4, 1.3, 1.5];
+/// The first local game day at or after `from` whose plain-week kind (`row_of_day`) is `row`.
+pub fn first_day_of_row(from: i64, row: usize) -> i64 {
+    let mut day = from;
+    while row_of_day(day) != row {
+        day += 1;
+    }
+    day
+}
 /// Kinds of day (T-260, T-262, T-264, T-1373): weekday 0, Saturday 1, Sunday 2, a superholiday's
 /// away day 3, going-out day 4 and coming-back day 5. Game day 1, a new game's first, is a Monday,
 /// so days 6 and 7 of each week are Saturday and Sunday where a line's country says nothing else
@@ -745,22 +819,26 @@ pub fn day_kind_at(t: f64) -> usize {
     }
 }
 
-pub const EARTH_R: f64 = 6371008.8;
-
 /// Round to the placement grid (1 mm).
 pub fn quant(v: f64) -> f64 {
     (v / QUANT).round() * QUANT
 }
 
+/// A radius recovered from curvature can fall just below its original grid line.
+pub(super) fn floor_mm(v: f64) -> f64 {
+    ((v / QUANT) + 1e-6).floor() * QUANT
+}
+
 #[cfg(test)]
 mod kind_tests {
     use super::*;
+    use crate::track::lv::Lv;
 
     #[test]
     fn regular_and_high_speed_rows_are_the_old_constants() {
         let (r, h) = (TrackKind::Regular.spec(), TrackKind::HighSpeed.spec());
         assert_eq!(r.level_mult, LEVEL_MULT);
-        for i in 0..7 {
+        for i in 0..LEVELS {
             assert_eq!(h.level_mult[i], LEVEL_MULT[i] * HSR_COST);
         }
         assert_eq!((TrackKind::Regular.v_cap(), TrackKind::HighSpeed.v_cap()), (V_TOP, V_HSR));
@@ -773,10 +851,22 @@ mod kind_tests {
     }
 
     #[test]
+    fn street_tram_keeps_60_only_at_grade() {
+        let st = TrackKind::StreetTram;
+        let (flat, up, down, ramp) = ([[0.0, 0.0], [100.0, 0.0]], [[0.0, 7.0], [100.0, 7.0]], [[0.0, -7.0], [100.0, -7.0]], [[0.0, 0.0], [100.0, 7.0]]);
+        assert_eq!((st.v_cap_on(&flat) * 3.6).round(), 60.0);
+        assert_eq!((st.v_cap_on(&ramp) * 3.6).round(), 60.0);
+        assert_eq!((st.v_cap_on(&up) * 3.6).round(), 75.0);
+        assert_eq!((st.v_cap_on(&down) * 3.6).round(), 75.0);
+        assert_eq!((TrackKind::Regular.v_cap_on(&up) * 3.6).round(), 160.0);
+    }
+
+    #[test]
     fn tram_rows_hold_annitas_prices() {
         let (s, t) = (TrackKind::StreetTram.spec(), TrackKind::Tram.spec());
-        assert_eq!(s.level_mult, [1.6, 1.2, 0.6, 0.1, 0.6, 1.1, 1.6]);
-        assert_eq!(t.level_mult, [1.6, 1.2, 0.6, 0.5, 0.6, 1.1, 1.6]);
+        // the old -3 .. +3 prices, then T-3691: the same 0.4 under rail off the ground at -5, -4, +4 and +5
+        assert_eq!(s.level_mult, [2.4, 2.0, 1.6, 1.2, 0.6, 0.1, 0.6, 1.1, 1.6, 2.1, 2.6]);
+        assert_eq!(t.level_mult, [2.4, 2.0, 1.6, 1.2, 0.6, 0.5, 0.6, 1.1, 1.6, 2.1, 2.6]);
         assert_eq!((s.upkeep, t.upkeep), (0.6, 1.0));
         assert_eq!((s.v_cap_kmh, t.v_cap_kmh), (60.0, 75.0));
         assert!(!s.road_crossings && !t.road_crossings);
@@ -800,7 +890,7 @@ mod kind_tests {
         assert!((track_cost(1000.0, &flat, &[], 2, TrackKind::Regular) - 37.5).abs() < 1e-9);
         // T-3378: a busway, two thirds of off-road tram track: US$25M a km at ground, 30 a level up
         assert!((track_cost(1000.0, &flat, &[], 2, TrackKind::Busway) - 25.0).abs() < 1e-9);
-        assert!((TrackKind::Busway.spec().level_mult[4] * BASE_COST_PER_KM - 30.0).abs() < 1e-9);
+        assert!((at_level(&TrackKind::Busway.spec().level_mult, 1) * BASE_COST_PER_KM - 30.0).abs() < 1e-9);
         assert!(TrackKind::Busway.is_busway() && TrackKind::Busway.spec().upkeep == TrackKind::Tram.spec().upkeep);
         // T-2928: over water street tram track pays half water's 2.5, off-street tram track all of it
         let wet = [[0.0, 1000.0]];
@@ -814,11 +904,11 @@ mod kind_tests {
         let mut net = Network::new_in(FrameKind::Merc, 0.0, 0.0, false);
         for x in [0.0f64, 500.0, 1000.0] {
             let n = net.alloc_node();
-            net.set_node(n, Some(NodeData { x, y: 0.0, level: 0, flying: false })).unwrap();
+            net.set_node(n, Some(NodeData { x, y: 0.0, level: Lv::of(0), flying: false })).unwrap();
         }
         for (k, kind) in kinds.into_iter().enumerate() {
             let e = net.alloc_edge();
-            net.set_edge(e, Some(EdgeData { a: k as u32, b: k as u32 + 1, tracks: 2, pis: vec![], built: false, off: false, thru: vec![], crossover: false, kind, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 })).unwrap();
+            net.set_edge(e, Some(EdgeData { a: k as u32, b: k as u32 + 1, tracks: crate::track::tracks::Tracks::new(2), pis: vec![], built: false, off: false, thru: vec![], kind, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
         }
         net
     }

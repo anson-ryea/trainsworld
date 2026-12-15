@@ -27,7 +27,11 @@ import time
 import unicodedata
 from pathlib import Path
 
-import simbin
+# a script run as `python -I` has no script folder on sys.path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import shared_lock  # noqa: E402
+import simbin  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 REG = ROOT / "app/src/game/registry.json"
@@ -71,8 +75,8 @@ def people_within(pid):
     be read (a night run may be rewriting it)."""
     try:
         import numpy as np
-        d = json.loads((PACKS / f"{pid}.json").read_text(encoding="utf-8"))
-        raw = (PACKS / f"{pid}.bin").read_bytes()
+        d = shared_lock.read_json(PACKS / f"{pid}.json")
+        raw = shared_lock.read_bytes(PACKS / f"{pid}.bin")
         a = {x["name"]: np.frombuffer(raw, dtype=DTYPES[x["dtype"]], count=x["count"], offset=x["offset"])
              for x in d["arrays"] if x["name"] in ("x_m", "y_m", "pop")}
         o = d["origin"]
@@ -86,31 +90,39 @@ def people_within(pid):
     return within
 
 
-def centre(c):
-    """The start's centre: for a metro (kind "city"), the OSM city or town in its own place list
-    named as it is (the part before any bracket or comma: "Rotterdam [The Hague]", "Washington, DC"),
-    the nearest such within CENTRE_REACH_KM of the registry centre (OSM also has a metro label node:
-    Sydney's is 38 km west of the city) whose circle holds CENTRE_MIN_PEOPLE of the registry
-    centre's circle's people; else, and for every zone, the registry centre. Some registry centres
-    are far from their city's (Atlanta 23 km, Oklahoma City 31; notes/T-2690.md)."""
+def named_places(c):
+    """The OSM cities and towns in the row's own place list named as it is (the part before any bracket or
+    comma: "Rotterdam [The Hague]", "Washington, DC"), nearest the registry centre first: [(km, lon, lat)]."""
     lon, lat = c["center"]
     f = PACKS / f"{c['id']}.places.json"
-    if c.get("kind") == "zone" or not f.exists():
-        return lon, lat, False
-    d = json.loads(f.read_text(encoding="utf-8"))
+    if not f.exists():
+        return []
+    d = shared_lock.read_json(f)
     want = _fold(re.split(r"[\[,(]", c["name"])[0])
     found = []
     for name, k, plon, plat, pop, *rest in d["places"]:
         if d["kinds"][k] not in ("city", "town") or want not in {_fold(n) for n in [name, *(rest[0] if rest else [])]}:
             continue
-        km = math.hypot((plon - lon) * 111.32 * math.cos(math.radians(lat)), (plat - lat) * 111.32)
-        if km <= CENTRE_REACH_KM:
-            found.append((km, plon, plat))
+        found.append((math.hypot((plon - lon) * 111.32 * math.cos(math.radians(lat)), (plat - lat) * 111.32), plon, plat))
+    return sorted(found)
+
+
+def centre(c, reach=CENTRE_REACH_KM, zones=False):
+    """The start's centre: for a metro (kind "city"; with `zones`, a zone too), the nearest OSM city or town of
+    its name (`named_places`) within `reach` km of the registry centre (OSM also has a metro label node: Sydney's
+    is 38 km west of the city) whose circle holds CENTRE_MIN_PEOPLE of the registry centre's circle's people;
+    else, and for a zone unless `zones`, the registry centre. Some registry centres are far from their city's
+    (Atlanta 23 km, Oklahoma City 31; notes/T-2690.md); checks/town_centres.py moves the ones off their town
+    (T-3661)."""
+    lon, lat = c["center"]
+    if c.get("kind") == "zone" and not zones:
+        return lon, lat, False
+    found = [p for p in named_places(c) if p[0] <= reach]
     if not found:
         return lon, lat, False
     within = people_within(c["id"])
     floor = within(lon, lat) * CENTRE_MIN_PEOPLE if within else 0
-    for km, plon, plat in sorted(found):
+    for km, plon, plat in found:
         if not within or within(plon, plat) >= floor:
             return plon, plat, True
     return lon, lat, False

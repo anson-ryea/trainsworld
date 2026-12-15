@@ -9,7 +9,7 @@
 // From the maps root, on a Vite of your own:
 //   node trainworld/checks/t3241-rebuild-stations.mjs [dev url]
 // About a minute.
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -59,13 +59,13 @@ const build = (xs, dy, stops, extra) => page.evaluate(async ([c, xs, dy, stops, 
   for (let i = 1; i < xs.length; i++) {
     const pis = xs[i].corner ? [{ ...P(xs[i].corner[0], dy + xs[i].corner[1]), level: 0 }] : [];
     const x = xs[i].x ?? xs[i];
-    res.push(await cl.edit({ op: 'route', from, to: { kind: 'free', ...P(x), level: 0 }, pis, single: false })); await pause(250);
+    res.push(await cl.edit({ op: 'route', from, to: { kind: 'free', ...P(x), level: 0 }, pis, tracks: 2 })); await pause(250);
     from = { kind: 'node', node: near(P(x)) };
   }
   const xOf = (v) => v.x ?? v;
   const nodes = xs.map((v) => near(P(xOf(v))));
   if (extra) {
-    res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[extra.from] }, to: { kind: 'free', ...P(extra.to[0], dy + extra.to[1]), level: 0 }, pis: [], single: false })); await pause(250);
+    res.push(await cl.edit({ op: 'route', from: { kind: 'node', node: nodes[extra.from] }, to: { kind: 'free', ...P(extra.to[0], dy + extra.to[1]), level: 0 }, pis: [], tracks: 2 })); await pause(250);
   }
   const st = stops.map((i) => nodes[i]);
   for (const n of st) { res.push(await cl.edit({ op: 'addStation', at: { kind: 'node', node: n }, platform: 160, name: '' })); await pause(200); }
@@ -80,7 +80,7 @@ const lngAt = (dx) => C[0] + dx / (111320 * Math.cos((C[1] * Math.PI) / 180));
 const latAt = (dy) => C[1] + dy / 110540;
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
   await page.evaluate(async () => { (await import('/src/game/ui.ts')).tool.value = 'blueprint'; });
 

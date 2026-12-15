@@ -8,9 +8,10 @@ import { t, type MessageKey } from "../i18n";
 import { TripSplitGraph } from "./TripSplitGraph";
 import { mobileDevice } from "../workers/deviceMemory";
 import { marketOff } from "../game/ui";
+import { MODES, modeShown } from "../game/modes";
 import { tripView } from "../game/trip";
 import { shownPeriod } from "../map/tripView";
-import { ACTION_KEYS, BUS_KEY, DEMAND_KEY, HELP_KEY, HIDE_UI_KEY, RENAME_KEY, SWITCH_PICK_KEY, TAB_KEYS, TOOL_KEYS, TOOLS, TRIP_KEY } from "./toolKeys";
+import { ACTION_KEYS, DEMAND_KEY, HELP_KEY, HIDE_UI_KEY, LEVEL_BUMP_KEYS, RENAME_KEY, SWITCH_PICK_KEY, TAB_KEYS, TOOL_KEYS, TOOLS, POINT_KEY, TRIP_KEY } from "./toolKeys";
 import { Icon } from "./widgets";
 
 export const helpOpen = signal(false);
@@ -49,9 +50,9 @@ function questions(): [string, string][] {
   const [, deleteName, , deleteKey] = TOOLS.find(([id]) => id === "delete")!;
   const copy = m(t("busInspector.copy"));
   const list: [string, string][] = [
-    [t("help.qInstallApp"), t("help.aInstallApp")],
     [t("help.qBranch"), t("help.aBranch", { copy })],
     [t("help.qExpress"), t("help.aExpress", { copy })],
+    [t("help.qLimitedExpress"), t("help.aLimitedExpress", { copy, fare: m(t("lineMoney.fare")) })],
     [t("help.qLoop"), t("help.aLoop", { touch })],
     [t("help.qGroup"), t("help.aGroup")],
   ];
@@ -59,7 +60,6 @@ function questions(): [string, string][] {
   list.push(
     [t("help.qRebuild"), t("help.aRebuild", { touch, tool: m(selectName), key: m(selectKey), rebuild: m(t("blueprint.rebuild")) })],
     [t("help.qEditTrack"), t("help.aEditTrack", { touch, del: m(deleteName), delKey: m(deleteKey), tool: m(selectName), key: m(selectKey), rebuild: m(t("blueprint.rebuild")), remove: m(t("blueprint.remove")) })],
-    [t("help.qFourTracks"), t("help.aFourTracks")],
     // T-3527: "Recalculate trips while paused" is on by default, so pausing alone still works trips out after each edit
     [t("help.qRecalc"), t("help.aRecalc", { setting: m(t("settingsTab.recalcWhilePaused")) })],
     [t("help.qTripMode"), t("help.aTripMode", { touch, homes: m(t("demandSelector.homes")), destinations: m(t("demandSelector.destinations")), total: m(t("demandSelector.total")) })],
@@ -67,6 +67,7 @@ function questions(): [string, string][] {
     [t("help.qLoseMoneyIntercity"), t("help.aLoseMoneyIntercity")],
     [t("help.qLeftBehind"), t("help.aLeftBehind")],
     [t("help.qWeekend"), t("help.aWeekend", { schedule: m(t("schedule.title")) })],
+    [t("help.qInstallApp"), t("help.aInstallApp")],
   );
   return list;
 }
@@ -75,79 +76,96 @@ const keyOf = (act: string) => Object.keys(ACTION_KEYS).find((k) => ACTION_KEYS[
 const toolKeys = Object.keys(TOOL_KEYS).join(", ");
 const tabKeys = Object.keys(TAB_KEYS).map((k) => k.toUpperCase()).join(", ");
 
-/** T-2863: on a phone or tablet, only the rows a finger can do (no keys, no modifiers, no right button) */
+/** T-2863, T-4482: on a phone or tablet, only the rows a finger can do (no keys, no modifiers, no right button);
+ * route-point rows follow the Build tab's mode gear, and a heading left with no rows is omitted. */
 function phoneSections(): [string, [string, string][]][] {
-  return [
-  [t("help.bubblesHead"), [
-    [t("help.holdDrag"), t("help.boxFromBubble")],
-  ]],
-  [t("help.buildingHead"), [
-    [t("help.holdBus"), t("help.doDelete")],
-    [t("help.dragBusPoint"), t("help.doMove")],
-    [t("help.clickBusEnd"), t("help.drawFromEnd")],
-  ]],
-  [t("help.panelsHead"), [
-    [t("help.dblFare"), t("help.doRemove")],
-    [t("help.dblName"), t("help.doRename")],
-    [t("help.dblRow"), t("help.findOnMap")],
-  ]],
+  const bus = modeShown("bus");
+  const anyRoute = MODES.some((m) => m.key !== undefined && modeShown(m.id));
+  const building: [string, string][] = [];
+  if (anyRoute) building.push([t("help.holdBus"), t("help.doDelete")]);
+  if (bus) building.push([t("help.dragBusPoint"), t("help.doMove")]);
+  if (anyRoute) building.push([t("help.clickBusEnd"), t("help.drawFromEnd")]);
+  const all: [string, [string, string][]][] = [
+    [t("help.bubblesHead"), [
+      [t("help.holdDrag"), t("help.boxFromBubble")],
+    ]],
+    [t("help.buildingHead"), building],
+    [t("help.panelsHead"), [
+      [t("help.dblFare"), t("help.doRemove")],
+      [t("help.dblName"), t("help.doRename")],
+      [t("help.dblRow"), t("help.findOnMap")],
+    ]],
   ];
+  return all.filter(([, rows]) => rows.length > 0);
 }
 
 function sections(): [string, [string, string][]][] {
   if (mobileDevice()) return phoneSections();
-  return [
-  [t("help.mapHead"), [
-    [t("help.rightDragCtrl"), t("help.rotate")],
-  ]],
-  [t("help.bubblesHead"), [
-    [t("help.shiftDrag"), t("help.boxSelect")],
-    [t("help.holdDrag"), t("help.boxFromBubble")],
-    [t("help.shiftClick"), t("help.addBubble")],
-    [t("help.shiftDragFar"), t("help.exploreTrips")],
-  ]],
-  [t("help.buildingHead"), [
+  const bus = modeShown("bus");
+  const ferry = modeShown("ferry");
+  const anyRoute = MODES.some((m) => m.key !== undefined && modeShown(m.id));
+  const building: [string, string][] = [
     [t("help.shiftClick"), t("help.placeTrack")],
-    [t("help.shiftClick"), t("help.addFerryWay")],
-    [t("help.doubleClickEnter"), t("help.stopDrawing")],
-    [t("help.backspaceRight"), t("help.undoPiece")],
-    [t("help.dblTrack"), t("help.addPoint")],
-    [t("help.rightClickBus"), t("help.doDelete")],
-    [t("help.dragBusPoint"), t("help.doMove")],
-    [t("help.clickBusEnd"), t("help.drawFromEnd")],
+  ];
+  if (ferry) building.push([t("help.shiftClick"), t("help.addFerryWay")]);
+  building.push(
+    [t("help.doubleClickEnter"), t(bus ? "help.stopDrawing" : "help.stopDrawingTrack")],
+    [t("help.backspaceRight"), t(bus ? "help.undoPiece" : "help.undoTrackPiece")],
+  );
+  if (anyRoute) building.push([t("help.rightClickBus"), t("help.doDelete")]);
+  if (bus) building.push([t("help.dragBusPoint"), t("help.doMove")]);
+  if (anyRoute) building.push([t("help.clickBusEnd"), t("help.drawFromEnd")]);
+  building.push(
     [t("help.capsLock"), t("help.keepPlacing")],
     [t("help.rightDrag"), t("help.moveMapBlueprint")],
     [SWITCH_PICK_KEY.toUpperCase(), t("help.togglePicked")],
     [t("help.keyDelete"), t("help.removePicked")],
-  ]],
-  [t("help.keysHead"), [
-    [t("help.shift17"), t("help.levels")],
-    [tabKeys, t("help.tabs")],
-    [toolKeys, t("help.tools")],
-    [TRIP_KEY.toUpperCase(), t("help.exploreTrip")],
-    [DEMAND_KEY.toUpperCase(), t("help.cycleDemand")],
-    [keyOf("newLine"), t("help.newLine")],
-    [BUS_KEY.toUpperCase(), t("help.newBusLine")],
-    [keyOf("editStops"), t("help.editStops")],
-    [keyOf("addPassed"), t("help.addPassed")],
-    [keyOf("construct"), t("help.construct")],
-    [t("help.space"), t("help.pause")],
-    [", .", t("help.speedKeys")], // i18n-ignore
-    ["Ctrl Z, Ctrl Y", t("help.undoRedo")], // i18n-ignore
-    ["Ctrl S", t("help.saveNow")], // i18n-ignore
-    ["/, Ctrl K, Ctrl F", t("help.find")], // i18n-ignore
-    [RENAME_KEY.toUpperCase(), t("help.renameStation")],
-    [HIDE_UI_KEY, t("help.hideUi")],
-    [HELP_KEY, t("help.openHelp")],
-    [t("help.esc"), t("help.back")],
-  ]],
-  [t("help.panelsHead"), [
-    [t("help.dblFare"), t("help.doRemove")],
-    [t("help.dblName"), t("help.doRename")],
-    [t("help.dblRow"), t("help.findOnMap")],
-    [t("help.stepTrains"), t("help.stepBy")],
-  ]],
+  );
+  const routeKeys: [string, string][] = MODES
+    .filter((m) => m.key && m.keyHelp && modeShown(m.id))
+    .map((m) => [m.key!.toUpperCase(), t(m.keyHelp!)]);
+  const all: [string, [string, string][]][] = [
+    [t("help.mapHead"), [
+      [t("help.rightDragCtrl"), t("help.rotate")],
+    ]],
+    [t("help.bubblesHead"), [
+      [t("help.shiftDrag"), t("help.boxSelect")],
+      [t("help.holdDrag"), t("help.boxFromBubble")],
+      [t("help.shiftClick"), t("help.addBubble")],
+      [t("help.shiftDragFar"), t("help.exploreTrips")],
+    ]],
+    [t("help.buildingHead"), building],
+    [t("help.keysHead"), [
+      [t("help.shift17"), t("help.levels")],
+      [LEVEL_BUMP_KEYS, t("help.levelBump")],
+      [tabKeys, t("help.tabs")],
+      [toolKeys, t("help.tools")],
+      [TRIP_KEY.toUpperCase(), t("help.exploreTrip")],
+      [POINT_KEY.toUpperCase(), t("help.addPoint")],
+      [DEMAND_KEY.toUpperCase(), t("help.cycleDemand")],
+      [keyOf("newLine"), t("help.newLine")],
+      ...routeKeys,
+      [keyOf("editStops"), t("help.editStops")],
+      [keyOf("addPassed"), t("help.addPassed")],
+      [keyOf("construct"), t("help.construct")],
+      [t("help.space"), t("help.pause")],
+      [", .", t("help.speedKeys")], // i18n-ignore
+      ["Ctrl Z, Ctrl Y", t("help.undoRedo")], // i18n-ignore
+      ["Ctrl S", t("help.saveNow")], // i18n-ignore
+      ["/, Ctrl K, Ctrl F", t("help.find")], // i18n-ignore
+      [RENAME_KEY.toUpperCase(), t("help.renameStation")],
+      [HIDE_UI_KEY, t("help.hideUi")],
+      [HELP_KEY, t("help.openHelp")],
+      [t("help.esc"), t("help.back")],
+    ]],
+    [t("help.panelsHead"), [
+      [t("help.dblFare"), t("help.doRemove")],
+      [t("help.dblName"), t("help.doRename")],
+      [t("help.dblRow"), t("help.findOnMap")],
+      [t("help.stepTrains"), t("help.stepBy")],
+    ]],
   ];
+  return all.filter(([, rows]) => rows.length > 0);
 }
 
 /** T-2264: the explainer opened by the trip panel's "?" beside the effective time. It sits where the help panel

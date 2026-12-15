@@ -17,7 +17,7 @@ Its icon is a map folded in three panels (T-2615). Hover: "Show network diagram 
 nothing else is left for it to undo: a question, a drag and the selection come first (`main.ts`, T-2416).
 The diagram is a 2D canvas over the map; the dock and top bar stay, and the map's upper left gives way to
 the diagram's own row (`DiagramTopLeft`): a cross back to the map (hover "Show map (M)", T-2416), the
-mode buttons (below), the cities button ("Chosen cities" below), the water button, the line width slider (hover "Line width", T-2888), the
+mode buttons (below), the cities button ("Chosen cities" below), the water button, the line bullets button (hover "Show line bullets", T-5139), the bus-layout button when the network has both rail/tram and bus lines (hover "Redraw with buses", T-3947), the line width slider (hover "Line width", T-2888), the
 save button once a drawing is up, the busy tag, and during the first layout
 the demand status's tag: "Calculating diagram" and a thin loading bar (hover: its
 percent) fed by the layout worker's progress (T-2235; A to 0.2 of the layout, B to 0.7, the routing
@@ -52,6 +52,14 @@ zoom-out limit all of it stays in view; T-3825). A drawing that fits in the view
   `anitabuilder-diagram-width`. It scales the strokes, the stations' pills and passages and the casings
   (`widened` in draw.ts), at paint time only: the layout, the names' places and the pitch do not change, so the
   gap between neighbouring lines shrinks from 0.22 to 0.04 of a pitch at the largest. The saved picture follows it.
+- **Terminal line bullets** (T-5139): an optional toggle (`diagramBullets`, off by default, kept in localStorage as
+  `anitabuilder-diagram-bullets`) with a circled-1 icon and hover "Show line bullets". When on, `diagram/terminalBullets.ts`
+  paints small line bullets (`game/bullet.ts`, matching each line's colour and shape) near the terminal stations (and cut-city
+  stubs) of visible non-loop rail and tram lines at pitches of at least 2.5 CSS px. Lines ending at the same terminal are
+  grouped into a compact row (at most 4 per row, deduplicated by letter, colour and shape), placed off the pill along the
+  line's outward direction first or at the clearest octilinear spot off pills, station names, ribbons and other bullets;
+  unselected lines' bullets fade with the focus, clicking selects the line and hovering shows its tag. Drawn at paint time
+  only (instant toggle); the saved picture follows it.
 - **Save picture**: an icon button (download) with the hover "Save picture" saves the whole diagram,
   unselected, in the current theme, as "<game name> diagram.png" ("Network diagram.png" without a
   name), the busy tag saying "Saving picture" meanwhile. Its pitch is the largest names level of at
@@ -104,7 +112,13 @@ networks"). The rail lines alone make the graph, so a network's rail layout is t
 - **Thin, after the layout.** Once a region is laid out, the page sends the layout worker the bus and ferry lines of that
   region (a line goes with the region holding most of the stations it stops at, else most of its stops within 0.05
   degrees of the region's stations' box; `thinInputs` in view.ts), in its graph's metres. Each route is carried through
-  the map the carry made (`carryMap`), moved so it meets the pill of every station it stops at (a ferry port within 400 m
+  the map the carry made (`carryMap`; past the lattice as The rubber sheet's Past the lattice says), moved to agree
+  with the rail drawing (`railMap`, T-5647: the carry meets each station only roughly, so a bus ran a pitch or more off
+  the rail it follows or crosses). The drawing's difference from the carry is sampled at each station and along each
+  hop's ground track (every 100 m, at most 64 times a hop) and taken as straight between samples; a place takes each
+  such piece within 1.5 km at its nearest point, weighted 1/(d²+1) − 1/(1.5 km)², so a place on a hop's track goes to the
+  hop as drawn and a place over 1.5 km from all rail keeps the carry. Two hops on one ground track drawn apart (an
+  express over a local) share it, so a bus there goes between them. Built once per layout. The route is then moved so it meets the pill of every station it stops at (a ferry port within 400 m
   of a station drawn there counts as that station) and every other stop's own carried place (a ferry's route ends at its
   berth, its port is on land), the moves between two stops blended along the way; fitted with runs at 0, 45 and 90
   degrees between the stations (within 2 pitches, a ferry 4, corners rounded at 2 pitches), and posted back. Nothing is
@@ -125,11 +139,17 @@ networks"). The rail lines alone make the graph, so a network's rail layout is t
   (`busGraph`: their stops the nodes, a station's one per complex; each hop's route kept to 15 m), split into regions as
   rail is and laid out the same way, so they pull on their own layout; drawn as thin, their stops as the dots above, no
   names; a stop that is no station is not picked, as on the map.
+- **Redraw with buses** (T-3947): when a network has both rail/tram and bus lines, a toggle button on the top row
+  (hover "Redraw with buses"; off by default, not saved, reset on game load) manually starts a redraw that merges the
+  region's bus routes into its rail graph (`mergeBuses` in `busGraph.ts`; stops grouped through `busPlaces` so shared
+  corridors bundle neatly, bus-only stops given negative keys so they never collide with rail station ids, no names,
+  drawn as dots and unpickable; rail lines draw over bus lines with rail casings cutting them; ferries stay thin so they
+  keep their water routing). Toggling it back off returns to the cached rail-only layout.
 
 **Mode buttons** (Anita, 2026-11-17: "toggle their visibility, as well as tram and train visibility ... with buttons on
 the top. can use icons"): one per kind of line the network has (trains, trams, buses, ferries; none when it has one
 kind, and a kind hidden in another game then counts for nothing), each pressed while shown, hovers "Show trains",
-"Show trams", "Show buses", "Show ferries"; kept per browser as `anitabuilder-diagram-modes`. A **line hidden on the map** (the Lines tab's hide mode, Settings' buses and ferries switch)
+"Show trams", "Show buses", "Show ferries"; kept per browser as `anitabuilder-diagram-modes`. A **line hidden on the map** (the Lines tab's hide mode, Settings' Show modes)
 is left out the same way (T-3785). Both act at paint time: the line is not drawn, nor the pills and names of stations
 whose every line stopping there is left out, and it cannot be picked; the layout keeps the room it had, so a toggle is
 instant.
@@ -365,9 +385,12 @@ layout worker after the borders (names and anchors), chosen, sized and placed on
 Built in the clock worker after each network state while the diagram is shown, and posted as
 `diagramGraph` (`diagram/graph.ts`). Its nodes are station complexes (`complexOfNodes`), each keyed
 by its lowest station node id on the lines. Each rail line becomes the chain of complexes it runs
-through, first stop to last: its own path's stations, and the stations whose platform is within
+through, first stop to last: its own path's stations (a station at a piece's end, or placed on a piece without
+cutting it inside the stretch of it the line runs, T-4807), and the stations whose platform is within
 35 m of its track and parallel (within about 25 degrees), found from `corridors.ts`' beside table (a
-station's own edges' end samples name the edges beside it). A complex met again within 300 m with
+station's own edges' end samples name the edges beside it, a station placed on a piece the sample it is in). A stop
+none of that finds (its platform on a piece beside that no line runs on) goes where the sim puts it, its metres along
+the path (`stopS`). A complex met again within 300 m with
 one other between is met once. Edges join consecutive complexes of a chain and carry its lines, each with
 the stroke it is drawn in there (`stroke`): lines of one colour, both high-speed or both not, share one where
 at least half of the shorter one's track on that hop is track both run on (interlining); every other line has
@@ -456,7 +479,7 @@ those), so every browser, and the Node checks, lay a graph out to the same bits.
   either one's mean real hop keep at least their spacing (their half widths plus half the median hop) between
   them along their real bearing (weight 3), so a line of short hops beside one of long hops cannot carry its
   stations past the other's to the wrong side (T-2290). In A's last three rounds such a pair's offset across its
-  real bearing is also held at nothing (weight 1), so lines side by side are not sheared against each other (T-2520).
+  real bearing is also held at nothing (weight 1), so lines side by side are not sheared against each other (T-2520). The separation keeps them too (T-2293, below).
 - **Parallel hops** (T-2520): two hops are parallel on the ground when they share no station and no line, their
   bearings are within 15 degrees, each one's middle lies within 1 km of the other's line, and they overlap along it
   by at least half the shorter (Manhattan's avenue lines). Their targets are drawn at one scale: each hop's drawn
@@ -501,8 +524,10 @@ those), so every browser, and the Node checks, lay a graph out to the same bits.
   nothing, but keeps 2 pitches where the piece would then leave its end a way that folds a line (and a
   pass whose drawing folds a line its start did not is done again with both legs of those bent pieces
   kept so); unconnected stations within 1.25 times their spacing are pushed to 1.15
-  times it, and stations within their half width, the leg's and a pitch of another piece's leg are
-  pushed off it. These are linearised about the drawing, 10 rounds a pass. A first layout meets them by
+  times it, a pair of the Sides drawn nearer than their spacing along their real bearing (and not on one piece)
+  pushed to it (a first layout gives a pair at most 100 median hops in all, so pairs that cannot both be met, such
+  as two lines crossing on the ground, do not push the drawing apart), and stations within their half width, the
+  leg's and a pitch of another piece's leg are pushed off it. These are linearised about the drawing, 10 rounds a pass. A first layout meets them by
   sweeps of projections (each term not met moves its variables the least way); a rebuild by Hildreth's
   method from the last drawing (a new piece end, such as a line extended, starting at a neighbour's last place plus
   its routed offset from it, T-2556), which finds the drawing nearest it, each term's correction at most 0.3
@@ -543,7 +568,9 @@ notes/T-2580.md; below), in place of The layout's A and blocks' stage, the Zone 
 sheet is posted as a `sheet` message too, which the page keeps as `window.twSheet` for checks. The loading bar follows
 the sheet (a tenth), the lines and the carry (seven tenths) and the map.
 
-- **The field**: the scale each station asks (its room, `gap` and `core`, at the dial's 0.5), times its **centre
+- **The field**: the scale each station asks (its room, `gap` and `core`, at the dial's 0.5, with extra room at
+  multi-colour interchanges — `1.2` pitches per extra colour, up to `5` — so busy hubs have space for their bundles,
+  pills and name at the opening zoom, T-2246), times its **centre
   zoom** (T-3345, Anita, 2026-11-12: "ok can do bigger centers, looks nice"): the median distance to the 4th nearest
   station over its own, to the power 0.8, kept within 0.6 to 3, so a crowded core is drawn about twice as big per km as
   its lonely branches (London 1.45 to 1.98, New York 1.79 to 2.03); spread as a smooth field
@@ -553,7 +580,9 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   station is one with 2 others within 10 km (a lonely stop on a long line is not). Each column of the lattice whose
   middle is more than 10 km across from every network station has a rest width under its real width: past 10 km, 1 over
   it grows linearly with the distance, so the width halves every 20 drawn pitches at the floor's scale (twice the
-  field's own rate; T-2629), to 0.02 at least. Rows the same. Each cell's rest shape is its columns' width by its rows' height, and the
+  field's own rate; T-2629), to 0.02 at least; columns and rows within 30 km of a lonely station or its track keep at
+  least 0.2 so thin land along an intercity line (an isthmus like Panama) is not crushed below grid resolution
+  (T-3872). Rows the same. Each cell's rest shape is its columns' width by its rows' height, and the
   rounds below measure every cell's stretch and size against that shape, not the real square. Places, the lattice and
   the warp stay in real metres, so what follows the sheet is unchanged. On such a map, land farther than 25 km from
   every network station costs as little as water to stretch unevenly, even beside a lonely line or inside a zone with
@@ -578,7 +607,9 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
 - **The lines on the sheet**: the layout's octilinear stages (B, the snap, the routing, the separation, the order) run as a
   rebuild from the stations' sheet places, on the graph with those places (a pitch the sheet's pitch): each hop's target
   its length on the sheet (the dial at 0), no A and no blocks' stage, B holding each station to its sheet place at 2 (a
-  rebuild's 0.05), and the separation keeping near the sheet's places. None of the layout's own water terms; instead
+  rebuild's 0.05), multi-colour interchanges carrying extra half-width (`0.6` pitches per extra colour, up to `2.5`) and
+  the separation keeping near the sheet's places with a 2-hop cap (T-2246; an edit rebuild's is 0.3) so busy hubs clear
+  overlapping pills and leave pockets for their names. None of the layout's own water terms; instead
   **water-gap pairs**: each station (on land: its real place's, or the nearest land within 1 km) with its 6 nearest
   stations within 40 pitches on the sheet with water on the straight way between them on the ground keeps at least 0.8
   of their sheet gap along the sheet's direction between them, in B (weight 3) and as a term of the separation. So
@@ -599,6 +630,10 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   The solve runs in WASM (`sim/src/diagram.rs`, in the track module, which the diagram worker loads), with the same
   arithmetic in the same order as the JavaScript one in `sheetLines.ts`, so the same bits; `?perfOff=carryWasm` (or a
   module that does not load) solves in JavaScript.
+- **Past the lattice** (T-4806): a place past the lattice's box (the stations' box and its margin), such as a bus or ferry
+  route leaving the network or a far town, is mapped as the box's nearest point, then the rest of the way by the turn and
+  scale that best fit the whole lattice (`pastEdge` in sheet.ts), for the sheet's map and the carry alike. So it keeps
+  the way it lies from the network; the edge cell's own slope, over water that is nearly free, can point any way.
 - **The map**: a grid over the drawing (at most 4 million cells on a city map, 12 million on a country's) takes, cell by
   cell through the carried map's triangles, the ground under it: water, or the zone the land is in (the zones' outlines
   the page sends). On a map 600 km across or more, where a cell covers less ground than a raster cell (a city drawn
@@ -615,8 +650,9 @@ the sheet (a tenth), the lines and the carry (seven tenths) and the map.
   another country's coast where its masks stop (Korea and China round all Japan), which would show as land ending in
   straight lines; land the masks hold whole stays, of any size and with or without a station (Pennsylvania past the
   Delaware, Sado, Kunashir, Governors Island). Each station's pill and 1.5 pitches around it (at least half a pitch more than a cell) are land of its
-  own zone; a station still off its own land has its land carried to it a pill wide, from at most 8 pitches. Cleaned (water
-  meeting water only at a corner joined by a side; a 3 by 3 majority, which keeps a water cell joining water round it;
+  own zone; a station still off its own land has its land carried to it a pill wide, from at most 8 pitches. Cleaned
+  (corner-only water joined by a side only where the dry cell is backed by land, so a thin diagonal isthmus is not cut;
+  a 3 by 3 majority, which keeps both a water cell joining water around it and a land cell joining land around it;
   water under 40 square pitches and land with no station under 30 dropped, before the bands below and again after them).
   **The water stays joined** (T-3839, `sheetThin.ts` `rejoinWater`): water as carried that the pills and the cleaning
   took out where it joined two pieces of water (a pill's land across a narrow river, a thin piece's band falling short)

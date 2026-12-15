@@ -19,18 +19,14 @@ impl TrackApi {
     /// Add a blueprint port: its landing at (x, y) on the shore, its berth at (bx, by) in the water,
     /// within `ferry::BERTH_MAX_M` of it. 0 when added; `last_port` is then its node.
     pub fn add_port(&mut self, x: f64, y: f64, bx: f64, by: f64, name: String) -> u32 {
-        let node = self.w.net.alloc_node();
-        let fare = self.neighbour_fare(x, y);
-        let st = StationData { platform: ferry::PORT_PLATFORM, name, named: false, built: false, off: false, upgrades: 0, berth: Some([quant(bx), quant(by)]), day: 0, one: 0, fare, own: String::new(), road: None };
-        let op = Op::Batch(vec![Op::Node { id: node, data: Some(NodeData { x: quant(x), y: quant(y), level: 0, flying: false }) }, Op::Station { node, data: Some(st) }]);
-        let r = self.run(op);
-        if r == 0 {
-            self.last_port = node;
-        } else {
-            self.w.net.release_node(node);
-            self.last_port = u32::MAX;
-        }
+        let (r, node) = self.road_station(x, y, ferry::PORT_PLATFORM, name, None, Some([quant(bx), quant(by)]), false);
+        self.last_port = if r == 0 { node } else { u32::MAX };
         r
+    }
+    /// Whether `add_port` with these arguments would succeed, tried and rolled back (T-4989: the ghost); 0 when it would,
+    /// otherwise `issue_kinds()` says why.
+    pub fn preview_port(&mut self, x: f64, y: f64, bx: f64, by: f64) -> u32 {
+        self.road_station(x, y, ferry::PORT_PLATFORM, String::new(), None, Some([quant(bx), quant(by)]), true).0
     }
     /// The node of the port the last `add_port` added (`u32::MAX` if it was refused).
     pub fn last_port(&self) -> u32 {
@@ -45,7 +41,7 @@ impl TrackApi {
         if !self.w.net.is_port(node) {
             return vec![];
         }
-        self.w.net.node_berth[node as usize].map_or(vec![], |b| b.to_vec())
+        self.w.net.station_berth(node).map_or(vec![], |b| b.to_vec())
     }
     /// The live ports.
     pub fn ports(&self) -> Vec<u32> {
@@ -64,7 +60,7 @@ impl TrackApi {
         }
         let mut data = LineData {
             name, symbol: String::new(), colour, stops: ports.to_vec(), path: vec![], tph: [0.0; 3], trains: Some([0; 3]), auto: Some([high, medium, low]),
-            dwell_s, turnaround_s, cars: 1, fast: false, bus: None, ferry: Some(r), group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, hand: false, one_way: true, limit: 0, twin: Default::default(), weekend: Default::default(), ones: vec![], only: vec![], rows: 0, x: Default::default(), fare_dist: false,
+            dwell_s, turnaround_s, cars: 1, fast: false, bus: None, ferry: Some(r), group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, one_way: true, loop_kind: crate::track::net::LoopKind::None, limit: 0, weekend: Default::default(), only: vec![], rows: 0, x: Default::default(), fare_dist: false, exact: false, runs: [vec![], vec![]], vias: vec![], legacy_ends: vec![], xo_drops: vec![], back: None,
         };
         // T-3767: as a bus line's (`set_bus_line`)
         data.x = crate::track::net::Extra::of_high(&data);
@@ -92,7 +88,7 @@ impl TrackApi {
             return self.run(Op::Line { id, data: Some(d) });
         }
         ops.push(Op::Line { id, data: Some(d) });
-        self.run_charged(Op::Batch(ops))
+        self.commit(Op::Batch(ops), EditMode::charged())
     }
     /// T-3892: a ferry line's boat (`ferry::Boat`: 0 Small, 1 Medium, 2 Large), with the dwell and
     /// turnaround that boat starts with, as one edit (undone as one). Boats it needs beyond the spare
@@ -144,7 +140,7 @@ impl TrackApi {
         } else {
             0.0
         };
-        let mut new_ports: Vec<u32> = ports.iter().copied().filter(|&p| net.is_port(p) && !net.node_built[p as usize]).collect();
+        let mut new_ports: Vec<u32> = ports.iter().copied().filter(|&p| net.is_port(p) && !net.station_built(p)).collect();
         new_ports.sort_unstable();
         new_ports.dedup();
         vec![len, run, new_ports.len() as f64 * PORT_COST, ok as u8 as f64]

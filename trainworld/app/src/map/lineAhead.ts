@@ -5,11 +5,18 @@
 // player hid). An edge with a new look: its network strokes not drawn (the per-edge texture) and redrawn from the same
 // segments with the look changed. Station boxes are drawn by the station shader from `standInStations`.
 
-import { BAND_STRIDE } from "./lineBands";
-import { F_BLUEPRINT, F_BUSWAY, F_FADED, F_HSR, F_OFF, F_SPLIT, F_TRAM, type NetworkBuffers, type Strokes } from "./network";
+import { BAND_STRIDE, copyBands } from "./bandConstants";
+import { levelsCode } from "./levelCode";
+import { F_BLUEPRINT, F_BUSWAY, F_FADED, F_HSR, F_OFF, F_PLACEMENT, F_SPLIT, F_TRAM, type NetworkBuffers, type Strokes } from "./networkTypes";
 import { CHEVRON_STRIDE, oneWayTrackRuns, type OneWayEdge } from "./oneWayMarks";
-import { platformPoints, platformShape, PLATFORM_HALF_M, PLATFORM_POINTS, ST_ONE, ST_ONE_MID, ST_ONE_NEG, ST_TRAM } from "./stationGeometry";
+import { fractionAlong } from "./stationSnap";
+import { boxLineShape, platformPoints, PLATFORM_POINTS, spanBox, spanFlags, ST_ONE, ST_ONE_NEG, ST_TRAM } from "./stationGeometry";
 import type { EdgeLook, StationBox } from "../workers/protocol";
+
+/** T-6075: draw a rail line's changed path ahead of the calculated network (`aheadStrokes`, T-4114); off because
+ * bands, track choices and turnbacks make the uncalculated stand-in look wrong until the network replaces it. Line
+ * deletion (`edges: null`) still hides the line at the click. */
+export const LINE_PATH_AHEAD = false;
 
 /** what a line's strokes show of it: whether its trains run, high speed or tram trains */
 export interface AheadLook { running: boolean; fast: boolean; tram: boolean }
@@ -64,7 +71,7 @@ export function aheadStrokes(n: NetworkBuffers, ahead: ReadonlyMap<number, Ahead
   if (need.size) for (let j = 0; j < T.count; j++) for (const line of need.get(T.edge[j]) ?? []) add.push(j, line);
   const m = keep.length + add.length / 2;
   const lane = new Uint8Array(2 * m).fill(255), band = new Int16Array(BAND_STRIDE * m);
-  const out: Strokes = { seg: new Float32Array(4 * m), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), dist: new Float32Array(m), lane, band, count: m };
+  const out: Strokes = { seg: new Float32Array(4 * m), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), dist: new Float32Array(m), lane, band, bends: L.bends, count: m };
   let k = 0;
   for (const i of keep) {
     out.seg.set(L.seg.subarray(4 * i, 4 * i + 4), 4 * k);
@@ -129,9 +136,6 @@ export function edgesInStretches(n: NetworkBuffers, line: number, lo: number, hi
   return cut && keep.size ? keep : null;
 }
 
-/** `levelCode`'s inverse halves: a segment's level code from its start and end levels */
-const levelCode = (a: number, b: number) => (a + 4) * 32 * 256 + (b + 4) * 32;
-
 /** T-4145: stroke `i` of `s` with an edge's look: flags, level (`k` of `m` segments along the edge) and track count */
 function withLook(out: Strokes, k: number, look: EdgeLook, line: boolean, at: number, of: number) {
   let f = out.flags[k];
@@ -147,9 +151,20 @@ function withLook(out: Strokes, k: number, look: EdgeLook, line: boolean, at: nu
   out.flags[k] = f;
   if (look.level) {
     const [a, b] = look.level, t0 = of ? at / of : 0, t1 = of ? (at + 1) / of : 1;
-    out.level[k] = levelCode(Math.round(a + (b - a) * t0), Math.round(a + (b - a) * t1));
+    out.level[k] = levelsCode(Math.round(a + (b - a) * t0), Math.round(a + (b - a) * t1));
   }
-  if (look.tracks) out.lane![2 * k] = out.lane![2 * k + 1] = look.tracks === 2 ? 255 : 0;
+  if (look.tracks) out.lane![2 * k] = out.lane![2 * k + 1] = look.tracks >= 2 ? 255 : 0;
+}
+
+/** T-5816: the look stroke `k` of `s` takes where its edge's look has stretches (`spans`): in one, its track count over the
+ * look's, or null where no track is left; placed by its middle along the edge as drawn, as the delete tool's hover is */
+function lookAt(n: NetworkBuffers, s: Strokes, k: number, look: EdgeLook): EdgeLook | null {
+  const pts = look.spans && n.edgePts.get(s.edge[k]);
+  if (!pts) return look;
+  const f = fractionAlong(pts, (s.seg[4 * k] + s.seg[4 * k + 2]) / 2, (s.seg[4 * k + 1] + s.seg[4 * k + 3]) / 2);
+  let tracks: number | undefined;
+  for (const x of look.spans!) if (f >= x.from && f <= x.to) tracks = x.tracks;
+  return tracks === undefined ? look : tracks ? { ...look, tracks } : null;
 }
 
 /** T-4148: the one-way track chevrons drawn ahead of network `n`: its own without those on edges an edit sets one way
@@ -173,7 +188,7 @@ export function aheadChevrons(n: NetworkBuffers, edges: ReadonlyMap<number, Edge
   };
   for (let k = 0; k + CHEVRON_STRIDE <= base.length; k += CHEVRON_STRIDE) if (!on(base[k], base[k + 1])) keep.push(k);
   const fresh: number[] = [], runs: OneWayEdge[] = [];
-  for (const [e, way] of ways) if (way === 1 || way === 2) {
+  for (const [e, way] of ways) if (way === 1 || way === 2 || way === 3) {
     const list = idx.get(e), ends = edges.get(e)?.ends;
     if (list?.length && ends) runs.push({ a: ends[0], b: ends[1], way, strokes: pick(T, list) });
   }
@@ -192,7 +207,7 @@ export function aheadChevrons(n: NetworkBuffers, edges: ReadonlyMap<number, Edge
 /** Strokes `idx` of `s` copied out (lane and band where it has them). */
 function pick(s: Strokes, idx: number[]): Strokes {
   const m = idx.length, lane = new Uint8Array(2 * m).fill(255), band = new Int16Array(BAND_STRIDE * m);
-  const out: Strokes = { seg: new Float32Array(4 * m), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), dist: new Float32Array(m), lane, band, count: m };
+  const out: Strokes = { seg: new Float32Array(4 * m), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), dist: new Float32Array(m), lane, band, bends: s.bends, count: m };
   idx.forEach((i, k) => {
     out.seg.set(s.seg.subarray(4 * i, 4 * i + 4), 4 * k);
     out.colour[k] = s.colour[i];
@@ -210,6 +225,18 @@ function pick(s: Strokes, idx: number[]): Strokes {
 export function joinStrokes(parts: Strokes[]): Strokes {
   const m = parts.reduce((a, p) => a + p.count, 0);
   const out: Strokes = { seg: new Float32Array(4 * m), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), dist: new Float32Array(m), lane: new Uint8Array(2 * m).fill(255), band: new Int16Array(BAND_STRIDE * m), count: m };
+  // Several subsets can reference the same network. Only undo can bring another table.
+  const offsets = new Map<Float32Array, number>();
+  let size = 0;
+  for (const { bends } of parts) if (bends?.length && !offsets.has(bends)) {
+    offsets.set(bends, size / 2);
+    size += bends.length;
+  }
+  if (offsets.size === 1) out.bends = offsets.keys().next().value;
+  else if (size) {
+    out.bends = new Float32Array(size);
+    for (const [bends, start] of offsets) out.bends.set(bends, start * 2);
+  }
   let k = 0;
   for (const p of parts) {
     out.seg.set(p.seg.subarray(0, 4 * p.count), 4 * k);
@@ -219,7 +246,7 @@ export function joinStrokes(parts: Strokes[]): Strokes {
     out.flags.set(p.flags.subarray(0, p.count), k);
     out.dist.set(p.dist.subarray(0, p.count), k);
     if (p.lane) out.lane!.set(p.lane.subarray(0, 2 * p.count), 2 * k);
-    if (p.band) out.band!.set(p.band.subarray(0, BAND_STRIDE * p.count), BAND_STRIDE * k);
+    if (p.band) copyBands(out.band!, k, p.band, 0, p.count, p.bends && offsets.get(p.bends));
     k += p.count;
   }
   return out;
@@ -228,7 +255,9 @@ export function joinStrokes(parts: Strokes[]): Strokes {
 /** T-4145: the line and track strokes drawn ahead of network `n`: the lines' (`aheadStrokes`), and the network's own
  * strokes on edges with a new look, redrawn with it (a line drawn ahead takes the look on its own strokes) */
 export function aheadParts(n: NetworkBuffers, m: AheadModel): { lines: Strokes | null; track: Strokes | null } {
-  const lineParts: Strokes[] = [], trackParts: Strokes[] = [...m.track];
+  // a stroke set handed over from a tool's ghost keeps F_PLACEMENT, which outside the ghost's own pass the shader draws
+  // as a white track edged in ink (the pick's band): it reads as built track
+  let lineParts: Strokes[] = [], trackParts: Strokes[] = m.track.map((s) => ({ ...s, flags: s.flags.map((f) => f & ~F_PLACEMENT) }));
   if (m.lines.size) lineParts.push(aheadStrokes(n, m.lines));
   if (m.edges.size) {
     for (const [s, isLine] of [[n.lines, true], [n.track, false]] as const) {
@@ -236,20 +265,26 @@ export function aheadParts(n: NetworkBuffers, m: AheadModel): { lines: Strokes |
       for (let i = 0; i < s.count; i++) if (m.edges.has(s.edge[i]) && !(isLine && m.lines.has(s.colour[i]))) idx.push(i);
       if (idx.length) (isLine ? lineParts : trackParts).push(pick(s, idx));
     }
-    // the look on every stroke drawn ahead, counted along each edge in the order the network lays them
-    for (const [parts, isLine] of [[lineParts, true], [trackParts.slice(m.track.length), false]] as const)
-      for (const p of parts) {
-        const seen = new Map<string, number>(), of = new Map<string, number>();
-        const key = (k: number) => p.colour[k] + ":" + p.edge[k];
-        for (let k = 0; k < p.count; k++) if (m.edges.has(p.edge[k])) of.set(key(k), (of.get(key(k)) ?? 0) + 1);
-        for (let k = 0; k < p.count; k++) {
-          const look = m.edges.get(p.edge[k]);
-          if (!look) continue;
-          const at = seen.get(key(k)) ?? 0;
-          seen.set(key(k), at + 1);
-          withLook(p, k, look, isLine, at, of.get(key(k))!);
-        }
+    // the look on every stroke drawn ahead, counted along each edge in the order the network lays them; a stroke in a
+    // stretch with no track left is not drawn
+    const looked = (parts: Strokes[], isLine: boolean) => parts.map((p) => {
+      const seen = new Map<string, number>(), of = new Map<string, number>(), keep: number[] = [];
+      const key = (k: number) => p.colour[k] + ":" + p.edge[k];
+      for (let k = 0; k < p.count; k++) if (m.edges.has(p.edge[k])) of.set(key(k), (of.get(key(k)) ?? 0) + 1);
+      for (let k = 0; k < p.count; k++) {
+        const edgeLook = m.edges.get(p.edge[k]);
+        if (!edgeLook) { keep.push(k); continue; }
+        const at = seen.get(key(k)) ?? 0;
+        seen.set(key(k), at + 1);
+        const look = lookAt(n, p, k, edgeLook);
+        if (!look) continue;
+        keep.push(k);
+        withLook(p, k, look, isLine, at, of.get(key(k))!);
       }
+      return keep.length === p.count ? p : pick(p, keep);
+    });
+    lineParts = looked(lineParts, true);
+    trackParts = [...trackParts.slice(0, m.track.length), ...looked(trackParts.slice(m.track.length), false)];
   }
   lineParts.push(...m.lineStrokes);
   const nonEmpty = (ps: Strokes[]) => ps.filter((p) => p.count);
@@ -260,14 +295,21 @@ export function aheadParts(n: NetworkBuffers, m: AheadModel): { lines: Strokes |
 /** T-4145: station boxes in the station buffers' form (network.ts's `stations`, `stationAxis`, `stationShape`,
  * `stationLine`), for a second draw of the station shader */
 export function standInStations(boxes: readonly StationBox[]): RawStations {
-  const m = boxes.length, P2 = 2 * PLATFORM_POINTS;
+  const flat: { b: StationBox; span: NonNullable<StationBox["span"]> | null }[] = [];
+  for (const b of boxes) {
+    if (b.spans?.length) for (const span of b.spans) flat.push({ b, span });
+    else flat.push({ b, span: b.span ?? null });
+  }
+  const m = flat.length, P2 = 2 * PLATFORM_POINTS;
   const st = new Float32Array(Math.max(1, m) * 3), axis = new Float32Array(Math.max(1, m) * 2), shape = new Float32Array(Math.max(1, m) * 4), line = new Float32Array(Math.max(1, m) * P2);
-  boxes.forEach((b, i) => {
-    const sh = platformShape(b.ways, 0, b.plat / 2 * b.perM);
+  flat.forEach(({ b, span }, i) => {
+    const halfM = b.plat / 2 * b.perM;
+    const sh0 = boxLineShape(b.way, b.ways, halfM);
+    const { sh, half } = spanBox(sh0, b.perM, span);
     // as network.ts flags a station: 2 blueprint, 4 a line through it
-    st.set([b.lx, b.ly, (b.built ? 0 : 2) | 4 | (b.side ? ST_ONE | (b.side < 0 ? ST_ONE_NEG : 0) : 0) | (b.mid ? ST_ONE_MID : 0) | (b.tram ? ST_TRAM : 0)], i * 3);
+    st.set([b.lx, b.ly, (b.built ? 0 : 2) | 4 | (b.side ? ST_ONE | (b.side < 0 ? ST_ONE_NEG : 0) : 0) | (b.tram ? ST_TRAM : 0) | spanFlags(span)], i * 3);
     axis.set([sh.ax, sh.ay], i * 2);
-    shape.set([sh.mx, sh.my, sh.phi, PLATFORM_HALF_M * b.perM], i * 4);
+    shape.set([sh.mx, sh.my, sh.phi, half], i * 4);
     line.set(platformPoints(sh), i * P2);
   });
   return { st, axis, shape, line, count: m };

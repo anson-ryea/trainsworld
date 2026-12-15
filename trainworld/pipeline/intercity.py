@@ -2,7 +2,7 @@
 
 Every group of packs is solved the same way since T-1014, the Northeast's 13 hand-built packs
 included (solve region "northeast", SOLVE_REGION_PACKS); each zone's market pack then takes its
-commutes from data/work/<group>.joint_commutes.json (pipeline/market_zones.py). Each unit's everyday
+commutes from data/built/pairs/<group>.joint_commutes.json (pipeline/market_zones.py). Each unit's everyday
 outings across zone lines follow its solve (pipeline/cross_everyday.py, T-1175).
 
     python pipeline/intercity.py --group auto [ids]
@@ -10,7 +10,7 @@ outings across zone lines follow its solve (pipeline/cross_everyday.py, T-1175).
                                             lie within GROUP_GAP_KM, chained), or the groups holding
                                             the ids, then their market packs; --no-market stops after
                                             the gravity; --dry writes only reports and factor dumps;
-                                            --root DIR reads a copy's registry and packs, --work DIR
+                                            --root DIR reads a copy's registry and packs, --pairs DIR
                                             takes the outputs (no market step then)
     python pipeline/intercity.py --groups [--plan]
                                             list the groups (with the world plan's planned metros
@@ -27,7 +27,10 @@ import sys
 import time
 from pathlib import Path
 import numpy as np
+from geom import unite
 from build_city import R_EARTH
+import built_dirs
+import shared_lock
 import simbin
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,9 +40,14 @@ GROUP_GAP_KM = 50.0
 # joint_gravity's cut for pairs across packs: a neighbouring country's pack this near takes part in a
 # country's solve, held at its factors (T-786)
 CUT_KM = 150.0
+# a joint solve stops once its max column error is under SETTLED (about her 12-08 "half a percent", T-5817); one
+# still over it at SOLVE_STEPS writes nothing that merges (T-5913: Russia's 174 packs needed 141 steps)
+SOLVE_STEPS = 300
+SETTLED = 0.005
+UNSETTLED = "joint solve not settled"
 # solve regions balanced with no fixed neighbours (T-998): Xinjiang's columns never settle while any of
-# the huge packs around it (Golmud, Lhasa, Shigatse, Zhangye, Alxa) is held at its own factors; its few commutes with them
-# come from their regions' solves
+# the huge packs around it (Golmud, Lhasa, Shigatse, Zhangye, Alxa) is held at its own factors (4e-2 after 150
+# steps), so held it would only stop at the cap; its few commutes with them come from their regions' solves
 SOLVE_ALONE = {"CN-xinjiang"}
 # a time guard on one solve (a country's packs since T-786): about 6x Japan's 68k zones (notes/archive/t0500-0999/T-539.md)
 MAX_GROUP_ZONES = 400_000
@@ -90,38 +98,85 @@ def park_by_cell(h, a, lon, lat):
     return (PARK_MIN + cordon + (1.0 - free) * paid)[zone]
 
 
-def solve_group(ids, name, root=ROOT, work=None, dry=False, fixed=(), new=(), hold_report=None):
-    """T-463, T-539: one joint commute gravity over a group of packs: each pack's factors, and the cross-pack commutes from their homes in <work>/<name>.joint_commutes.json for
+def solve_group(ids, name, root=ROOT, pairs=None, dry=False, fixed=(), new=(), hold_report=None):
+    """T-463, T-539: one joint commute gravity over a group of packs: each pack's factors, and the cross-pack commutes from their homes in <pairs>/<name>.joint_commutes.json for
     market_zones.py; `fixed` packs (T-786) take part at their own factors and are not written. A
     file no pack takes its commutes from any more (joint_files) is removed. `hold_report` (T-928):
     how far the solve moved each fixed pack, the `new` ones counted absent before."""
-    work = work or root / "data/work"
-    out = work / f"{name}.joint_commutes.json"
-    extra = ["--dry", "--dump", str(work / f"{name}.joint_dump.json")] if dry else []
+    pairs = Path(pairs) if pairs is not None else built_dirs.pairs(root)
+    pairs.mkdir(parents=True, exist_ok=True)
+    out = pairs / f"{name}.joint_commutes.json"
+    extra = ["--dry", "--dump", str(pairs / f"{name}.joint_dump.json")] if dry else []
     if fixed:
         extra += ["--fixed", ",".join(fixed)]
         if hold_report:
             extra += ["--hold-report", str(hold_report)] + (["--new", ",".join(new)] if new else [])
-    # the best step is kept, so a solve that stalls (Japan's columns at about 8e-4 from step ~90, in
-    # Okinawa's outlying islands, notes/T-463.md) only spends time; Xinjiang alone settles at step 249 (T-998)
-    simbin.run(ROOT, "joint_gravity", ["--root", str(root), "--threads", os.environ.get("OMP_NUM_THREADS", "3"), "--max-iters", "300",
-               "--packs", ",".join(ids), "--out", str(out), "--report", str(work / f"{name}.joint_report.json"), *extra])
+    # joint_gravity's --tol is the max column error it reports (the best step is kept); only a settled solve's
+    # report, packs and commutes stay (T-5913), and a dry one's report is its own
+    report = pairs / f"{name}.joint_report.json"
+    trial = report.with_suffix(".dry.json" if dry else ".unsettled.json")
+    trial.unlink(missing_ok=True)
+    held = hold([] if dry else [root / f"data/packs/{i}{e}" for i in ids for e in (".json", ".bin")] + [out])
+    try:
+        simbin.run(ROOT, "joint_gravity", ["--root", str(root), "--threads", os.environ.get("OMP_NUM_THREADS", "3"), "--max-iters", str(SOLVE_STEPS),
+                   "--tol", str(SETTLED), "--packs", ",".join(ids), "--out", str(out), "--report", str(trial), *extra])
+        r = json.loads(trial.read_text(encoding="utf-8")) if trial.exists() else {}
+        err = r.get("max_error")
+        if err is None:
+            sys.exit(f"{name}: joint_gravity wrote no max_error to {trial}")
+        print(f"  {name}: {r.get('iterations')} steps, max error {err:.1e}", flush=True)
+        if err >= SETTLED:
+            msg = (f"{UNSETTLED}: {name} is off by {err:.1e} after {r.get('iterations')} steps, over {SETTLED:.1%} "
+                   f"(intercity.SETTLED); more steps (intercity.SOLVE_STEPS) or a looser SETTLED on Anita's word")
+            if not dry:
+                sys.exit(msg + f"; nothing written but {trial.name}")
+            print("  WARN " + msg, flush=True)
+    except BaseException:
+        put_back(held)
+        raise
+    for _, h in held:
+        if h:
+            h.unlink()
     if not dry:
-        files = joint_files(work)
+        shared_lock.replace_atomic(trial, report)
+        files = joint_files(pairs)
         for p, f in files.items():
             if any(q != p and g["t"] > f["t"] and covers(g, f) for q, g in files.items()):
                 print(f"removed {p.name}: a newer solve covers every pair of packs it covered")
                 p.unlink()
 
 
-def joint_files(work):
+def hold(paths):
+    """A hard link beside each existing file: joint_gravity writes a .part and renames it over the file, so the
+    link keeps the old bytes for put_back without a copy. [(path, link or None)]."""
+    out = []
+    for p in paths:
+        h = p.with_name(p.name + ".held")
+        h.unlink(missing_ok=True)
+        if p.exists():
+            os.link(p, h)
+        out.append((p, h if p.exists() else None))
+    return out
+
+
+def put_back(held):
+    """Each held file as it was before the solve; one that did not exist goes."""
+    for p, h in held:
+        if h is None:
+            p.unlink(missing_ok=True)
+        elif h.exists():
+            shared_lock.replace_atomic(h, p)
+
+
+def joint_files(pairs=None):
     """T-786: every joint commutes file as {path: {solved, packs, t}}, oldest first. A file covers
     the pairs of its packs with an end among its solved ones; market_zones.py takes each pair from
     the newest file covering it, and none from a file older than one solving either end. `homes`: the
     packs its pairs start from (pair_files.py, T-1976)."""
     import pair_files
+    pairs = built_dirs.pairs() if pairs is None else pairs
     return {p: {"solved": set(e["solved"]), "packs": set(e["packs"]), "t": e["t"], "homes": set(e["homes"])}
-            for p, e in pair_files.files(work, "joint").items()}
+            for p, e in pair_files.files(pairs, "joint").items()}
 
 
 def covers(a, b):
@@ -134,7 +189,7 @@ def country_of(reg, root=ROOT):
     out = {}
     for c in reg["cities"]:
         p = root / f"data/packs/{c['id']}.json"
-        h = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        h = shared_lock.read_json(p) if p.exists() else {}
         out[c["id"]] = (h.get("country") or c.get("country") or "US").upper()
     return out
 
@@ -195,31 +250,31 @@ def near_any(a, others, km):
     return False
 
 
-def solve_auto(only=(), root=ROOT, work=None, dry=False, gap=None):
+def solve_auto(only=(), root=ROOT, pairs=None, dry=False, gap=None):
     """T-539: every joint gravity group of the registered packs (auto_groups), or those holding a
     pack of `only`, solved in turn. Returns the ids of the packs solved."""
     reg = json.loads((root / "app/src/game/registry.json").read_text(encoding="utf-8"))
-    work = work or root / "data/work"
+    pairs = Path(pairs) if pairs is not None else built_dirs.pairs(root)
     solved = []
     for u in solve_units(reg, root, only, gap=gap):
         g = u["members"]
-        solve_unit(g, u["fixed"], u["name"], root, work, dry)
+        solve_unit(g, u["fixed"], u["name"], root, pairs, dry)
         solved += g
     for i in set(only) - set(solved):
         print(f"{i}: no registered pack within {GROUP_GAP_KM:g} km, so no joint gravity")
     return solved
 
 
-def solve_unit(g, fixed, name, root=ROOT, work=None, dry=False, new=(), hold_report=None):
+def solve_unit(g, fixed, name, root=ROOT, pairs=None, dry=False, new=(), hold_report=None):
     """One solve unit (solve_units): its members balanced, `fixed` held at their factors."""
     t0 = time.time()
-    nz = sum(json.loads((root / f"data/packs/{i}.json").read_text(encoding="utf-8"))["zones"] for i in g)
+    nz = sum(shared_lock.read_json(root / f"data/packs/{i}.json")["zones"] for i in g)
     if nz > MAX_GROUP_ZONES:
         sys.exit(f"group {name} has {nz:,} gravity zones, over {MAX_GROUP_ZONES:,}: split it (notes/archive/t0500-0999/T-539.md)")
-    solve_group(g, name, root, work, dry, fixed, new, hold_report)
+    solve_group(g, name, root, pairs, dry, fixed, new, hold_report)
     # T-1175: the unit's everyday outings across zone lines, over the same packs
     import cross_everyday
-    cross_everyday.run_unit(g, fixed, name, root, work, dry)
+    cross_everyday.run_unit(g, fixed, name, root, pairs, dry)
     print(f"group {name} ({len(g)} packs{f', {len(fixed)} fixed' if fixed else ''}: {' '.join(g)}) solved in "
           f"{time.time() - t0:.0f} s", flush=True)
 
@@ -228,9 +283,9 @@ def outline(path):
     """A GeoJSON file's polygons as one shape, lon/lat."""
     import shapely
     from shapely.geometry import shape
-    fc = json.loads(Path(path).read_text(encoding="utf-8"))
+    fc = shared_lock.read_json(path)
     feats = fc["features"] if fc.get("type") == "FeatureCollection" else [fc]
-    return shapely.union_all([shapely.make_valid(shape(f["geometry"])) for f in feats])
+    return unite([shapely.make_valid(shape(f["geometry"])) for f in feats])
 
 
 def gap_km(a, b):
@@ -276,11 +331,11 @@ def auto_groups(reg, root=ROOT, plan=False, gap=None):
     groups a batch will grow or join), marked with a leading '+'."""
     shapes = {c["id"]: outline(root / f"data/packs/{c['id']}.boundary.geojson") for c in reg["cities"]}
     if plan:
-        import shapely
-        from shapely.geometry import shape
-        ext = json.loads((root / "data/work/worldplan/extents.geojson").read_text(encoding="utf-8"))
-        for f in ext["features"]:
-            shapes.setdefault("+" + f["properties"]["id"], shapely.make_valid(shape(f["geometry"])))
+        import osm_units
+        doc = json.loads((root / "pipeline/world_plan.json").read_text(encoding="utf-8"))
+        unshipped = [r for r in doc["metros"] if r["id"] not in shapes and r.get("units")]
+        for cid, g in osm_units.row_extents(unshipped, doc["unit_sources"]).items():
+            shapes["+" + cid] = g
     order = {c["id"]: k for k, c in enumerate(reg["cities"])}
     groups = [sorted(g, key=lambda i: (order.get(i, len(order)), i)) for g in components(shapes, gap)]
     groups = [g for g in groups if len(g) >= 2]
@@ -292,7 +347,7 @@ def opt(name):
 
 
 FLAGS = {"--groups", "--plan", "--solve", "--fixed", "--name", "--new", "--hold-report", "--dry",
-         "--group", "--root", "--work", "--no-market"}
+         "--group", "--root", "--pairs", "--no-market"}
 
 
 if __name__ == "__main__":
@@ -315,10 +370,10 @@ if __name__ == "__main__":
         i = sys.argv.index("--group")
         assert sys.argv[i + 1] == "auto", "--group takes auto (T-539)"
         rest = sys.argv[i + 2:]
-        only = [a for k, a in enumerate(rest) if not a.startswith("--") and (k == 0 or rest[k - 1] not in ("--root", "--work"))]
+        only = [a for k, a in enumerate(rest) if not a.startswith("--") and (k == 0 or rest[k - 1] not in ("--root", "--pairs"))]
         root = (opt("--root") or ROOT).resolve()
         dry = "--dry" in sys.argv
-        ids = solve_auto(only, root, opt("--work"), dry)
+        ids = solve_auto(only, root, opt("--pairs"), dry)
         if not dry and root == ROOT and "--no-market" not in sys.argv:
             import market_zones
             market_zones.main(ids)

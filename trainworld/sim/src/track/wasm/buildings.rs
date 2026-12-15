@@ -45,7 +45,7 @@ impl TrackApi {
         }
         let id = self.w.net.buildings.len() as u32;
         self.w.net.buildings.push(Some(Building { name: name.trim().to_string(), corners: c }));
-        self.kept.note_extras();
+        self.note_model_change(kept::ModelChange::Extras);
         self.building_last = (id, price);
         0
     }
@@ -64,7 +64,7 @@ impl TrackApi {
             return 1;
         }
         self.w.net.buildings[id as usize].as_mut().unwrap().corners = c;
-        self.kept.note_extras();
+        self.note_model_change(kept::ModelChange::Extras);
         self.building_last = (u32::MAX, price);
         0
     }
@@ -86,7 +86,7 @@ impl TrackApi {
             return self.refuse(Issue::NoSuchBuilding { building: id });
         }
         self.w.net.buildings[id as usize] = None;
-        self.kept.note_extras();
+        self.note_model_change(kept::ModelChange::Extras);
         self.issues.clear();
         self.money_short = None;
         0
@@ -105,7 +105,7 @@ impl TrackApi {
             None => area,
         };
         let members = building::members(net, &c);
-        let built = members.iter().filter(|&&m| net.node_built[m as usize]).count();
+        let built = members.iter().filter(|&&m| net.station_built(m)).count();
         let out = vec![area, upgrades::building_price(m2), members.len() as f64, built as f64];
         let refusal = if id != u32::MAX && self.building(id).is_none() { Some(Issue::NoSuchBuilding { building: id }) } else { building::refusal(net, id, &c) };
         self.money_short = None;
@@ -201,6 +201,7 @@ mod tests {
     fn station_upgrades_passages_and_buildings_pay_upkeep_shared_by_the_lines_stopping_there() {
         use crate::track::upgrades;
         let (mut a, st) = net();
+        a.set_auto_crossovers(false);
         let id = a.new_line_id();
         assert_eq!(a.set_line_with_trains(id, &[st[0], st[1]], 4, 2, 0, 30.0, 180.0, 0, 0, "Line".into()), 0, "{}", a.issue_kinds());
         assert_eq!(a.construct_line(id), 0, "{}", a.issue_kinds());
@@ -212,12 +213,14 @@ mod tests {
         let passage = a.passage_cost(st[0], st[3]);
         assert_eq!(a.link_stations(st[0], st[3]), 0, "{}", a.issue_kinds());
         assert_eq!(a.add_building(&rect(-100.0, -25.0, 100.0, 25.0), "Hall".into()), 0, "{}", a.issue_kinds());
-        let terminal = upgrades::price(upgrades::TERMINAL, 0, false, 200, crate::track::params::TrackKind::Regular);
+        let terminal = upgrades::price(upgrades::TERMINAL, Lv::of(0), false, crate::track::params::TrackKind::Regular);
         let price = upgrades::WAITING_ROOM_COST + upgrades::PARK_RIDE_COST + terminal + passage + 20.0;
         const SHARE: f64 = upgrades::UPKEEP_SHARE;
         let up = a.upkeep();
         assert!((up[9] - price * SHARE).abs() < 1e-9, "{up:?} {price}");
-        assert!((up[2] - before[2] - price * SHARE).abs() < 1e-9 && (up[0] - before[0] - price * SHARE).abs() < 1e-9, "{up:?}");
+        // (and the total by the track the Terminal's arrival-side scissors lay, T-5415b)
+        assert!(up[1] > before[1], "{up:?} {before:?}");
+        assert!((up[2] - before[2] - price * SHARE).abs() < 1e-9 && (up[0] - before[0] - price * SHARE - (up[1] - before[1])).abs() < 1e-9, "{up:?} {before:?}");
         // Central: its two, half the passage and the building; East its terminal; Low half the passage
         let by = a.station_upgrade_upkeep();
         let of = |n: u32| by.chunks_exact(2).find(|p| p[0] == n as f64).map_or(0.0, |p| p[1]);
@@ -229,6 +232,26 @@ mod tests {
         let line = shares.chunks_exact(2).find(|p| p[0] == id as f64).unwrap()[1];
         let rest = shares.chunks_exact(2).find(|p| p[0] == -1.0).unwrap()[1];
         assert!(rest >= of(st[3]) - 1e-12 && line >= of(st[0]) + of(st[1]) - 1e-12, "Low has no line: its half is the rest's");
+    }
+
+    #[test]
+    fn t6345_building_edits_drop_the_hover_pick() {
+        let (mut a, st) = net();
+        let l = a.new_line_id();
+        assert_eq!(a.set_line_with_trains(l, &[st[0], st[1]], 4, 2, 0, 30.0, 180.0, 0, 0, "Line".into()), 0);
+        let hover = |a: &mut TrackApi| {
+            a.click_path(l, st[2]);
+            assert!(a.w.stop_pick.is_some());
+        };
+        hover(&mut a);
+        assert_eq!(a.add_building(&rect(-100.0, -25.0, 100.0, 25.0), "".into()), 0);
+        assert!(a.w.stop_pick.is_none());
+        hover(&mut a);
+        assert_eq!(a.reshape_building(0, &rect(-100.0, -25.0, 100.0, 53.0)), 0);
+        assert!(a.w.stop_pick.is_none());
+        hover(&mut a);
+        assert_eq!(a.remove_building(0), 0);
+        assert!(a.w.stop_pick.is_none());
     }
 
     #[test]
@@ -472,8 +495,9 @@ mod tests {
         assert!(ferries.windows(4).any(|w| w == b"LFR3") && !ferries.windows(4).any(|w| w == b"BLD1"));
         assert_eq!(a.add_building(&rect(-100.0, -25.0, 100.0, 25.0), "Hall".into()), 0, "{}", a.issue_kinds());
         let both = a.save();
-        assert_eq!(&both[..ferries.len()], &ferries[..], "BLD1 only follows what was there");
-        assert_eq!(&both[ferries.len()..ferries.len() + 4], b"BLD1");
+        let n = crate::track::save::bare_end(&ferries);
+        assert_eq!(&both[..n], &ferries[..n], "BLD1 only follows what was there");
+        assert_eq!(&both[n..n + 4], b"BLD1");
         assert_eq!(TrackApi::save_unread(&both), 0);
         let mut b = TrackApi::new(-73.985, 40.758, true);
         assert!(b.load(&both));

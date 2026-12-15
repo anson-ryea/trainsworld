@@ -11,7 +11,7 @@
 //   node trainworld/checks/t3137-single-join.mjs [dev url]
 // About 2 minutes.
 import { join } from 'node:path';
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 
 const BASE = process.argv.slice(2).find((a) => /^https?:/.test(a)) ?? 'http://localhost:6197/';
 let fail = 0;
@@ -32,7 +32,7 @@ const settle = async (ms = 600) => {
 };
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
 
   // helpers in the page: pack points near RC, the main's signed offset of a local point in metres (+ is up on screen)
@@ -70,7 +70,7 @@ try {
   // the double main, west to east
   await page.evaluate(async () => {
     const { P } = window.__j, cl = window.tw.client;
-    await cl.edit({ op: 'route', from: { kind: 'free', ...P(-3000, 0), level: 0 }, to: { kind: 'free', ...P(3000, 0), level: 0 }, pis: [], single: false });
+    await cl.edit({ op: 'route', from: { kind: 'free', ...P(-3000, 0), level: 0 }, to: { kind: 'free', ...P(3000, 0), level: 0 }, pis: [], tracks: 2 });
   });
   await wait(800);
   await page.evaluate(async () => {
@@ -239,13 +239,13 @@ try {
     };
     const pause = (ms) => new Promise((d) => setTimeout(d, ms));
     const res = [];
-    res.push(await cl.edit({ op: 'route', from: { kind: 'free', ...P(3600, 400), level: 0 }, to: { kind: 'free', ...P(4400, 400), level: 0 }, pis: [], single: false, design: 60 }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'free', ...P(3600, 400), level: 0 }, to: { kind: 'free', ...P(4400, 400), level: 0 }, pis: [], tracks: 2, design: 60 }));
     await pause(400);
     const Q = node(P(3600, 400)), before = new Set(tw.world.value.edges.map((e) => e.id));
     const j1 = P(1700, 2), j2 = P(2000, -2);
-    res.push(await cl.edit({ op: 'route', from: { kind: 'edge', edge: mainAt(1700), ...P(1700, 0) }, to: { kind: 'node', node: Q }, pis: [{ ...P(2600, 600), radius: 0, level: 0 }], single: true, through: true, design: 60, join: [j1.x, j1.y, null, null] }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'edge', edge: mainAt(1700), ...P(1700, 0) }, to: { kind: 'node', node: Q }, pis: [{ ...P(2600, 600), radius: 0, level: 0 }], tracks: 1, through: true, design: 60, join: [j1.x, j1.y, null, null] }));
     await pause(400);
-    res.push(await cl.edit({ op: 'route', from: { kind: 'edge', edge: mainAt(2000), ...P(2000, 0) }, to: { kind: 'node', node: Q }, pis: [{ ...P(2400, -200), radius: 0, level: 0 }], single: true, through: true, design: 60, ramp: true, join: [j2.x, j2.y, null, null] }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'edge', edge: mainAt(2000), ...P(2000, 0) }, to: { kind: 'node', node: Q }, pis: [{ ...P(2400, -200), radius: 0, level: 0 }], tracks: 1, through: true, design: 60, ramp: true, join: [j2.x, j2.y, null, null] }));
     await pause(800);
     const w = tw.world.value, legs = w.edges.filter((e) => e.tracks === 1 && !before.has(e.id));
     const junctions = [node(P(1700, 0)), node(P(2000, 0)), Q];

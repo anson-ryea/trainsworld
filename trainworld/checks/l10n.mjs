@@ -2,17 +2,19 @@
 //   node trainworld/checks/l10n.mjs status [<lang>]                         keys, translated and stale per folder
 //   node trainworld/checks/l10n.mjs batch <lang> <scope> [--all] --out <f>  what to translate: key, English, note, glossary terms
 //   node trainworld/checks/l10n.mjs merge <lang> <file>                     a {key: translation} file into messages/ and sources/, then checked
+//   node trainworld/checks/l10n.mjs drop <key> [<key> ...]                  keys no code uses, out of en.json, context.json and every language
 //   node trainworld/checks/l10n.mjs back <lang> <scope> --out <f>           the translations alone, for the back-translator
 //   node trainworld/checks/l10n.mjs compare <lang> <back file> <scope> --out <f>   English, translation and back-translation side by side
 //   node trainworld/checks/l10n.mjs lint <lang> <scope> [--opencc <dir>]    mechanical warnings (punctuation, spaces, English left, length, register)
 //   node trainworld/checks/l10n.mjs opencc <scope> --opencc <dir>          zh-Hans through OpenCC s2twp against zh-TW, where they differ
 // <scope> is --folder <dir under app/src> (its files' keys; "." for the root), --keys <prefix,prefix> or --all-keys.
 // --opencc: the opencc-js package folder (npm install --prefix <scratch>/opencc opencc-js; then <scratch>/opencc/node_modules/opencc-js).
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { editJson, gluedColons } from "./l10n-write.mjs";
 
 const TW = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SRC = join(TW, "app", "src");
@@ -32,7 +34,6 @@ const context = readJson(join(I18N, "context.json"));
 const glossary = readJson(join(I18N, "glossary.json"));
 const msgPath = (lang) => join(I18N, "messages", `${lang}.json`);
 const srcPath = (lang) => join(I18N, "sources", `${lang}.json`);
-const sorted = (obj) => Object.fromEntries(Object.keys(obj).sort().map((k) => [k, obj[k]]));
 const langArg = (l) => (l && LANGS.includes(l) && l !== "en" ? l : die(`a language, one of ${LANGS.filter((x) => x !== "en").join(", ")}`));
 
 // --- scope: which keys --------------------------------------------------------------------------
@@ -140,16 +141,14 @@ if (cmd === "status") {
   }
   try {
     mkdirSync(join(I18N, "sources"), { recursive: true });
-    const m = readJson(msgPath(lang)), s = readJson(srcPath(lang));
+    const m = {}, s = {};
     for (const [k, v] of Object.entries(add)) {
-      if (typeof v !== "string" || !v.trim()) { delete m[k]; delete s[k]; continue; }   // an empty value takes the key out (English shows)
-      m[k] = v;
-      s[k] = en[k];
+      const out = typeof v !== "string" || !v.trim();   // an empty value takes the key out (English shows)
+      m[k] = out ? null : v;
+      s[k] = out ? null : en[k];
     }
-    for (const [p, obj] of [[msgPath(lang), m], [srcPath(lang), s]]) {
-      writeFileSync(p + ".tmp", JSON.stringify(sorted(obj), null, 2) + "\n", "utf8");
-      renameSync(p + ".tmp", p);
-    }
+    editJson(msgPath(lang), m);
+    editJson(srcPath(lang), s);
   } finally {
     rmdirSync(lock);
   }
@@ -159,6 +158,28 @@ if (cmd === "status") {
   for (const l of mine) console.log(l);
   console.log(mine.length ? `${mine.length} faults in this batch: fix them and merge again` : "checks/i18n.mjs: no fault in this batch");
   process.exit(mine.length ? 1 : 0);
+} else if (cmd === "drop") {
+  if (!rest.length) die("drop <key> [<key> ...]");
+  const files = [join(I18N, "messages", "en.json"), join(I18N, "context.json"),
+    ...LANGS.filter((l) => l !== "en").flatMap((l) => [msgPath(l), srcPath(l)])].filter((f) => existsSync(f));
+  // a key already gone from en.json but left in a language (an i18n.mjs fault) goes the same way
+  const nowhere = rest.filter((k) => !files.some((f) => k in readJson(f)));
+  if (nowhere.length) die(`in no message file: ${nowhere.join(", ")}`);
+  // the same lock folders as merge: a translator may be merging into any language while keys go
+  const locks = LANGS.filter((l) => l !== "en").map((l) => join(I18N, `.merge-${l}.lock`));
+  const held = [];
+  try {
+    for (const lock of locks) {
+      for (let i = 0; ; i++) {
+        try { mkdirSync(lock); held.push(lock); break; } catch { if (i > 300) die(`${lock} held for a minute; remove it if no merge is running`); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); }
+      }
+    }
+    const gone = Object.fromEntries(rest.map((k) => [k, null]));
+    for (const p of files) editJson(p, gone);
+  } finally {
+    for (const lock of held) rmdirSync(lock);
+  }
+  console.log(`dropped ${rest.length} keys from en.json, context.json and ${LANGS.length - 1} languages`);
 } else if (cmd === "back") {
   const lang = langArg(rest[0]);
   const m = readJson(msgPath(lang));
@@ -212,11 +233,14 @@ async function lintOrDiff() {
   const width = (s) => [...s].reduce((w, c) => w + (cjk.test(c) || /[가-힣]/.test(c) || /[　-〿＀-￯]/.test(c) ? 1 : c === " " ? 0.3 : c === "\u0001" ? 2.5 : c === "\u0002" ? 0 : 0.55), 0);
   const longest = (s) => s.split(" \u0002 ").reduce((a, b) => (width(b) > width(a) ? b : a), "");
   let count = 0;
+  for (const p of [msgPath(lang), srcPath(lang)].filter((f) => existsSync(f))) {
+    for (const n of gluedColons(readFileSync(p, "utf8"))) { count++; console.log(`${p}:${n}: no space after ':'`); }
+  }
   for (const k of scopeKeys()) {
     if (!(k in m)) continue;
     const text = m[k], w = words(lang, text), note = context[k] ?? "";
     const warn = (msg) => { count++; console.log(`${k}: ${msg}\n    ${text}`); };
-    if (lang !== "es" && lang !== "pt" && lang !== "de" && lang !== "fr" && lang !== "tr" && lang !== "ru" && lang !== "ko" && lang !== "ca" && lang !== "id") {
+    if (lang !== "es" && lang !== "pt" && lang !== "de" && lang !== "fr" && lang !== "tr" && lang !== "ru" && lang !== "ko" && lang !== "ca" && lang !== "id" && lang !== "it" && lang !== "pl" && lang !== "ar") {
       if (new RegExp(`[${CJK}][,.!?:;]|[,!?:;][${CJK}]`).test(w)) warn("half-width punctuation beside CJK; use 、。，！？：；");
       if (new RegExp(`\\([^)]*[${CJK}]`).test(w)) warn("half-width parentheses around CJK; use （）");
       if (new RegExp(`[${CJK}] +[A-Za-z0-9\\u0001]|[A-Za-z0-9\\u0001] +[${CJK}]`).test(w)) warn("a space between CJK and Latin, a digit or a placeholder; the page adds that gap itself (text-autospace)");

@@ -342,10 +342,12 @@ fn intercity_selection_places_conserve_and_rail_is_within_all() {
     let all = a.selection_flows(0, &[0., 0.], &[1.]);
     assert_eq!(all[0], 1.);
     let pairs = a.all_pairs();
-    let want: f64 = pairs.iter().filter(|p| a.m.zones[p.a as usize].place == 0).map(|p| p.trips).sum();
+    // those of the residents of the end each starts at
+    let theirs = |p: &Pair| p.trips * a.m.residents(&a.m.zones[p.a as usize], &a.m.zones[p.b as usize]);
+    let want: f64 = pairs.iter().filter(|p| a.m.zones[p.a as usize].place == 0).map(theirs).sum();
     assert!(want > 0.);
     assert!((sum_markets(&all, 0) - want).abs() < 1e-6 * want.max(1.), "{all:?} vs {want}");
-    let want_in: f64 = pairs.iter().filter(|p| a.m.zones[p.b as usize].place == 0).map(|p| p.trips).sum();
+    let want_in: f64 = pairs.iter().filter(|p| a.m.zones[p.b as usize].place == 0).map(theirs).sum();
     assert!((sum_markets(&all, 4) - want_in).abs() < 1e-6 * want_in.max(1.));
     for m in 0..MARKETS {
         for e in [0, 4] {
@@ -403,7 +405,7 @@ fn rush_days_lean_towards_smaller_places() {
     let (mut up, mut down) = (false, false);
     for q in 0..PERIODS {
         let (seg, lean) = (a.seg(q), a.lean_loads(q));
-        assert_eq!(lean.len(), 3 * seg.len());
+        assert_eq!(lean.len(), 6 * seg.len());
         for (r, &s) in seg.iter().enumerate() {
             assert!(lean[r].abs() <= LEAN * s + 1e-3, "period {q} node {r}: {} against {s}", lean[r]);
             up |= lean[r] > 1e-3;
@@ -441,6 +443,66 @@ fn rush_days_lean_towards_touristy_zones() {
     let away = (1. - (l + TOUR_LEAN as f64).min(LEAN_MAX as f64)) / (1. - l);
     assert!(out0[to_here] > 0. && (out1[to_here] / out0[to_here] - into).abs() < 1e-5, "{} against {into}", out1[to_here] / out0[to_here]);
     assert!((out1[from_here] / out0[from_here] - away).abs() < 1e-5, "{} against {away}", out1[from_here] / out0[from_here]);
+}
+/// T-5958: a weekend's longer trips to and from a touristy zone are times `1 + day_tour` for each
+/// touristy end, both ways alike; a weekday's are untouched, and so is a pair with no touristy end.
+/// The loads carry the tilt in their own column, and the trip counter takes it too.
+#[test]
+fn weekends_lean_towards_touristy_zones() {
+    use crate::demand::days::{OUT, SATURDAY, WEEKDAY};
+    use crate::demand::purpose::TABLE;
+    let tilt = TABLE[LONGER].day_tour[0] as f64;
+    let mut a = api();
+    let flows = |a: &IntercityApi, market: u32, x: f32, day: u32| a.unpack_selection(&a.selection_all_day(market, &[x, 0.], &[1.], &[], day, 31));
+    let (wd0, sat0, plain0) = (flows(&a, 2, 60000., 0), flows(&a, 2, 60000., SATURDAY as u32), flows(&a, 0, 0., SATURDAY as u32));
+    let m = Rc::get_mut(&mut a.m).unwrap();
+    assert!(m.zones.iter().all(|z| z.tour == 0.));
+    let z = m.zones.iter().position(|z| z.place == 2).unwrap();
+    m.zones[z].tour = 1.;
+    let (wd1, sat1, plain1) = (flows(&a, 2, 60000., 0), flows(&a, 2, 60000., SATURDAY as u32), flows(&a, 0, 0., SATURDAY as u32));
+    assert_eq!(wd0, wd1);
+    // from place 0 to place 2 (ending in the selection), and from place 2 to place 0
+    for k in [1 + 4, 1] {
+        assert!(sat0[k] > 0. && (sat1[k] / sat0[k] - (1. + tilt)).abs() < 1e-5, "{k}: {} against {}", sat1[k] / sat0[k], 1. + tilt);
+    }
+    // place 0's trips with place 1: no touristy end
+    let (out, back) = (1 + 8, 1 + 8 + 4);
+    assert!(plain0[out] > 0. && plain0[out] == plain1[out] && plain0[back] == plain1[back]);
+
+    // the loads: with every zone touristy, the tilt's column is twice the longer trips'
+    let mut a = api();
+    for z in Rc::get_mut(&mut a.m).unwrap().zones.iter_mut() {
+        z.tour = 1.;
+    }
+    network(&mut a, 6., 1.);
+    solve_all(&mut a);
+    for q in 0..PERIODS {
+        let (seg, lean) = (a.seg(q), a.lean_loads(q));
+        let n = seg.len();
+        assert_eq!(lean.len(), 6 * n);
+        assert!(seg.iter().any(|&s| s > 0.));
+        for (r, &s) in seg.iter().enumerate() {
+            assert!((lean[3 * n + r] - 2. * s).abs() <= 1e-4 * s.max(1.), "period {q} node {r}: {} against {s}", lean[3 * n + r]);
+        }
+    }
+
+    // the trip counter: a weekday's and the rush days' figures stay; a Saturday's far trips to a
+    // touristy closed place take its tilt
+    let packs = world_packs();
+    let rows = rows_json(&packs);
+    let mut shut = IntercityApi::new(&composition(&[packs[0].clone(), packs[3].clone()], Some(&rows))).unwrap();
+    let r02 = shut.m.pr(0, 2);
+    assert!(!shut.m.places[2].open && shut.m.places[2].has && !r02.near);
+    let b02 = crate::demand::lengths::survey_band(r02.km as f32);
+    let long = |a: &IntercityApi, day: usize| a.place_trip_bands(0, day).long;
+    let (wd0, out0, sat0) = (long(&shut, WEEKDAY), long(&shut, OUT), long(&shut, SATURDAY));
+    let m = Rc::get_mut(&mut shut.m).unwrap();
+    m.places[2].tour = 1.;
+    let t0 = m.places[0].tour as f64;
+    let (wd1, out1, sat1) = (long(&shut, WEEKDAY), long(&shut, OUT), long(&shut, SATURDAY));
+    assert_eq!((wd0, out0), (wd1, out1));
+    let want = (1. + tilt * (1. + t0)) / (1. + tilt * t0);
+    assert!(sat0[1][b02] > 0. && (sat1[1][b02] / sat0[1][b02] - want).abs() < 1e-5, "{} against {want}", sat1[1][b02] / sat0[1][b02]);
 }
 #[test]
 fn intercity_station_places_equal_entries_and_exits() {
@@ -606,7 +668,7 @@ fn another_station_never_makes_rail_dearer() {
 /// its plane.
 #[test]
 fn zone_distances_are_on_the_ground_when_the_pack_names_its_frame() {
-    use crate::track::frame::great_circle;
+    use crate::shared::frame::great_circle;
     let (lon0, lat0) = (-73.985, 40.758);
     let eq = Frame::equirect(lon0, lat0);
     let places = [(-73.985, 40.758), (-75.1636, 39.9526), (-71.0589, 42.3601), (-77.0369, 38.9072)];
@@ -653,7 +715,7 @@ fn zone_distances_are_on_the_ground_when_the_pack_names_its_frame() {
 
 // ---- T-377: the world market
 
-pub(super) const RULE: &str = r#"{"R":0.107,"A":2.37,"onset_km":[25,50],"d0_km":25,"eps":0.7,"G":0.703,"D1_km":171.2,"TH":0.75,"eps_t":1.0,"THo":0.503,"tail_onset_km":[300,700],"border_eps":1.503,"u_mean_us":1.2413,"u_ref_people":100000,"border":0.26,"y_us":76931.3,"Rt":0.00473,"near_km":250,"min_trips":0.01}"#;
+pub(super) const RULE: &str = r#"{"R":0.107,"A":2.37,"onset_km":[25,50],"d0_km":25,"eps":0.7,"G":0.703,"D1_km":171.2,"TH":0.75,"eps_t":1.0,"THo":0.503,"tail_onset_km":[300,700],"border_eps":1.503,"u_mean_us":1.2413,"u_ref_people":100000,"border":0.26,"open_area":["AT","BE","BG","HR","CY","CZ","DK","EE","FI","FR","DE","GR","HU","IE","IT","LV","LT","LU","MT","NL","PL","PT","RO","SK","SI","ES","SE","NO","IS","CH","LI","GB"],"open_area_border":0.5,"border_floors":{},"y_us":76931.3,"Rt":0.00473,"near_km":250,"min_trips":0.01}"#;
 /// A place's pack: sites at (km east, km north, people, jobs) of its own equirect origin, each
 /// 6 km square a zone, made-up normalisers.
 fn zpack(place: usize, (lon0, lat0): (f64, f64), country: &str, inc: f64, road: i64, sites: &[(f64, f64, f64, f64)]) -> String {
@@ -732,6 +794,32 @@ fn resort_towns_join_a_zones_ground_attraction() {
     // place 1 sends more to place 0, 100 km off (near: its row's list)
     let near = |row: &Row, p: u32| row.near.iter().find(|n| n.0 == p).unwrap().1;
     assert!(near(&r(&b, 1), 0) > near(&r(&a, 1), 0));
+    // T-6048: with the beta it was made with, a zone's resort visits (`zone_tw` x 365 / beta, not times income)
+    // make it touristy, and its place; the other zones, and a file without the beta, stay as before. Place 2's
+    // zones are not the first and its income is 0.6, so a pack-local index or a factor of income would show.
+    let tours = |p: &[String]| {
+        let a = IntercityApi::new(&composition(p, None)).unwrap();
+        let m = &a.m;
+        let resort = [0, 2].map(|q| m.zones.iter().position(|z| z.place == q).unwrap() + 1);
+        let place_pop = [0, 2].map(|q| m.zones.iter().filter(|z| z.place == q).map(|z| z.pop).sum::<f64>());
+        (m.zones.iter().map(|z| z.tour).collect::<Vec<_>>(), m.places.iter().map(|q| q.tour).collect::<Vec<_>>(), (resort.map(|z| (z, m.zones[z].pop)), place_pop))
+    };
+    let mut beta = with.clone();
+    for q in [0, 2] {
+        beta[q] = with[q].replacen(r#","zone_tw""#, r#","tw_beta":13,"zone_tw""#, 1);
+    }
+    let ((z0, p0, _), (z1, p1, _), (mut z2, p2, (resort, place_pop))) = (tours(&packs), tours(&with), tours(&beta));
+    assert_eq!((&z0, &p0), (&z1, &p1));
+    assert!(z0.iter().all(|&t| t == 0.) && p0.iter().all(|&t| t == 0.));
+    assert!(resort[1].0 > 3, "place 2's zones come after place 0's");
+    for (((z, pop), tw), (q, ppop)) in resort.into_iter().zip([50000., 20000.]).zip([0, 2].into_iter().zip(place_pop)) {
+        let t = z2[z];
+        assert!(t > 0.1 && t < 1. && t == touristy(tw * 365. / 13., pop), "zone {z}: {t}");
+        assert_eq!(p2[q], touristy(tw * 365. / 13., ppop), "place {q}");
+        z2[z] = 0.;
+    }
+    assert!(p2[0] > 0. && (p2[1], p2[3]) == (p0[1], p0[3]));
+    assert_eq!(z2, z0);
     // a bad length is refused
     let mut bad = packs.clone();
     bad[0] = bad[0].replacen(r#","cell_pop""#, r#","zone_tw":[1,2],"cell_pop""#, 1);
@@ -790,12 +878,100 @@ fn open_border_area_takes_its_own_factor() {
         (w.m.pr(2, 0).b, w.m.pr(0, 2).b, w.m.pr(0, 1).b)
     };
     let general = (0.26 * 0.6f64.powf(1.503), 0.26);
-    assert_eq!(b("FR", "GB"), (OPEN_AREA_BORDER, OPEN_AREA_BORDER, 1.));
-    assert_eq!(b("CH", "DE"), (OPEN_AREA_BORDER, OPEN_AREA_BORDER, 1.));
+    assert_eq!(b("FR", "GB"), (0.5, 0.5, 1.));
+    assert_eq!(b("CH", "DE"), (0.5, 0.5, 1.));
+    assert_eq!(b("LI", "CH"), (0.5, 0.5, 1.));
     for (aa, bb) in [("US", "GB"), ("MA", "FR"), ("FR", "TR")] {
         let (x, y, z) = b(aa, bb);
         assert!((x - general.0).abs() < 1e-12 && (y - general.1).abs() < 1e-12 && z == 1., "{aa}-{bb}: {x} {y}");
     }
+}
+#[test]
+fn border_floors_override_open_area_in_rule_and_trip_prep() {
+    let rule_with_floor = RULE.replace(r#""border_floors":{}"#, r#""border_floors":{"DE|FR":0.75}"#);
+    let comp = |aa: &str, bb: &str| {
+        let packs: Vec<String> = world_packs().iter().map(|p| p.replace("\"AA\"", &format!("\"{aa}\"")).replace("\"BB\"", &format!("\"{bb}\""))).collect();
+        let c = composition(&packs, None).replace(RULE, &rule_with_floor);
+        let rows = serde_json::to_string(&world_rows(&c).unwrap()).unwrap();
+        let with_rows = composition(&packs, Some(&rows)).replace(RULE, &rule_with_floor);
+        IntercityApi::new(&with_rows).unwrap()
+    };
+    // DE|FR takes its per-pair floor in both border_factor and TripPrep (corridor_trips)
+    let df = comp("DE", "FR");
+    assert_eq!((df.m.pr(2, 0).b, df.m.pr(0, 2).b, df.m.pr(0, 1).b), (0.75, 0.75, 1.));
+    let prep = corridor_file::TripPrep::of(&df.m);
+    assert!((prep.trip(&df.m, 0, 2) - df.m.place_eachway(0, 2)).abs() < 1e-9);
+    // FR|GB keeps open_area_border = 0.5; US|GB keeps general
+    let fg = comp("FR", "GB");
+    assert_eq!((fg.m.pr(2, 0).b, fg.m.pr(0, 2).b), (0.5, 0.5));
+    let ug = comp("US", "GB");
+    assert!((ug.m.pr(0, 2).b - 0.26).abs() < 1e-12);
+    assert!((ug.m.pr(2, 0).b - 0.26 * 0.6f64.powf(1.503)).abs() < 1e-12);
+}
+#[test]
+fn pipeline_longhaul_and_borders_json_zero_drift_and_fi_ru_closed() {
+    let root = format!("{}/..", env!("CARGO_MANIFEST_DIR"));
+    let mut lh: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/pipeline/longhaul.json")).unwrap()).unwrap();
+    lh["near_km"] = serde_json::json!(250.0);
+    lh["min_trips"] = serde_json::json!(0.01);
+    let rule: Rule = serde_json::from_value(lh.clone()).unwrap();
+    assert!(rule.ok());
+    assert_eq!(rule.open_area.len(), 32);
+    assert!(rule.open_area.iter().any(|c| c == "LI"));
+    assert_eq!(rule.open_area_border, 0.5);
+    assert!(rule.border_floors.is_empty());
+    // Zero drift on existing pairs
+    assert_eq!(border_factor(&rule, "FR", 0.7, "GB"), 0.5);
+    assert_eq!(border_factor(&rule, "DK", 0.8, "SE"), 0.5);
+    assert_eq!(border_factor(&rule, "LI", 0.9, "CH"), 0.5);
+    assert_eq!(border_factor(&rule, "US", 1.0, "US"), 1.0);
+    let gen = |inc: f64| rule.border * inc.powf(rule.border_eps);
+    assert!((border_factor(&rule, "US", 1.0, "CA") - gen(1.0)).abs() < 1e-12);
+    assert!((border_factor(&rule, "MX", 0.35, "US") - gen(0.35)).abs() < 1e-12);
+    assert!((border_factor(&rule, "JP", 0.7, "KR") - gen(0.7)).abs() < 1e-12);
+    // borders.json closes FI|RU for long trips via closed_borders while leaving open pairs intact
+    let bjson: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/pipeline/borders.json")).unwrap()).unwrap();
+    let market = serde_json::json!({"national": {"pairs": bjson["national"]}});
+    let closed = closed_borders(&market);
+    assert!(closed.iter().any(|k| k == "FI|RU"), "FI|RU must be closed: {closed:?}");
+    for kept in ["AM|AZ", "AM|TR", "AZ|GE", "AZ|RU", "BY|UA", "DZ|MA", "IN|PK", "KP|KR", "RU|UA"] {
+        assert!(closed.iter().any(|k| k == kept), "{kept} must stay closed");
+    }
+    for open in ["CA|US", "MX|US", "MY|SG", "CN|HK", "FR|GB"] {
+        assert!(!closed.iter().any(|k| k == open), "{open} must stay open");
+    }
+    // End-to-end market_pack composition path: FI|RU long trips are 0
+    let packs: Vec<String> = world_packs().iter().map(|p| p.replace("\"AA\"", "\"FI\"").replace("\"BB\"", "\"RU\"")).collect();
+    let rule_str = serde_json::to_string(&lh).unwrap();
+    let rows = serde_json::to_string(&world_rows(&format!(r#"{{"world":{{"frame":{{"kind":"equirect","lon":0,"lat":50}},"rule":{rule_str},"places":5}},"zones":[{}]}}"#, packs.join(","))).unwrap()).unwrap();
+    let closed_str = serde_json::to_string(&closed).unwrap();
+    let w = IntercityApi::new(&format!(r#"{{"world":{{"frame":{{"kind":"equirect","lon":0,"lat":50}},"rule":{rule_str},"places":5,"rows":{rows},"closed":{closed_str}}},"zones":[{}]}}"#, packs.join(","))).unwrap();
+    assert_eq!(w.m.pr(0, 2).b, 0.0);
+    assert_eq!(w.m.pr(2, 0).b, 0.0);
+    assert_eq!(w.m.place_eachway(0, 2), 0.0);
+    assert_eq!(corridor_file::TripPrep::of(&w.m).trip(&w.m, 0, 2), 0.0);
+}
+#[test]
+fn legacy_registry_rule_without_open_area_keeps_eu_floor() {
+    // Strip the three new keys to mimic an existing registry.json market.rule before regeneration
+    let mut val: serde_json::Value = serde_json::from_str(RULE).unwrap();
+    let obj = val.as_object_mut().unwrap();
+    obj.remove("open_area");
+    obj.remove("open_area_border");
+    obj.remove("border_floors");
+    let rule: Rule = serde_json::from_value(val).unwrap();
+    assert!(rule.ok());
+    assert_eq!(rule.open_area.len(), 32);
+    assert_eq!(rule.open_area_border, 0.5);
+    assert_eq!(border_factor(&rule, "FR", 0.7, "GB"), 0.5);
+    assert_eq!(border_factor(&rule, "DE", 0.7, "FR"), 0.5);
+    assert!((border_factor(&rule, "US", 0.7, "CA") - 0.26 * 0.7f64.powf(1.503)).abs() < 1e-12);
+    // Explicit empty open_area / 0 floor still overrides defaults
+    let mut off: serde_json::Value = serde_json::from_str(RULE).unwrap();
+    off["open_area"] = serde_json::json!([]);
+    off["open_area_border"] = serde_json::json!(0.0);
+    let rule_off: Rule = serde_json::from_value(off).unwrap();
+    assert_eq!(pair_floor(&rule_off, "FR", "GB"), 0.0);
 }
 /// Lines in place 0 and place 1 (joined) and in place 2 (apart); stations as longitude and
 /// latitude, each place in its own frame.
@@ -937,7 +1113,7 @@ fn school_outings_weigh_the_car_twice() {
         solve_all(&mut a);
         a
     };
-    let (errands, school) = (solved([0, 5]), solved([crate::demand::everyday::SCHOOL, 5]));
+    let (errands, school) = (solved([0, 5]), solved([crate::demand::purpose::SCHOOL, 5]));
     let mut more = false;
     for q in 0..PERIODS {
         let (e, s) = (&errands.per(q).unwrap().e_frac, &school.per(q).unwrap().e_frac);
@@ -971,7 +1147,7 @@ fn everyday_pairs_by_purpose_in_selections_and_the_explorer() {
         for k in (0..KIND_COUNT).filter(|&k| k != 0 && k != 5) {
             assert!((0..4).all(|i| s[8 + 4 * k + i] == 0.), "kind {k} has no pairs");
         }
-        let by = a.everyday_by_place(q);
+        let by = a.everyday_by_place(q, a.per(q));
         assert_eq!(by.len(), 3 * np * KIND_COUNT);
         for k in 0..KIND_COUNT {
             for i in 0..3 {
@@ -1099,6 +1275,29 @@ fn airport_pairs_across_a_zone_line() {
     assert!((at.iter().step_by(3).sum::<f64>() - 200.).abs() < 1e-3);
     assert!((at[0] - 200. / n as f64).abs() < 1e-3);
 }
+/// One place's residents' longer trips to another are the very trips ending there from it, so a
+/// selection's two ends hold different trips between two places.
+#[test]
+fn a_pairs_trips_are_split_by_whose_they_are() {
+    let packs = world_packs();
+    let rows = rows_json(&packs);
+    let mut a = IntercityApi::new(&composition(&packs, Some(&rows))).unwrap();
+    world_lines(&mut a, true, true);
+    solve_all(&mut a);
+    let all_q = (1u32 << PERIODS) - 1;
+    let day = WEEKDAY as u32;
+    let sites: Vec<(Vec<f32>, Vec<f32>)> = (0..2usize)
+        .map(|place| {
+            let g = a.m.groups.iter().find(|g| a.m.zones[a.m.cell_zone[g.lo]].place == place).unwrap();
+            ((0..g.city.len()).flat_map(|i| [g.city.x[i], g.city.y[i]]).collect(), vec![1f32; g.city.len()])
+        })
+        .collect();
+    let all: Vec<Vec<f64>> = (0..2).map(|p| a.unpack_selection(&a.selection_all_day(p as u32, &sites[p].0, &sites[p].1, &[], day, all_q))).collect();
+    for (p, q) in [(0, 1), (1, 0)] {
+        let (from, to) = (all[p][1 + 8 * q], all[q][1 + 8 * p + 4]);
+        assert!(from > 0. && (from - to).abs() <= 1e-6 * from, "{p} to {q}: {from} leaving, {to} arriving");
+    }
+}
 /// T-3503: `zone_legs` over every site of a place adds up to a selection of all of them, its trips
 /// with other places at each end (longer trips, commutes, everyday outings), all modes and rail;
 /// and `everyday_place_legs` counts each outing at both its places.
@@ -1126,12 +1325,12 @@ fn zone_legs_add_up_to_a_whole_place_selection() {
             let legs = a.zone_legs_day(place as u32, &xy, day, all_q, every, false);
             let rl = a.zone_legs_day(place as u32, &xy, day, all_q, every, true);
             for end in 0..2 {
-                let sum = |v: &[f64], j: usize| v.chunks_exact(6).map(|c| c[3 * end + j]).sum::<f64>();
+                let sum = |v: &[f64], j: usize| v.chunks_exact(8).map(|c| c[4 * end + j]).sum::<f64>();
                 let (mut want, mut want_rail, mut want_walk) = (0f64, 0f64, 0f64);
                 for p in 0..np {
                     // T-3509: longer trips and commutes with the place's own zones too
-                    want += all[1 + 8 * p + 4 * end];
-                    want_rail += rail[1 + 8 * p + 4 * end + 1];
+                    want += selection::LEGS_OF_LONG * all[1 + 8 * p + 4 * end];
+                    want_rail += selection::LEGS_OF_LONG * rail[1 + 8 * p + 4 * end + 1];
                     if p == place {
                         own += all[1 + 8 * p + 4 * end];
                     }
@@ -1167,6 +1366,51 @@ fn zone_legs_add_up_to_a_whole_place_selection() {
     let total: f64 = by.values().map(|c| c[0]).sum();
     assert!((total - 2. * s[4]).abs() <= 1e-6 * s[4], "{total} {}", s[4]);
     assert!(by.values().all(|c| c[1] <= c[0] && c[2] <= c[3] + 1e-9 && c[4] <= c[0] + 1e-9 && c[5] <= c[4] + 1e-9));
+    // T-4610: a place's partners add up to its own figures, and each partner sees the pair the same way
+    for (&p, own) in &by {
+        let part = a.everyday_partner_legs(q, p as u32);
+        let sum = |j: usize| part.chunks_exact(7).map(|c| c[1 + j]).sum::<f64>();
+        for j in [0, 1, 3, 4, 5] {
+            assert!((sum(j) - own[j]).abs() <= 1e-9 * own[0], "place {p} number {j}: {} {}", sum(j), own[j]);
+        }
+        assert!(part.chunks_exact(7).all(|c| c[0] as usize != p));
+        for c in part.chunks_exact(7) {
+            let back = a.everyday_partner_legs(q, c[0] as u32);
+            let r = back.chunks_exact(7).find(|b| b[0] as usize == p).expect("the pair is seen from both ends");
+            assert!((r[1] - c[1]).abs() <= 1e-9 * c[1] && (r[2] - c[2]).abs() <= 1e-9 * c[1].max(1.));
+        }
+    }
+}
+/// T-4192: the figures that need no network, answered unsolved as on no network (`bare_*`), are a solved
+/// period's to the bit, with no rail
+#[test]
+fn bare_figures_are_the_solved_ones_with_no_rail() {
+    let packs = world_packs();
+    let rows = rows_json(&packs);
+    let mut e_packs = packs.clone();
+    e_packs[0] = with_everyday(&packs[0], [1000., 100.], true);
+    let mut a = IntercityApi::new(&composition(&e_packs, Some(&rows))).unwrap();
+    let bare = a.beside();
+    world_lines(&mut a, true, true);
+    solve_all(&mut a);
+    assert!(bare.summary(0).is_empty() && bare.part_summary(0).is_empty() && bare.everyday_place_legs(0).is_empty());
+    let mut rail = 0f64;
+    for q in 0..PERIODS {
+        let (s, p) = (a.summary(q), a.part_summary(q));
+        let (bs, bp) = (bare.bare_summary(q), bare.bare_part_summary(q));
+        rail += s[2];
+        assert_eq!((bs.len(), bs[1], bs[3], bs[5]), (s.len(), s[1], p[7], s[5]));
+        assert_eq!(bp.len(), p.len());
+        for i in (0..p.len()).filter(|&i| if i < 8 { matches!(i, 0 | 2 | 4 | 7) } else { (i - 8) % 4 != 1 && (i - 8) % 4 != 2 }) {
+            assert_eq!(bp[i], p[i], "period {q} part_summary {i}");
+        }
+        assert!(bp.iter().enumerate().all(|(i, v)| if i < 6 { i % 2 == 0 || *v == 0. } else { true }));
+        let free = |v: Vec<f64>| v.chunks_exact(7).map(|c| [c[0], c[1], c[4], c[5]]).collect::<Vec<_>>();
+        assert_eq!(free(bare.bare_everyday_place_legs(q)), free(a.everyday_place_legs(q)));
+        assert_eq!(free(bare.bare_everyday_partner_legs(q, 0)), free(a.everyday_partner_legs(q, 0)));
+        assert!(bare.bare_everyday_place_legs(q).chunks_exact(7).all(|c| c[2] == 0. && c[6] == 0. && c[3] == c[4]));
+    }
+    assert!(rail > 0., "the lines carry rail");
 }
 #[test]
 fn places_not_open_answer_by_place() {
@@ -1218,12 +1462,13 @@ fn air_packs(island: bool) -> Vec<String> {
     ]
 }
 /// A line between place 0's and place 2's centres taking `hours`, every 10 minutes, with fares
-/// over 900 km at a long-distance rate (T-1521).
+/// over 900 km at a long-distance rate (T-1521), each way: fare km are by route node, the stops
+/// forward then reversed (`network::route_nodes`), unlike the run times, by stop in forward order.
 fn far_line(a: &mut IntercityApi, hours: f32) {
     let s = hours * 3600.;
     let times = [s, 0., s, 0., s, 0., 0., s, 0., s, 0., s];
     a.set_network_ll(&[0., 50., 11., 50.], &[2], &[0, 1], &times, &[6., 6., 6.], &[8.]).unwrap();
-    a.set_fares(2., 0.15, &[900., 0., 0., 900.]).unwrap();
+    a.set_fares(2., 0.15, &[900., 0., 900., 0.]).unwrap();
 }
 /// T-1849: a corridor's modes worked out once for its two ways (`pair_ways`, the direct flights from
 /// `Directs`) are each way's whole pair rule's, to the bit, with places open and not, direct
@@ -1274,7 +1519,7 @@ fn air_flies_far_pairs_by_place_and_rail_takes_its_share_by_the_curve() {
     assert!(r02.car && r02.air > 0.5 && r02.air < 1., "{}", r02.air);
     let alt = |r: &PairRule, i: usize, j: usize| {
         let split = r.split_car(&m.places[i], &m.places[j]);
-        r.alt(split, split, m.places[i].w(), &m.mp)
+        r.alt(split, split, m.places[i].w())
     };
     let rest = alt(&r02, 0, 2).rest;
     assert!(((rest - 1.) / rest - r02.air).abs() < 1e-5, "{rest} {}", r02.air);
@@ -1291,7 +1536,7 @@ fn air_flies_far_pairs_by_place_and_rail_takes_its_share_by_the_curve() {
     let b = IntercityApi::new(&composition(&nod, Some(&rows_json(&nod)))).unwrap();
     assert!(b.m.pr(0, 2).air < r02.air);
     // rail against air on a far pair (T-1521's plane, T-1564's 135 airport minutes): 3 hours on the
-    // train takes nearly all, 6 hours a fifth
+    // train takes four fifths, 6 hours a third (T-5573's long-trip power)
     let ratio = |a: &mut IntercityApi, hours: f32| {
         far_line(a, hours);
         assert!(a.solve(0));
@@ -1303,16 +1548,16 @@ fn air_flies_far_pairs_by_place_and_rail_takes_its_share_by_the_curve() {
         rail / (rail + air)
     };
     let (fast, slow) = (ratio(&mut a, 3.), ratio(&mut a, 6.));
-    assert!(fast > 0.8 && fast < 1. && slow > 0.1 && slow < 0.3 && slow < fast, "rail of rail and air: 3 h {fast}, 6 h {slow}");
+    assert!(fast > 0.75 && fast < 0.88 && slow > 0.28 && slow < 0.42, "rail of rail and air: 3 h {fast}, 6 h {slow}");
     // across the sea the far pair is all air, and still served by rail where track joins it
     let packs = air_packs(true);
     let rows = rows_json(&packs);
     let mut s = IntercityApi::new(&composition(&packs, Some(&rows))).unwrap();
     let r = s.m.pr(0, 2);
     let split = r.split_car(&s.m.places[0], &s.m.places[2]);
-    assert!(!r.car && r.air == 1. && r.alt(split, split, s.m.places[0].w(), &s.m.mp).rest == 1. && r.has_alt());
-    // rail against air does not depend on the car (one logit: the plane's weight against the
-    // car's cancels), up to the car's zone against place distance
+    assert!(!r.car && r.air == 1. && r.alt(split, split, s.m.places[0].w()).rest == 1. && r.has_alt());
+    // rail against air does not depend on the car (the plane's weight against the car's
+    // cancels), up to the car's zone against place distance
     let island = ratio(&mut s, 3.);
     assert!((island - fast).abs() < 0.05, "{island} {fast}");
 }
@@ -1377,7 +1622,8 @@ fn trips_with_places_that_have_no_zone_add_up() {
     let g = &a.m.groups.iter().find(|g| a.m.zones[a.m.cell_zone[g.lo]].place == 2).unwrap();
     let xy: Vec<f32> = (0..g.city.len()).flat_map(|i| [g.city.x[i], g.city.y[i]]).collect();
     let v = a.selection_flows(2, &xy, &vec![1.; g.city.len()]);
-    let away = v[v.len() - 2];
+    // (half of them its residents' and half others')
+    let away = v[v.len() - 2] + v[v.len() - 1];
     assert!((away - a.m.cw.leaving_by[2]).abs() < 1e-6 * away, "{away} {}", a.m.cw.leaving_by[2]);
     assert!(v[v.len() - 1] > 0.);
 }
@@ -1753,6 +1999,68 @@ fn a_window_keeps_its_pairs_trips() {
     assert_ne!(shared.served, api.served, "the dropped stop leaves a zone unserved");
     same(&rebuilt, &shared);
 }
+/// T-1760: mirrored longer trips in a window board at planned waits (T-4041), demand-weighted
+/// window selection respects the station budget, and crowding rounds equilibrate a new express.
+#[test]
+fn t1760_window_express_estimate() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    if !have_packs(root, &["tyo", "gnm"]) {
+        return;
+    }
+    let mut api = IntercityApi::new(&real_world(root, Some(&["tyo", "gnm"]))).unwrap();
+    let ll = [139.7671, 35.6812, 139.7387, 35.6285, 139.6970, 35.5313, 139.6222, 35.4660, 139.7006, 35.6896, 139.7774, 35.7138, 139.6239, 35.9064, 139.0124, 36.3221];
+    // Line 0: local Tokyo(0)-5-6-Gunma(7) (20 tph, 900s/hop = 2700s); Line 1: express Tokyo(0)-Gunma(7) (4 tph, 1200s)
+    let make_times = |hops: &[(&[f32], usize)]| -> Vec<f32> {
+        let mut out = vec![];
+        for &(hs, len) in hops {
+            let mut t = vec![0f32; 6 * len];
+            for lev in 0..3 {
+                for (k, &h) in hs.iter().enumerate() {
+                    t[lev * len + k] = h;
+                    t[(3 + lev) * len + k + 1] = h;
+                }
+            }
+            out.extend(t);
+        }
+        out
+    };
+    let times = make_times(&[(&[900., 900., 900.], 4), (&[1200.], 2)]);
+    let (line_n, stops, tph, cars) = ([4, 2], [0, 5, 6, 7, 0, 7], [20., 20., 20., 4., 4., 4.], [10., 10.]);
+    api.set_network_ll(&ll, &line_n, &stops, &times, &tph, &cars).unwrap();
+    api.set_fares(1.5, 0.1, &[8.; 12]).unwrap();
+    assert!(api.solve(0));
+    let whole_b = api.board(0);
+    // Express route nodes: line 0 has 8 route nodes (0..8), line 1 (express) has 4 route nodes (8..12)
+    let exp_fwd_whole = whole_b[8];
+    let exp_rev_whole = whole_b[10];
+    // Window around Gunma station 7 only: trips 7->0 are mirrored (`mo`), trips 0->7 are non-mirrored (`od`)
+    let mut mask = vec![0u8; 8];
+    mask[7] = 1;
+    let mut sub = api.beside();
+    sub.set_window(&mask, &[], 0., 1., 0);
+    sub.set_network_ll(&ll, &line_n, &stops, &times, &tph, &cars).unwrap();
+    sub.set_fares(1.5, 0.1, &[8.; 12]).unwrap();
+    assert!(sub.solve(0));
+    let sub_b = sub.board(0);
+    // Both express directions should carry riders (mirrored direction uses planned wait `take_entry`)
+    assert!(exp_fwd_whole > 0. && exp_rev_whole > 0., "whole express boardings: {exp_fwd_whole}, {exp_rev_whole}");
+    let ratio_fwd = sub_b[8] / exp_fwd_whole;
+    let ratio_rev = sub_b[10] / exp_rev_whole;
+    assert!(ratio_rev > 0.85 * ratio_fwd && ratio_rev < 1.15 * ratio_fwd, "mirrored express share ({ratio_rev:.3}) should match non-mirrored ({ratio_fwd:.3})");
+    // Uncrowded crowd_with_external right after solve_crowded skips in 0 extra passes (bit-identical)
+    let nr = sub_b.len();
+    let zero = vec![0f32; 3 * nr];
+    assert!(sub.solve_crowded(0, &zero));
+    let b0 = sub.board(0);
+    let cur: Vec<f32> = sub.seg(0).into_iter().chain(sub.board(0)).chain(sub.alight(0)).collect();
+    assert!(sub.crowd_with_external(0, &cur));
+    assert_eq!(sub.board(0).iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b0.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "uncrowded window skips redundant round");
+    // Demand-weighted window with reach > 0 expands within budget without exceeding it
+    let mut w_reach = api.beside();
+    w_reach.set_window(&mask, &[], 180., 0., 4);
+    w_reach.set_network_ll(&ll, &line_n, &stops, &times, &tph, &cars).unwrap();
+    assert!(w_reach.window_zones().len() >= sub.window_zones().len());
+}
 /// T-2878: components join the same zones when only their numbers differ (or a component serves
 /// one zone alone), not when another zone shares one.
 #[test]
@@ -1809,18 +2117,15 @@ fn fare_factors_weigh_trips_by_their_origin() {
     let cheap = figures(&mut api);
     assert!(cheap.0 > base.0 && cheap.1 > base.1, "{cheap:?} against {base:?}");
     assert!(api.set_fare_factors(r#"{"JP": 0}"#).is_err());
-    // T-3766: a place's own factor stands where its country's would: both zones at 2 are the country at 2, both at 1
-    // over a country at 2 the base, one of them alone at 2 in between
-    api.set_fare_factors_by("{}", r#"{"tyo": 2, "gnm": 2}"#).unwrap();
-    let f = figures(&mut api);
-    assert_eq!((f.0.to_bits(), f.1.to_bits()), (dear.0.to_bits(), dear.1.to_bits()));
-    api.set_fare_factors_by(r#"{"JP": 2}"#, r#"{"tyo": 1, "gnm": 1}"#).unwrap();
+    // T-6525: per-station base multiple scales the boarding station's base, and all 1 is bit-identical
+    api.set_fare_factors("{}").unwrap();
+    api.set_base_at(&vec![1.0; 8]).unwrap();
     let f = figures(&mut api);
     assert_eq!((f.0.to_bits(), f.1.to_bits()), (base.0.to_bits(), base.1.to_bits()));
-    api.set_fare_factors_by("{}", r#"{"gnm": 2}"#).unwrap();
+    api.set_base_at(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0]).unwrap();
     let f = figures(&mut api);
-    assert!(f.0 < base.0 && f.0 > dear.0, "{f:?} between {dear:?} and {base:?}");
-    assert!(api.set_fare_factors_by("{}", r#"{"tyo": 0}"#).is_err());
+    assert!(f.0 < base.0, "dearer base at Takasaki cuts rail: {f:?} vs {base:?}");
+    api.set_base_at(&[]).unwrap();
     // T-1300: the rail trips' fare sensitivity is what a dearer base fare does (it moves no route),
     // with a fare factor too; on the base and rate's line, since a bent curve sets every fare itself
     api.set_fare_curve(&[]).unwrap();
@@ -1884,44 +2189,6 @@ fn the_explorer_counts_commutes_as_the_selection() {
         assert!((e_rail - rail).abs() < 1e-6 * rail.max(1.), "dir {dir}: explorer rail {e_rail}, selection {rail}");
     }
 }
-/// T-761: the market's pass on a captured network natively, by phase, with its tables' sizes.
-/// `TW_T761_NET=<checks/t761-plain-net.mjs's output> cargo test --release --features demand t761_market_bench -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn t761_market_bench() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("TW_T761_NET").unwrap()).unwrap()).unwrap();
-    let f = |k: &str| j[k].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<f64>>();
-    let ids: Vec<String> = j["markets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
-    let idr: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
-    let t = now_ms();
-    let mut a = IntercityApi::new(&real_world(root, Some(&idr))).unwrap();
-    eprintln!("open {:.0} ms", now_ms() - t);
-    let fr = &j["frame"];
-    let frame = Frame::equirect(fr["lon"].as_f64().unwrap(), fr["lat"].as_f64().unwrap()).with_kind(crate::track::frame::FrameKind::Merc);
-    let ll: Vec<f64> = f("stXY").chunks_exact(2).flat_map(|p| { let (x, y) = frame.to_lonlat(p[0], p[1]); [x, y] }).collect();
-    let u = |k: &str| f(k).into_iter().map(|v| v as u32).collect::<Vec<u32>>();
-    let g32 = |k: &str| f(k).into_iter().map(|v| v as f32).collect::<Vec<f32>>();
-    let t = now_ms();
-    a.set_network_ll(&ll, &u("lineN"), &u("stops"), &g32("times"), &g32("tph"), &g32("cars")).unwrap();
-    a.set_fares(j["fare"]["base"].as_f64().unwrap() as f32, j["fare"]["perKm"].as_f64().unwrap() as f32, &g32("hopKm")).unwrap();
-    eprintln!("set_network {:.0} ms: served zones {}, pairs {}, commute pairs {}, far-zone entries {}", now_ms() - t, a.served.len(), a.pairs.len(), a.cpairs.len(), a.st_pat.col.len());
-    let t = now_ms();
-    assert!(a.solve(0));
-    eprintln!("solve(0) {:.0} ms, rail {:.1}", now_ms() - t, a.summary(0)[2]);
-    let per = a.per(0).unwrap();
-    let (g, p) = (&per.g, &per.p);
-    let s = g.n_st;
-    let mut r = vec![f32::INFINITY; s * s];
-    let mut q = DestSearch::new(g, p);
-    let t = now_ms();
-    let (mut n, mut bytes) = (0, 0);
-    for d in (0..s).filter(|&d| a.want[d]) {
-        bytes += q.run(d, Some(&mut r)).bytes();
-        n += 1;
-    }
-    eprintln!("a sweep: {n} searches {:.0} ms, {:.0} MB of strategies (estimate {:.0} MB)", now_ms() - t, bytes as f64 / 1048576., (n * strategy_bytes(g)) as f64 / 1048576.);
-}
 /// The world composition as the app opens it: the market rows of the registry's zones (T-776:
 /// market-rows.json, in registry order) and the packs of `ids` (all that exist with None).
 /// The tests that read real places' packs return early when a pack is missing: `data/packs` is not in
@@ -1936,23 +2203,46 @@ pub(crate) fn have_packs(root: &str, ids: &[&str]) -> bool {
     }
 }
 pub(crate) fn real_world(root: &str, ids: Option<&[&str]>) -> String {
-    // T-780: a copy of the registry and rows (`TW_REGISTRY`, `TW_ROWS`) while a batch is adding zones
-    let reg = std::env::var("TW_REGISTRY").unwrap_or(format!("{root}/app/src/game/registry.json"));
-    let rows = std::env::var("TW_ROWS").unwrap_or(format!("{root}/app/src/game/market-rows.json"));
-    let reg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(reg).unwrap()).unwrap();
-    let by_id: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(rows).unwrap()).unwrap();
-    let m = &reg["market"];
-    let rows: Vec<serde_json::Value> = reg["cities"].as_array().unwrap().iter().filter_map(|c| by_id.get(c["id"].as_str()?).cloned()).collect();
-    let packs: Vec<String> = reg["cities"]
-        .as_array()
-        .unwrap()
+    // T-780: a copy of the registry and rows (`TW_REGISTRY`, `TW_ROWS`) while a batch is adding zones.
+    // Cache the parsed & serialized world header across tests when using the default files (17 MB JSON).
+    fn build_world(reg_path: &str, rows_path: &str) -> (String, Vec<String>) {
+        let reg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(reg_path).unwrap()).unwrap();
+        let by_id: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(rows_path).unwrap()).unwrap();
+        let m = &reg["market"];
+        let city_ids: Vec<String> = reg["cities"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect();
+        let rows: Vec<&serde_json::Value> = city_ids.iter().filter_map(|id| by_id.get(id)).collect();
+        let world = serde_json::json!({"frame": m["frame"], "rule": m["rule"], "places": m["places"].as_array().unwrap().len(), "rows": rows, "closed": closed_borders(m)});
+        (world.to_string(), city_ids)
+    }
+    let env_reg = std::env::var("TW_REGISTRY").ok();
+    let env_rows = std::env::var("TW_ROWS").ok();
+    static CACHED: std::sync::OnceLock<(String, String, Vec<String>)> = std::sync::OnceLock::new();
+    let owned;
+    let (world_str, city_ids): (&str, &[String]) = if env_reg.is_none() && env_rows.is_none() {
+        let (r, w, c) = CACHED.get_or_init(|| {
+            let (w, c) = build_world(&format!("{root}/app/src/game/registry.json"), &format!("{root}/app/src/game/market-rows.json"));
+            (root.to_string(), w, c)
+        });
+        if r == root {
+            (w.as_str(), c.as_slice())
+        } else {
+            owned = build_world(&format!("{root}/app/src/game/registry.json"), &format!("{root}/app/src/game/market-rows.json"));
+            (&owned.0, &owned.1)
+        }
+    } else {
+        owned = build_world(
+            &env_reg.unwrap_or_else(|| format!("{root}/app/src/game/registry.json")),
+            &env_rows.unwrap_or_else(|| format!("{root}/app/src/game/market-rows.json")),
+        );
+        (&owned.0, &owned.1)
+    };
+    let packs: Vec<String> = city_ids
         .iter()
-        .filter_map(|c| c["id"].as_str())
+        .map(String::as_str)
         .filter(|id| ids.map_or(true, |l| l.contains(id)))
         .filter_map(|id| std::fs::read_to_string(format!("{root}/data/packs/{id}.market.json")).ok())
         .collect();
-    let world = serde_json::json!({"frame": m["frame"], "rule": m["rule"], "places": m["places"].as_array().unwrap().len(), "rows": rows});
-    format!("{{\"world\":{},\"zones\":[{}]}}", world, packs.join(","))
+    format!("{{\"world\":{world_str},\"zones\":[{}]}}", packs.join(","))
 }
 /// T-718: the regional layer shares a trip's riders over station pairs at the local layers' scale
 /// for its band (T-710), and rail's cost is their logsum at that scale.
@@ -1975,31 +2265,6 @@ fn regional_station_pairs_take_the_local_scale() {
     assert!((c - want).abs() < 1e-3, "{c} against {want}");
     let (c, sum) = rail_logsum(&sk.r, sk.s, 0., &[(1, w)], &[(1, 1.)], p.beta, th, &mut terms);
     assert!(c.is_infinite() && sum == 0. && terms.is_empty(), "no route");
-}
-/// T-780: a captured network's market (`checks/t761-plain-net.mjs`'s output), set up natively.
-#[cfg(test)]
-pub(crate) fn t780_net(path: &str, chunk: f64) -> IntercityApi {
-    t780_net_with(path, chunk, |_| {})
-}
-/// `t780_net` with `before` done before the network is set (T-1735: a window).
-pub(crate) fn t780_net_with(path: &str, chunk: f64, before: impl FnOnce(&mut IntercityApi)) -> IntercityApi {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let f = |k: &str| j[k].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<f64>>();
-    let ids: Vec<String> = j["markets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
-    let idr: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
-    let mut a = IntercityApi::new(&real_world(root, Some(&idr))).unwrap();
-    let fr = &j["frame"];
-    let frame = Frame::equirect(fr["lon"].as_f64().unwrap(), fr["lat"].as_f64().unwrap()).with_kind(crate::track::frame::FrameKind::Merc);
-    let ll: Vec<f64> = f("stXY").chunks_exact(2).flat_map(|p| { let (x, y) = frame.to_lonlat(p[0], p[1]); [x, y] }).collect();
-    let u = |k: &str| f(k).into_iter().map(|v| v as u32).collect::<Vec<u32>>();
-    let g32 = |k: &str| f(k).into_iter().map(|v| v as f32).collect::<Vec<f32>>();
-    a.set_complexes(&u("complex"));
-    a.set_chunk(chunk);
-    before(&mut a);
-    a.set_network_ll(&ll, &u("lineN"), &u("stops"), &g32("times"), &g32("tph"), &g32("cars")).unwrap();
-    a.set_fares(j["fare"]["base"].as_f64().unwrap() as f32, j["fare"]["perKm"].as_f64().unwrap() as f32, &g32("hopKm")).unwrap();
-    a
 }
 /// T-780: each curve worked out once gives every zone pair's trips to the bit.
 #[test]
@@ -2124,41 +2389,6 @@ fn far_chunk_pairs_keep_each_place_pairs_trips() {
         assert!((t0 - t1).abs() <= 0.05 * t0 + 2. * FAR_CHUNK_MAX * MARKET_CHUNK, "places {a}, {b}: {t0} trips, {t1} far-chunked");
     }
 }
-/// T-2641: the market at free flow on a captured net with far chunks off and on, back to back in
-/// this process (`TW_FAR` = e.g. `0,1,0,1`), every period in `TW_Q`: pairs, solve time, and every
-/// line's boardings (all riders), for `checks`' comparison.
-/// `TW_T780_NET=<net> TW_T2641_OUT=<out.json> TW_Q=0,1 TW_FAR=0,1,0,1
-///   cargo test --release --features demand t2641_dump -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn t2641_dump() {
-    let qs: Vec<usize> = std::env::var("TW_Q").unwrap_or("0,1".into()).split(',').map(|v| v.parse().unwrap()).collect();
-    let fars: Vec<bool> = std::env::var("TW_FAR").unwrap_or("0,1".into()).split(',').map(|v| v == "1").collect();
-    let net_path = std::env::var("TW_T780_NET").unwrap();
-    let mut out = vec![];
-    for &far in &fars {
-        let t = now_ms();
-        let mut a = t780_net_with(&net_path, MARKET_CHUNK, |a| a.set_far_chunks(far));
-        let set_up = now_ms() - t;
-        let mut periods = vec![];
-        for &q in &qs {
-            let t = now_ms();
-            assert!(a.solve(q));
-            let solve = now_ms() - t;
-            let per = a.per(q).unwrap();
-            let g = &per.g;
-            let nl = g.rn_line.iter().copied().max().map_or(0, |l| l as usize + 1);
-            let mut all = vec![0f64; nl];
-            for (r, &x) in per.avg.rn_board.iter().enumerate() {
-                all[g.rn_line[r] as usize] += x as f64;
-            }
-            eprintln!("far {far} q{q}: {} pairs, solve {solve:.0} ms (set up {set_up:.0}), rail {:.1}", a.pairs.len() / 2, per.rail);
-            periods.push(serde_json::json!({"q": q, "solve_ms": solve, "rail": per.rail, "c_rail": per.c_rail, "e_rail": per.e_rail, "line_all": all}));
-        }
-        out.push(serde_json::json!({"far": far, "pairs": a.pairs.len() / 2, "set_up_ms": set_up, "periods": periods}));
-    }
-    std::fs::write(std::env::var("TW_T2641_OUT").unwrap(), serde_json::json!({"net": net_path, "runs": out}).to_string()).unwrap();
-}
 /// T-780: with sampled pairs no far zone of a selection shows more rail than trips, and its rail by
 /// place is the zones' added up.
 #[test]
@@ -2211,131 +2441,6 @@ fn sampled_selection_rail_stays_within_trips() {
     }
     assert!(any > 0., "the lines carry some of the selections");
 }
-/// T-1204: a signature of every market figure on the world composition with `TW_T1204_IDS`'s packs
-/// (default Paris, Lille, Brussels, London, Amsterdam) and three made-up lines, with the composing
-/// time and heap. Run before and after a change to the composition: the hashes must agree.
-/// `cargo test --release --features demand t1204_signature -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn t1204_signature() {
-    use crate::demand::alloc;
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let ids = std::env::var("TW_T1204_IDS").unwrap_or("par,lil,bru,lon,ams".into());
-    let ids: Vec<&str> = ids.split(',').filter(|s| !s.is_empty()).collect();
-    let reg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/app/src/game/registry.json")).unwrap()).unwrap();
-    let by_id: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/app/src/game/market-rows.json")).unwrap()).unwrap();
-    let m = &reg["market"];
-    let rows: Vec<serde_json::Value> = reg["cities"].as_array().unwrap().iter().filter_map(|c| by_id.get(c["id"].as_str()?).cloned()).collect();
-    let world = serde_json::json!({"frame": m["frame"], "rule": m["rule"], "places": m["places"].as_array().unwrap().len(), "rows": rows}).to_string();
-    let packs: Vec<String> = ids.iter().map(|id| std::fs::read_to_string(format!("{root}/data/packs/{id}.market.json")).unwrap()).collect();
-    let mut h = MarketPacks::new(&world).unwrap();
-    let heap0 = alloc::current();
-    alloc::reset_peak();
-    let t = now_ms();
-    let empty = h.market().unwrap();
-    eprintln!("empty composition {:.0} ms, heap +{:.1} MB (peak +{:.1})", now_ms() - t, alloc::mb(alloc::current() - heap0), alloc::mb(alloc::peak() - heap0));
-    drop(empty);
-    for p in &packs {
-        h.add(p).unwrap();
-    }
-    let heap1 = alloc::current();
-    alloc::reset_peak();
-    let t = now_ms();
-    let mut a = h.market().unwrap();
-    eprintln!("composition of {} packs {:.0} ms, heap +{:.1} MB (peak +{:.1})", ids.len(), now_ms() - t, alloc::mb(alloc::current() - heap1), alloc::mb(alloc::peak() - heap1));
-    let t = now_ms();
-    let again = h.market().unwrap();
-    eprintln!("the same composition again {:.0} ms, heap +{:.1} MB with both held", now_ms() - t, alloc::mb(alloc::current() - heap1));
-    drop(again);
-    // lines of stations, (lon, lat) ends: Paris across, Paris to Brussels by Lille, London across
-    let lines = [((2.25, 48.84), (2.45, 48.88), 10), ((2.36, 48.88), (4.35, 50.84), 12), ((-0.20, 51.50), (0.02, 51.53), 10)];
-    let (mut ll, mut n, mut stops, mut times, mut tph, mut cars) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-    for &((x0, y0), (x1, y1), k) in &lines {
-        let s0 = ll.len() as u32 / 2;
-        for i in 0..k {
-            let f = i as f64 / (k - 1) as f64;
-            ll.extend([x0 + f * (x1 - x0), y0 + f * (y1 - y0)]);
-            stops.push(s0 + i as u32);
-        }
-        n.push(k as u32);
-        let sec = if k == 12 { 900f32 } else { 150. };
-        for dir in 0..2 {
-            for _ in 0..3 {
-                times.extend((0..k).map(|i| if (dir == 0 && i + 1 < k) || (dir == 1 && i > 0) { sec } else { 0. }));
-            }
-        }
-        tph.extend([12f32, 8., 6.]);
-        cars.push(8f32);
-    }
-    let heap2 = alloc::current();
-    let t = now_ms();
-    a.set_network_ll(&ll, &n, &stops, &times, &tph, &cars).unwrap();
-    a.set_fares(0.3, 0.02, &vec![2.; 2 * stops.len()]).unwrap();
-    solve_all(&mut a);
-    for q in 0..PERIODS {
-        let total = a.seg(q);
-        assert!(a.crowd_with_external(q, &total));
-    }
-    eprintln!("network, five solves and a round {:.0} ms, heap +{:.1} MB", now_ms() - t, alloc::mb(alloc::current() - heap2));
-    let t = now_ms();
-    let modes = a.corridor_modes();
-    eprintln!("corridor_modes {:.0} ms; corridors with longer trips {} of {}, with commutes {}", now_ms() - t, a.corridor_trips().iter().filter(|&&t| t > 0.).count(), a.corridor_trips().len(), a.commute_base().iter().filter(|&&t| t > 0.).count());
-    drop(modes);
-    let mut sig: Vec<(String, u64)> = vec![];
-    let fnv = |v: &mut dyn Iterator<Item = u64>| v.fold(0xcbf29ce484222325u64, |h, x| (h ^ x).wrapping_mul(0x100000001b3));
-    let f64s = |v: &[f64]| fnv(&mut v.iter().map(|x| x.to_bits()));
-    let f32s = |v: &[f32]| fnv(&mut v.iter().map(|x| x.to_bits() as u64));
-    sig.push(("corridor_pairs".into(), fnv(&mut a.corridor_pairs().iter().map(|&x| x as u64))));
-    sig.push(("corridor_trips".into(), f64s(&a.corridor_trips())));
-    sig.push(("commute_base".into(), f64s(&a.commute_base())));
-    sig.push(("corridor_modes".into(), f32s(&a.corridor_modes())));
-    sig.push(("info".into(), f64s(&a.info())));
-    sig.push(("pair_counts".into(), f64s(&a.pair_counts())));
-    sig.push(("zone_boxes".into(), f64s(&a.zone_boxes())));
-    sig.push(("open_places".into(), fnv(&mut a.open_places().iter().map(|&x| x as u64))));
-    for q in 0..PERIODS {
-        // (the summary's fifth figure is the solve's time)
-        let mut sm = a.summary(q);
-        if sm.len() > 4 {
-            sm[4] = 0.;
-        }
-        for (k, v) in [("summary", sm), ("part_summary", a.part_summary(q)), ("corridor_summary", a.corridor_summary(q)), ("corridor_rail", a.corridor_rail(q)), ("commute_corridors", a.commute_corridors(q)), ("elsewhere", a.elsewhere(q)), ("corridor_shares", a.corridor_shares(q))] {
-            sig.push((format!("{k} {q}"), f64s(&v)));
-        }
-        for (k, v) in [("seg", a.seg(q)), ("board", a.board(q)), ("alight", a.alight(q)), ("entries", a.entries(q)), ("exits", a.exits(q)), ("fare_extra", a.fare_extra(q)), ("commute_loads", a.commute_loads(q)), ("everyday_loads", a.everyday_loads(q))] {
-            sig.push((format!("{k} {q}"), f32s(&v)));
-        }
-    }
-    for day in 0..3u32 {
-        for s in [0u32, 5, 12, 20, 25, 31] {
-            sig.push((format!("station_flows_day {s} {day}"), f64s(&a.unpack_station(&a.station_flows_day(s, day)))));
-        }
-        // a selection: the sites of a few zones of each open place, in their place's plane
-        for z in [0usize, 3, 10, 40, 80] {
-            let Some(zz) = a.m.zones.get(z) else { continue };
-            let (mut xy, mut share) = (vec![], vec![]);
-            for s in 0..a.m.n_sites() {
-                if a.m.cell_zone[s] == z {
-                    let (g, i) = a.m.site(s);
-                    xy.extend([g.city.x[i], g.city.y[i]]);
-                    share.push(1f32);
-                }
-            }
-            let p = zz.place as u32;
-            sig.push((format!("selection_flows_day z{z} {day}"), f64s(&a.selection_flows_day(p, &xy, &share, day))));
-            sig.push((format!("selection_all_day z{z} {day}"), f64s(&a.unpack_selection(&a.selection_all_day(p, &xy, &share, &[], day, 31)))));
-            sig.push((format!("selection_rail_day z{z} {day}"), f64s(&a.unpack_rail(&a.selection_rail_day(p, &xy, &share, &[], day)))));
-        }
-    }
-    let pt = a.place_trips(&[(0, 1), (100, 200), (5, 5)], 30.);
-    sig.push(("place_trips".into(), f64s(&pt.iter().flat_map(|&(x, y)| [x, y]).collect::<Vec<_>>())));
-    let all = fnv(&mut sig.iter().map(|s| s.1));
-    for (k, v) in &sig {
-        println!("SIG {k} {v:016x}");
-    }
-    println!("SIG all {all:016x}");
-    eprintln!("signature over {} parts: {all:016x}", sig.len());
-}
 /// T-1506: past the best `ACCESS_TOP`, an access list keeps a slot for each track component none of
 /// those is on, best first, up to `ACCESS_MAX`; a station with no train line takes none.
 #[test]
@@ -2354,15 +2459,30 @@ fn access_lists_reserve_slots_for_unlinked_track() {
         _ => 10. - 0.5 * s as f32,
     };
     let all: BTreeMap<usize, f32> = (0..16).map(|s| (s, w(s))).collect();
-    let got: Vec<usize> = access_list(all, false, &comp, &on_train).into_iter().map(|e| e.0).collect();
+    let flat = vec![1f32; 16];
+    let got: Vec<usize> = access_list(all.clone(), false, &comp, &on_train, &flat).into_iter().map(|e| e.0).collect();
     assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 12, 15]);
     // track already listed takes no slot
     let some: BTreeMap<usize, f32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13].into_iter().map(|s| (s, w(s))).collect();
-    let got: Vec<usize> = access_list(some, false, &comp, &on_train).into_iter().map(|e| e.0).collect();
+    let got: Vec<usize> = access_list(some.clone(), false, &comp, &on_train, &flat).into_iter().map(|e| e.0).collect();
     assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 13]);
+    // T-4567: past those, the best station of a line reaching farther than any listed one's, on
+    // track already listed: 10 (its line longer than the metro's), not 9 (as long as 8's), and the
+    // bus stop 11 never (no train)
+    let mut reach = flat.clone();
+    reach[10] = 50.;
+    reach[11] = 90.;
+    let got: Vec<usize> = access_list(some, false, &comp, &on_train, &reach).into_iter().map(|e| e.0).collect();
+    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 13]);
+    let more: BTreeMap<usize, f32> = (0..12).map(|s| (s, w(s))).collect();
+    let got: Vec<usize> = access_list(more, false, &comp, &on_train, &reach).into_iter().map(|e| e.0).collect();
+    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 10]);
+    // T-3483: the long line's slot comes before the unlinked tracks', which take only what is left
+    let got: Vec<usize> = access_list(all, false, &comp, &on_train, &reach).into_iter().map(|e| e.0).collect();
+    assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7, 10, 12]);
     // up to `ACCESS_TOP` the list is the best stations, as before
     let few: BTreeMap<usize, f32> = [(12, 0.1), (3, 2.), (11, 1.), (5, 0.)].into_iter().collect();
-    let got: Vec<usize> = access_list(few, true, &comp, &on_train).into_iter().map(|e| e.0).collect();
+    let got: Vec<usize> = access_list(few, true, &comp, &on_train, &flat).into_iter().map(|e| e.0).collect();
     assert_eq!(got, vec![3, 11, 12]);
 }
 /// T-1506: a zone among nine metro lines reaches an inter-city station that no metro line links to,
@@ -2406,6 +2526,51 @@ fn an_unlinked_inter_city_station_gets_a_slot() {
     a.solve(0);
     assert!(a.summary(0)[2] > 0., "rail between the zones");
 }
+/// T-4567: as above, but the metro runs on to the inter-city station, so the two are one track and
+/// the component's slot does not keep it: it keeps its slot as the station of a line reaching farther
+/// than any of the best 8's, and the homes beside it board there (with the best 8 alone every trip
+/// from the zone rode the metro to it and changed).
+#[test]
+fn a_linked_inter_city_station_keeps_its_slot() {
+    let mut sites: Vec<String> = (0..10).map(|k| format!("[{},200,20000,10000,0]", 500 * k)).collect();
+    sites.push("[5200,200,2000,1000,0]".into());
+    sites.push("[100000,0,200000,100000,1]".into());
+    let mut a = IntercityApi::new(&format!(r#"{{"zone_m":6000,"trip_rate":0.015,"sites":[{}]}}"#, sites.join(","))).unwrap();
+    // metro stations 0-9 500 m apart and on to the inter-city station 10, lines between neighbours;
+    // the inter-city line 10 -> 11
+    let mut xy: Vec<f32> = (0..11).flat_map(|k| [500. * k as f32, 0.]).collect();
+    xy.extend([100000., 0.]);
+    let (mut n, mut stops, mut times) = (vec![], vec![], vec![]);
+    for (s0, s1, sec) in (0..10).map(|k| (k, k + 1, 90f32)).chain([(10, 11, 1800.)]) {
+        n.push(2u32);
+        stops.extend([s0 as u32, s1 as u32]);
+        let mut t = [0f32; 12];
+        for lev in 0..3 {
+            t[lev * 2] = sec;
+            t[(3 + lev) * 2 + 1] = sec;
+        }
+        times.extend(t);
+    }
+    let tph = vec![12f32; 3 * n.len()];
+    let cars = vec![6f32; n.len()];
+    a.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    let zone_at = |x: f32, y: f32| {
+        let g = &a.m.groups[0];
+        let c = (0..g.city.len()).min_by(|&i, &j| ((g.city.x[i] - x).powi(2) + (g.city.y[i] - y).powi(2)).total_cmp(&((g.city.x[j] - x).powi(2) + (g.city.y[j] - y).powi(2)))).unwrap();
+        a.m.cell_zone[g.lo + c]
+    };
+    let z = zone_at(0., 200.);
+    assert_eq!(z, zone_at(5200., 200.), "the metro's homes and the inter-city station's share a zone");
+    let svc = a.svc.as_ref().unwrap();
+    let h = svc.st_map[10] as usize;
+    let list = &a.access[z];
+    assert!(list[..ACCESS_TOP].iter().all(|e| e.0 != h), "the metro fills the best 8: {list:?}");
+    assert!(list.len() <= ACCESS_MAX && list.iter().any(|e| e.0 == h), "the inter-city station has a slot: {list:?}");
+    a.solve(0);
+    let e = a.entries(0);
+    let all: f32 = e.iter().sum();
+    assert!(all > 0. && e[h] > 0.05 * all, "trips start at the inter-city station, not only on the metro: {} of {all}", e[h]);
+}
 /// T-1511: a zone among nine metro lines whose only way to an unlinked inter-city station is a
 /// ride gets that ride, though the nine lines' rides are all cheaper, and so the station's slot.
 #[test]
@@ -2440,6 +2605,39 @@ fn a_ride_reaches_unlinked_track_past_the_cheapest_lines() {
     assert!(list.iter().any(|e| e.0 == h), "the inter-city station has a slot: {list:?}");
     a.solve(0);
     assert!(a.summary(0)[2] > 0., "rail between the zones");
+}
+/// T-3483: as above, but a metro line runs on to the inter-city station, so the two are one track
+/// and the component's ride does not reach it: the ride to the line reaching farthest does, and so
+/// the station keeps its slot (without it the zone reached the station only by the metro, and adding
+/// a city's real network lowered its long-distance rail).
+#[test]
+fn a_ride_reaches_a_linked_inter_city_station_past_the_cheapest_lines() {
+    let mut sites: Vec<String> = (0..10).map(|k| format!("[{},200,20000,10000,0]", 500 * k)).collect();
+    sites.push("[100000,0,200000,100000,1]".into());
+    let mut a = IntercityApi::new(&format!(r#"{{"zone_m":6000,"trip_rate":0.015,"sites":[{}]}}"#, sites.join(","))).unwrap();
+    let mut xy: Vec<f32> = (0..10).flat_map(|k| [500. * k as f32, 0.]).collect();
+    xy.extend([2500., 5000., 100000., 0.]);
+    let (mut n, mut stops, mut times) = (vec![], vec![], vec![]);
+    for (s0, s1, sec) in (0..9).map(|k| (k, k + 1, 90f32)).chain([(9, 10, 400.), (10, 11, 1800.)]) {
+        n.push(2u32);
+        stops.extend([s0 as u32, s1 as u32]);
+        let mut t = [0f32; 12];
+        for lev in 0..3 {
+            t[lev * 2] = sec;
+            t[(3 + lev) * 2 + 1] = sec;
+        }
+        times.extend(t);
+    }
+    let tph = vec![12f32; 3 * n.len()];
+    let cars = vec![6f32; n.len()];
+    a.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    let svc = a.svc.as_ref().unwrap();
+    let h = svc.st_map[10] as usize;
+    let g = &a.m.groups[0];
+    let c = (0..g.city.len()).min_by(|&i, &j| (g.city.x[i].powi(2) + (g.city.y[i] - 200.).powi(2)).total_cmp(&(g.city.x[j].powi(2) + (g.city.y[j] - 200.).powi(2)))).unwrap();
+    let z = a.m.cell_zone[g.lo + c];
+    let list = &a.access[z];
+    assert!(list.iter().any(|e| e.0 == h), "the inter-city station has a slot: {list:?}");
 }
 /// T-1511: past the `ride_lines` cheapest lines, a place's rides add the cheapest station of each
 /// track component those miss, at most `RIDE_TRACK_MAX`, never one without a train line; without
@@ -2482,9 +2680,18 @@ fn rides_reserve_track_components() {
     let st = |rides: &[Ride]| rides.iter().map(|r| r.0).collect::<Vec<_>>();
     let (_, plain) = access_options(&g.kz, &net, &p, &place, End::Home, None);
     assert_eq!(st(&plain), (0..p.ride_lines).map(first).collect::<Vec<_>>());
-    let (_, with) = access_options(&g.kz, &net, &p, &place, End::Home, Some((&comp, &on_train)));
+    let flat = vec![1f32; net.n_stations()];
+    let (_, with) = access_options(&g.kz, &net, &p, &place, End::Home, Some((&comp, &on_train, &flat)));
     assert_eq!(st(&with[..p.ride_lines]), st(&plain));
     assert_eq!(st(&with[p.ride_lines..]), vec![first(8), first(10)], "the next unlinked lines, the one without trains passed over");
+    // T-3483: a line on the cheapest lines' track reaching farther than any of theirs takes the
+    // first extra ride, ahead of the unlinked track; the farthest of two such, not the cheaper
+    let mut reach = flat.clone();
+    reach[first(6) as usize] = 20.;
+    reach[first(7) as usize] = 50.;
+    let (_, long) = access_options(&g.kz, &net, &p, &place, End::Home, Some((&comp, &on_train, &reach)));
+    assert_eq!(st(&long[..p.ride_lines]), st(&plain));
+    assert_eq!(st(&long[p.ride_lines..]), vec![first(7), first(8)]);
 }
 #[test]
 fn compact_columns_give_back_the_numbers_they_were_given() {
@@ -2513,68 +2720,6 @@ fn compact_columns_give_back_the_numbers_they_were_given() {
     let wide = Ix::of(vec![1, 70_000]);
     assert!(matches!(wide, Ix::U32(_)) && wide.at(1) == 70_000 && wide.len() == 2);
     assert!(matches!(Ix::of(vec![1, 65_535]), Ix::U16(_)));
-}
-/// This thread's CPU milliseconds so far (T-1647: a bench's own time on a shared machine), 0 off Windows.
-fn thread_cpu_ms() -> f64 {
-    #[cfg(windows)]
-    {
-        extern "system" {
-            fn GetCurrentThread() -> isize;
-            fn GetThreadTimes(h: isize, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
-        }
-        let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
-        // SAFETY: four FILETIMEs written by the call; the pseudo-handle needs no closing
-        unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) };
-        (k + u) as f64 / 1e4
-    }
-    #[cfg(not(windows))]
-    0.
-}
-/// T-1545: a captured network's market solved for period `TW_T1545_Q` (1) at free flow, its figures
-/// written to `TW_T1545_OUT` as JSON, to compare the pass before and after a change.
-/// `TW_T780_NET=<plain net> TW_T1545_OUT=<out.json> cargo test --release --features demand t1545_dump -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn t1545_dump() {
-    let q: usize = std::env::var("TW_T1545_Q").map(|v| v.parse().unwrap()).unwrap_or(1);
-    let t = now_ms();
-    let mut a = t780_net(&std::env::var("TW_T780_NET").unwrap(), MARKET_CHUNK);
-    let t_net = now_ms() - t;
-    let t = now_ms();
-    WINDOW_STATS.with(|w| w.set([0; 5]));
-    if let Ok(mb) = std::env::var("TW_T1545_CAP") {
-        WINDOW_STRATEGY_BYTES.with(|c| c.set(mb.parse::<usize>().unwrap() << 20));
-    }
-    let cpu = thread_cpu_ms();
-    assert!(a.solve(q));
-    let t_solve = now_ms() - t;
-    let cpu_solve = thread_cpu_ms() - cpu;
-    let [reads, trips, kept, searches, again] = WINDOW_STATS.with(|w| w.get());
-    eprintln!("window: {reads} stations read at once, {trips} touched, {:.0} MB of strategies kept, {searches} searches and {again} again, of {} stations wanted", kept as f64 / 1048576., a.want.iter().filter(|&&w| w).count());
-    let per = a.per(q).unwrap();
-    if std::env::var("TW_T1545_SPLIT").is_ok() {
-        let t = now_ms();
-        let sk = skims_for(&per.g, &per.p, &a.want);
-        let t_sk = now_ms() - t;
-        let t = now_ms();
-        let _ = a.pass_on(&per.g, &per.p, q, &sk, &per.xi);
-        eprintln!("skims {t_sk:.0} ms, the window on them {:.0} ms", now_ms() - t);
-    }
-    let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
-    let mut e_seg: Vec<f64> = vec![];
-    for l in per.e_avg.iter().flatten() {
-        e_seg.extend(f(&l.seg));
-    }
-    let j = serde_json::json!({
-        "set_up_ms": t_net, "solve_ms": t_solve, "stations": per.g.n_st, "pairs": a.pairs.len(), "cpairs": a.cpairs.len(), "epairs": a.epairs.len(),
-        "rail": per.rail, "c_rail": per.c_rail, "e_rail": per.e_rail, "pax_min": per.avg.pax_min,
-        "board": f(&a.board(q)), "seg": f(&a.seg(q)), "entries": f(&a.entries(q)), "exits": f(&a.exits(q)),
-        "c_seg": f(&per.c_avg.seg), "c_board": f(&per.c_avg.rn_board), "e_seg": e_seg,
-        "r_seg": per.r_avg.as_ref().map(|l| f(&l.seg)),
-        "corridors": a.corridor_summary(q), "pair_rail": f(&per.pair_rail), "c_frac": f(&per.c_frac), "st": f(&per.st), "xfer": f(&per.xfer),
-    });
-    std::fs::write(std::env::var("TW_T1545_OUT").unwrap(), j.to_string()).unwrap();
-    eprintln!("set up {t_net:.0} ms, solve {t_solve:.0} ms ({cpu_solve:.0} ms of CPU), rail {:.1}, commutes {:.1}", per.rail, per.c_rail);
 }
 /// T-1520: one logsum at the groups' mean moved by a group's fare factor and scale lands near that
 /// group's own logsum, and on it at the mean.
@@ -2647,314 +2792,12 @@ fn corridor_mode_two_ways(m: &Market, a: usize, b: usize) -> [f32; 2] {
         (r.rt, r.rk) = (d.rt, d.rk);
         r.cu = 0.5 * (p.car_usd() + q.car_usd());
         let (split, w) = (r.split_car(p, q), p.w());
-        (r.car, p.groups().iter().map(|&(t, f)| t * r.alt(split, split, w * f, &m.mp).air).sum())
+        (r.car, p.groups().iter().map(|&(t, f)| t * r.alt(split, split, w * f).air).sum())
     };
     let ((car, x), (_, y)) = (way(a, b), way(b, a));
     let air = 0.5 * (x + y);
     [air, if car { 1. - air } else { 0. }]
 }/// This process's working set and its peak, in bytes (T-2653), 0 off Windows.
-fn working_set() -> (usize, usize) {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct Counters {
-            cb: u32,
-            faults: u32,
-            peak: usize,
-            ws: usize,
-            rest: [usize; 6],
-        }
-        extern "system" {
-            fn GetCurrentProcess() -> isize;
-            fn K32GetProcessMemoryInfo(h: isize, c: *mut Counters, cb: u32) -> i32;
-        }
-        let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, faults: 0, peak: 0, ws: 0, rest: [0; 6] };
-        // SAFETY: fills the struct; the pseudo-handle needs no closing
-        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-        (c.ws, c.peak)
-    }
-    #[cfg(not(windows))]
-    (0, 0)
-}
-/// Every figure a period holds, for a comparison to the bit (`figures_differ`).
-fn pass_figures(a: &IntercityApi, q: usize) -> Vec<(String, Vec<f64>)> {
-    let per = a.per(q).unwrap();
-    let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
-    let mut out: Vec<(String, Vec<f64>)> = vec![];
-    let mut loads = |name: &str, l: &Loads| {
-        for (k, v) in [("seg", &l.seg), ("board", &l.board), ("alight", &l.alight), ("rn_board", &l.rn_board), ("rn_alight", &l.rn_alight), ("entry", &l.entry), ("exit", &l.exit), ("rn_fare_x", &l.rn_fare_x)] {
-            out.push((format!("{name}.{k}"), f(v)));
-        }
-        out.push((format!("{name}.pax_min"), vec![l.pax_min]));
-    };
-    loads("all", &per.avg);
-    loads("com", &per.c_avg);
-    if let Some(l) = &per.r_avg {
-        loads("lean", l);
-    }
-    for (i, l) in per.e_avg.iter().enumerate() {
-        if let Some(l) = l {
-            loads(&format!("ev{i}"), l);
-        }
-    }
-    out.push(("rail".into(), vec![per.rail, per.c_rail, per.e_rail, per.e_walk]));
-    out.push(("pair_rail".into(), f(&per.pair_rail)));
-    out.push(("st".into(), f(&per.st)));
-    out.push(("xfer".into(), f(&per.xfer)));
-    out.push(("c_frac".into(), f(&per.c_frac)));
-    out.push(("e_frac".into(), f(&per.e_frac)));
-    out.push(("cor".into(), per.corridors.v.clone()));
-    out.push(("cor_k".into(), per.corridors.k.iter().map(|&x| x as f64).collect()));
-    out
-}
-fn figures_differ(base: &[(String, Vec<f64>)], now: &[(String, Vec<f64>)]) -> String {
-    let mut diff = vec![];
-    if base.len() != now.len() {
-        diff.push(format!("{} blocks -> {}", base.len(), now.len()));
-    }
-    for ((k, a), (_, b)) in base.iter().zip(now) {
-        if a.len() != b.len() {
-            diff.push(format!("{k}: length {} -> {}", a.len(), b.len()));
-            continue;
-        }
-        let (mut n, mut worst) = (0, 0f64);
-        for (x, y) in a.iter().zip(b) {
-            if x.to_bits() != y.to_bits() {
-                n += 1;
-                worst = worst.max((x - y).abs() / x.abs().max(y.abs()).max(1e-30));
-            }
-        }
-        if n > 0 {
-            diff.push(format!("{k}: {n} of {} differ, worst {worst:.2e}", a.len()));
-        }
-    }
-    if diff.is_empty() { "the same to the bit".into() } else { diff.join("; ") }
-}
-/// T-2878: a captured network (`stXY` and the rest as the worker gets them) on `a`, with
-/// `part` given when it is a window beside that market part.
-#[cfg(test)]
-fn t2878_set(a: &mut IntercityApi, j: &serde_json::Value, part: Option<&IntercityApi>) -> f64 {
-    let f = |k: &str| j[k].as_array().map_or(vec![], |v| v.iter().map(|x| x.as_f64().unwrap()).collect::<Vec<f64>>());
-    let u = |k: &str| f(k).into_iter().map(|v| v as u32).collect::<Vec<u32>>();
-    let g = |k: &str| f(k).into_iter().map(|v| v as f32).collect::<Vec<f32>>();
-    let fr = &j["frame"];
-    let frame = Frame::equirect(fr["lon"].as_f64().unwrap(), fr["lat"].as_f64().unwrap()).with_kind(crate::track::frame::FrameKind::Merc);
-    let ll: Vec<f64> = f("stXY").chunks_exact(2).flat_map(|p| { let (x, y) = frame.to_lonlat(p[0], p[1]); [x, y] }).collect();
-    a.set_complexes(&u("complex"));
-    a.set_upgrades(&u("ups").iter().map(|&v| v as u8).collect::<Vec<u8>>());
-    a.set_passages(&u("passages"));
-    a.set_span(&g("span"));
-    let t = now_ms();
-    match part {
-        Some(p) => a.set_network_ll_beside(p, &ll, &u("lineN"), &u("stops"), &g("times"), &g("tph"), &g("cars")),
-        None => a.set_network_ll(&ll, &u("lineN"), &u("stops"), &g("times"), &g("tph"), &g("cars")),
-    }.unwrap();
-    let ms = now_ms() - t;
-    a.set_fares(j["fare"]["base"].as_f64().unwrap() as f32, j["fare"]["perKm"].as_f64().unwrap() as f32, &g("hopKm")).unwrap();
-    ms
-}
-/// T-2878: the changed lines' stations, one byte each, on the network `a` (lines matched in `b` by
-/// their stops' coordinates and order; a stop on a line of `a` not in its twin in `b`, or on a line
-/// with none, is marked).
-#[cfg(test)]
-fn t2878_changed(a: &serde_json::Value, b: &serde_json::Value) -> Vec<u8> {
-    let f = |j: &serde_json::Value, k: &str| j[k].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<f64>>();
-    let lines = |j: &serde_json::Value| -> Vec<Vec<(i64, i64, usize)>> {
-        let (xy, n, stops) = (f(j, "stXY"), f(j, "lineN"), f(j, "stops"));
-        let mut at = 0;
-        n.iter().map(|&n| {
-            let v = stops[at..at + n as usize].iter().map(|&s| ((xy[2 * s as usize] * 100.) as i64, (xy[2 * s as usize + 1] * 100.) as i64, s as usize)).collect();
-            at += n as usize;
-            v
-        }).collect()
-    };
-    let (la, lb) = (lines(a), lines(b));
-    let key = |l: &[(i64, i64, usize)]| l.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>();
-    let keys: std::collections::HashSet<_> = lb.iter().map(|l| key(l)).collect();
-    let mut mask = vec![0u8; f(a, "stXY").len() / 2];
-    for l in la.iter().filter(|l| !keys.contains(&key(l))) {
-        for e in l {
-            mask[e.2] = 1;
-        }
-    }
-    mask
-}
-/// T-2878: a market window started from its market part's tables against one built from nothing,
-/// on a captured save's network before and after an edit: tables and every figure to the bit, free
-/// flow and crowded, all periods. `TW_MODES` as a list: `0` builds only the slow one (no
-/// comparison, its peak memory), `1` only the shared one, otherwise both.
-/// `TW_T2878_BEFORE=<net> TW_T2878_AFTER=<net> cargo test --release --features demand --lib t2878_ab -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn t2878_ab() {
-    let read = |k: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(std::env::var(k).unwrap()).unwrap()).unwrap() };
-    let (before, after) = (read("TW_T2878_BEFORE"), read("TW_T2878_AFTER"));
-    let ids: Vec<String> = before["markets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
-    let idr: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
-    let mode = std::env::var("TW_MODES").unwrap_or("both".into());
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let mut part = IntercityApi::new(&real_world(root, Some(&idr))).unwrap();
-    part.set_chunk(MARKET_CHUNK);
-    let ms = t2878_set(&mut part, &before, None);
-    eprintln!("part set up in {ms:.0} ms: {} zones served, {} pairs, {} commutes, {} outings; working set {:.0} MB", part.served.len(), part.pairs.len(), part.cpairs.len(), part.epairs.len(), working_set().0 as f64 / 1e6);
-    let now = t2878_changed(&after, &before);
-    let was = t2878_changed(&before, &after);
-    eprintln!("changed stations {} on the new network, {} on the old; part's zones at the old ones: {}", now.iter().filter(|&&v| v != 0).count(), was.iter().filter(|&&v| v != 0).count(), part.zones_at(&was).len());
-    let (share, floor) = (0.09, 800);
-    let window = |a: &mut IntercityApi| {
-        a.set_window(&now, &part.zones_at(&was), 180., share, floor);
-    };
-    let sub = |shared: bool| -> (IntercityApi, f64) {
-        let mut s = part.beside();
-        s.set_chunk(MARKET_CHUNK);
-        window(&mut s);
-        let t = now_ms();
-        let ms = t2878_set(&mut s, &after, if shared { Some(&part) } else { None });
-        eprintln!("{} set up in {ms:.0} ms ({:.0} ms wall with the fares); window {} zones, {} pairs, {} commutes, {} outings; working set {:.0} MB, peak {:.0} MB", if shared { "shared" } else { "rebuilt" }, now_ms() - t, s.window_zones().len(), s.pairs.len(), s.cpairs.len(), s.epairs.len(), working_set().0 as f64 / 1e6, working_set().1 as f64 / 1e6);
-        (s, ms)
-    };
-    match mode.as_str() {
-        "0" => { sub(false); return; }
-        "1" => { sub(true); return; }
-        _ => {}
-    }
-    let (rebuilt, _) = sub(false);
-    let (shared, _) = sub(true);
-    let (mut rebuilt, mut shared) = (rebuilt, shared);
-    assert_eq!(rebuilt.window_zones(), shared.window_zones(), "window zones");
-    assert_eq!(rebuilt.served, shared.served);
-    assert_eq!(rebuilt.served_at, shared.served_at);
-    assert_eq!(rebuilt.served_comp, shared.served_comp);
-    assert_eq!(rebuilt.pairs.len(), shared.pairs.len());
-    for (a, b) in rebuilt.pairs.iter().zip(&shared.pairs) {
-        assert!(a.a == b.a && a.b == b.b && a.trips.to_bits() == b.trips.to_bits() && a.corridor == b.corridor && a.car == b.car && a.band == b.band, "a pair differs");
-    }
-    assert_eq!(rebuilt.cpairs.len(), shared.cpairs.len());
-    for (a, b) in rebuilt.cpairs.iter().zip(&shared.cpairs) {
-        assert!(a.c == b.c && a.car.to_bits() == b.car.to_bits() && a.corridor == b.corridor && a.ride == b.ride && a.band == b.band, "a commute differs");
-    }
-    assert_eq!(rebuilt.epairs.len(), shared.epairs.len());
-    for (a, b) in rebuilt.epairs.iter().zip(&shared.epairs) {
-        assert!(a.e == b.e && a.car.to_bits() == b.car.to_bits() && a.walk_e.to_bits() == b.walk_e.to_bits() && a.ride == b.ride && a.band == b.band, "an outing differs");
-    }
-    assert_eq!(rebuilt.st_pat.off, shared.st_pat.off);
-    let cols = |c: &Cols| (0..c.len()).map(|i| c.get(i)).collect::<Vec<_>>();
-    assert_eq!(cols(&rebuilt.st_pat.col), cols(&shared.st_pat.col));
-    assert_eq!(cols(&rebuilt.st_pat.zst), cols(&shared.st_pat.zst));
-    assert_eq!(rebuilt.want, shared.want);
-    eprintln!("tables the same to the bit; the part's zones served equal {}, its components equal {} (joined alike {})", part.served == shared.served, part.served_comp == shared.served_comp, super::setup::same_joins(&part.served_comp, &shared.served_comp));
-    for q in 0..PERIODS {
-        assert!(rebuilt.solve(q) && shared.solve(q));
-        let same = figures_differ(&pass_figures(&rebuilt, q), &pass_figures(&shared, q));
-        let per = rebuilt.per(q).unwrap();
-        let total: Vec<f32> = per.avg.seg.iter().chain(&per.avg.rn_board).chain(&per.avg.rn_alight).map(|&x| x * 3.).collect();
-        eprintln!("period {q} free flow: {same}");
-        assert_eq!(same, "the same to the bit");
-        assert!(rebuilt.solve_crowded(q, &total) && shared.solve_crowded(q, &total));
-        let same = figures_differ(&pass_figures(&rebuilt, q), &pass_figures(&shared, q));
-        eprintln!("period {q} crowded: {same}");
-        assert_eq!(same, "the same to the bit");
-    }
-}
-/// T-2880: a market part moved from the `before` network to the `after` one in place (its pairs kept
-/// when only component numbers moved) against one set up on `after` from nothing: tables and every
-/// figure to the bit. `TW_T2878_BEFORE=<net> TW_T2878_AFTER=<net> cargo test --release --features demand --lib t2880_ab -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn t2880_ab() {
-    let read = |k: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(std::env::var(k).unwrap()).unwrap()).unwrap() };
-    let (before, after) = (read("TW_T2878_BEFORE"), read("TW_T2878_AFTER"));
-    let ids: Vec<String> = before["markets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
-    let idr: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let mut moved = IntercityApi::new(&real_world(root, Some(&idr))).unwrap();
-    moved.set_chunk(MARKET_CHUNK);
-    t2878_set(&mut moved, &before, None);
-    let old_comp = moved.served_comp.clone();
-    let ms_moved = t2878_set(&mut moved, &after, None);
-    let mut fresh = IntercityApi::new(&real_world(root, Some(&idr))).unwrap();
-    fresh.set_chunk(MARKET_CHUNK);
-    let ms_fresh = t2878_set(&mut fresh, &after, None);
-    eprintln!("in place {ms_moved:.0} ms, from nothing {ms_fresh:.0} ms; components equal {}, joined alike {}", old_comp == fresh.served_comp, super::setup::same_joins(&old_comp, &fresh.served_comp));
-    assert_eq!(moved.served, fresh.served);
-    assert_eq!(moved.served_at, fresh.served_at);
-    assert_eq!(moved.pairs.len(), fresh.pairs.len());
-    for (a, b) in moved.pairs.iter().zip(&fresh.pairs) {
-        assert!(a.a == b.a && a.b == b.b && a.trips.to_bits() == b.trips.to_bits() && a.corridor == b.corridor && a.car == b.car && a.band == b.band, "a pair differs");
-    }
-    assert_eq!(moved.cpairs.len(), fresh.cpairs.len());
-    assert_eq!(moved.epairs.len(), fresh.epairs.len());
-    assert_eq!(moved.st_pat.off, fresh.st_pat.off);
-    assert_eq!(moved.want, fresh.want);
-    for q in 0..PERIODS {
-        assert!(moved.solve(q) && fresh.solve(q));
-        let same = figures_differ(&pass_figures(&moved, q), &pass_figures(&fresh, q));
-        eprintln!("period {q}: {same}");
-        assert_eq!(same, "the same to the bit");
-    }
-}
-/// T-2653: the market's pass on a captured net with the far-zone table filled by row (`0`) and by
-/// column (`1`) per `TW_MODES`, back to back in one process (`TW_REPS` rounds), every figure of each
-/// compared with the first's to the bit, the pass's sections timed and the memory printed.
-/// `TW_T780_NET=<net> TW_Q=0 TW_MODES=0,1 TW_REPS=3 cargo test --release --features demand --lib t2653_ab -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn t2653_ab() {
-    use std::sync::atomic::Ordering::Relaxed;
-    let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
-    let q: usize = env("TW_Q", "0").parse().unwrap();
-    let modes: Vec<u32> = env("TW_MODES", "0,1").split(',').map(|v| v.parse().unwrap()).collect();
-    let reps: usize = env("TW_REPS", "1").parse().unwrap();
-    let crowd: f32 = env("TW_CROWD", "0").parse().unwrap();
-    let mut a = t780_net(&std::env::var("TW_T780_NET").unwrap(), MARKET_CHUNK);
-    let (ws0, _) = working_set();
-    let (nz, ne) = (a.served.len(), a.st_pat.col.len());
-    let zst_bytes = match &a.st_pat.zst {
-        Cols::Short(v) => 2 * v.len(),
-        Cols::Long(v) => 4 * v.len(),
-    };
-    eprintln!("set up: {} zones, {} stations, table {ne} entries ({:.1} MB), start half {} entries; index zst {:.1} MB + zoff {:.2} MB; working set {:.0} MB", nz, a.st_pat.off.len() - 1, 4. * ne as f64 / 1e6, a.st_pat.zoff[nz], zst_bytes as f64 / 1e6, 4. * a.st_pat.zoff.len() as f64 / 1e6, ws0 as f64 / 1e6);
-    let (figs, cmp) = (pass_figures, figures_differ);
-    let mut base: Option<Vec<(String, Vec<f64>)>> = None;
-    let mut base_c: Option<Vec<(String, Vec<f64>)>> = None;
-    let mut total: Vec<f32> = vec![];
-    for rep in 0..reps {
-        for &mode in &modes {
-            for crowded in [false, true] {
-                if crowded && crowd <= 0. {
-                    continue;
-                }
-                super::pass::ST_BY_ZONE_OFF.store(mode == 0, Relaxed);
-                crate::demand::kernel::clear_skim_cache();
-                let (t0, c0) = (now_ms(), thread_cpu_ms());
-                if crowded {
-                    assert!(a.solve_crowded(q, &total));
-                } else {
-                    assert!(a.solve(q));
-                }
-                let (wall, cpu) = (now_ms() - t0, thread_cpu_ms() - c0);
-                let (ws, peak) = working_set();
-                let now = figs(&a, q);
-                if !crowded && total.is_empty() {
-                    let per = a.per(q).unwrap();
-                    total = per.avg.seg.iter().chain(&per.avg.rn_board).chain(&per.avg.rn_alight).map(|&x| x * crowd.max(1.)).collect();
-                }
-                let slot = if crowded { &mut base_c } else { &mut base };
-                let same = match slot {
-                    None => {
-                        *slot = Some(now);
-                        "(reference)".to_string()
-                    }
-                    Some(b) => cmp(b, &now),
-                };
-                let st_cap = a.per(q).unwrap().st.capacity();
-                eprintln!("rep {rep} mode {mode} {}: solve {wall:.0} ms wall, {cpu:.0} ms cpu; working set {:.0} MB, peak {:.0} MB; st {:.1} MB (capacity {:.1}); figures: {same}", if crowded { "crowded" } else { "free flow" }, ws as f64 / 1e6, peak as f64 / 1e6, 4. * ne as f64 / 1e6, 4. * st_cap as f64 / 1e6);
-            }
-        }
-    }
-    super::pass::ST_BY_ZONE_OFF.store(false, Relaxed);
-}
-
 /// T-3240: the long-trip pull. Place 1 (100 km from 0, its country) and place 2 (abroad) have an
 /// excess of 1; a destination's attraction is times `exp(gamma x 1)` faded in over 50-150 km, the
 /// border's gamma abroad, none for residents of an `off` country, and nothing changes without the rule.
@@ -3068,4 +2911,245 @@ fn longer_trips_see_the_tram_lines_as_commutes_do() {
     let on = |b: Vec<f32>| { assert_eq!(b.len(), 18); b[..14].iter().sum::<f32>() };
     let (with, without) = (on(a.board(0)), on(plain.board(0)));
     assert!(with > 0. && (with - without).abs() > 1e-3 * without, "tram riders {with} with the flags, {without} without");
+}
+
+/// T-4721: a commute and an outing across a zone line drive as the local car does: each end's street
+/// speeds from its 2 km zones' homes and jobs per km² of land (a 600 m site counting its area in whole
+/// cells), weighed by people at home, by jobs at work and by attraction at the activity, on the rule's
+/// road with no routed table; then the work or activity zone's parking and the ownership cost.
+#[test]
+fn commutes_and_outings_across_a_zone_line_take_the_local_car() {
+    // a 2 km block of 3 x 3 sites 600 m apart starting `x0` km east, each with `pop` people and `jobs` jobs
+    let block = |x0: f64, pop: f64, jobs: f64| -> Vec<(f64, f64, f64, f64)> { (0..9).map(|k| (x0 + 0.3 + 0.6 * (k % 3) as f64, 0.3 + 0.6 * (k / 3) as f64, pop, jobs)).collect() };
+    // place 0 a block of homes; place 1, about 4 km east, a block of jobs and 4 km on, in the same 6 km
+    // zone, a block of homes
+    let mut v: serde_json::Value = serde_json::from_str(&zpack(0, (0., 50.), "AA", 1.0, 0, &block(0., 1000., 100.))).unwrap();
+    let mut s1 = block(0., 50., 3000.);
+    s1.extend(block(4., 2000., 20.));
+    let p1 = zpack(1, (0.06, 50.), "AA", 1.0, 0, &s1);
+    v["commute_home"] = serde_json::json!([0]);
+    v["commute_place"] = serde_json::json!([1]);
+    v["commute_work"] = serde_json::json!([0]);
+    v["commute_trips"] = serde_json::json!([500.]);
+    v["everyday_home"] = serde_json::json!([0]);
+    v["everyday_place"] = serde_json::json!([1]);
+    v["everyday_zone"] = serde_json::json!([0]);
+    v["everyday_kind"] = serde_json::json!([0]);
+    v["everyday_trips"] = serde_json::json!([300.]);
+    v["everyday_walk"] = serde_json::json!([0.1]);
+    let packs = vec![v.to_string(), p1];
+    let mut a = IntercityApi::new(&composition(&packs, Some(&rows_json(&packs)))).unwrap();
+    // a station at each zone's centre
+    let (h, w) = (a.m.places[0].off as usize, a.m.places[1].off as usize);
+    let ((x0, y0), (x1, y1)) = (lonlat_of(&a.m.zones[h].u), lonlat_of(&a.m.zones[w].u));
+    let km = a.m.zone_km(&a.m.zones[h], &a.m.zones[w]) as f32;
+    let s = km / 40. * 3600.;
+    a.set_network_ll(&[x0, y0, x1, y1], &[2], &[0, 1], &[s, 0., s, 0., s, 0., 0., s, 0., s, 0., s], &[6., 6., 6.], &[4.]).unwrap();
+    a.set_fares(1.5, 0.1, &[km, 0., 0., km]).unwrap();
+    assert!(a.cpairs.len() == 1 && a.epairs.len() == 1, "{} commutes, {} outings", a.cpairs.len(), a.epairs.len());
+    let p = commute_params();
+    let land = (9. * 0.36 / CELL_KM2).round() * CELL_KM2;
+    let streets = |dens: f32| p.place_min_per_km(dens / land);
+    // a mean of the ends' minutes a km over the blocks, by weight
+    let mean = |ends: &[(f32, (f32, f32))]| {
+        let w: f32 = ends.iter().map(|e| e.0).sum();
+        (ends.iter().map(|e| e.0 * e.1 .0).sum::<f32>() / w, ends.iter().map(|e| e.0 * e.1 .1).sum::<f32>() / w)
+    };
+    let home = streets(9. * 1100.);
+    let (jobs_block, homes_block) = (streets(9. * 3050.), streets(9. * 2020.));
+    let work = mean(&[(9. * 3000., jobs_block), (9. * 20., homes_block)]);
+    let visit = mean(&[(9. * 6050., jobs_block), (9. * 2040., homes_block)]);
+    let zw = &a.m.zones[w];
+    let car = |end: (f32, f32)| p.car_drive(p.drive_min_f(km * 1000., ROAD_DETOUR, home, end), km * ROAD_DETOUR) + zw.park + p.car_own_min();
+    for (got, want) in [(a.cpairs[0].car, car(work)), (a.epairs[0].car, car(visit))] {
+        assert!((got - want).abs() < 1e-3 * want, "car {got} against the local car's {want}");
+    }
+    // the ends differ, so each is weighed its own way
+    assert!(car(work) - car(visit) > 0.05, "{} {}", car(work), car(visit));
+    // the commute walks as a local one does (T-4721): the walk's weight against its car, the walk tier
+    // on past 800 m, and no walk past the reach
+    assert!(km > 0.8 && km < WALK_REACH_KM, "{km}");
+    let c = &a.cpairs[0];
+    let uw = p.mode_beta(c.car) * (c.car - km * p.walk_detour * 1000. / p.walk_mps / 60. * p.walk_trip_w) + p.asc_walk();
+    assert!((c.walk_e - uw.exp()).abs() < 1e-3 * uw.exp() && c.tiered, "walk weight {} against {}", c.walk_e, uw.exp());
+    assert_eq!(walk_odds(&p, WALK_REACH_KM + 0.1, c.car), (0., false));
+}
+
+/// T-2762: `selection_all_day` + `selection_rail_day` match `selection_flows_day` across exact and chunked
+/// solves, weekdays and rush days, and unserved vs served market parts.
+#[test]
+fn selection_all_and_rail_match_selection() {
+    let packs = world_packs();
+    let rows = rows_json(&packs);
+    for chunk in [0., MARKET_CHUNK] {
+        let base = IntercityApi::new(&composition(&packs, Some(&rows))).unwrap();
+        let mut part = base.beside();
+        let mut unserved = base.beside();
+        let mut direct = IntercityApi::new(&composition(&packs, Some(&rows))).unwrap();
+        for a in [&mut part, &mut direct] {
+            a.set_chunk(chunk);
+            world_lines(a, true, true);
+            solve_all(a);
+        }
+        unserved.set_chunk(chunk);
+        unserved.set_network_ll(&[], &[], &[], &[], &[], &[]).unwrap();
+        solve_all(&mut unserved);
+        for day in 0..3u32 {
+            let whole = direct.selection_flows_day(0, &[0., 0.], &[1.], day);
+            let all = base.unpack_selection(&base.selection_all_day(0, &[0., 0.], &[1.], &[], day, 31));
+            let rail = part.unpack_rail(&part.selection_rail_day(0, &[0., 0.], &[1.], &[], day));
+            let none = unserved.unpack_rail(&unserved.selection_rail_day(0, &[0., 0.], &[1.], &[], day));
+            assert!(rail.iter().any(|v| *v > 0.), "chunk {chunk} day {day}: expected rail");
+            assert!(none.iter().all(|v| *v == 0.), "chunk {chunk} day {day}: unserved part must be all zero");
+            for i in 0..whole.len() {
+                assert!((whole[i] - (all[i] + rail[i])).abs() <= 1e-9 * whole[i].abs().max(1.), "chunk {chunk} day {day} [{i}]: {} vs {} + {}", whole[i], all[i], rail[i]);
+            }
+        }
+    }
+}
+
+/// T-5849: `place_trip_bands` bins cross-pack commutes, cross-pack everyday outings, and resident
+/// long trips into exact straight-line bands, scales by `day_rate`, matches `trips_at` and
+/// `cw.daily` (catching any 2x unit error), and reports `cw.leaving_by`; T-5975: each leg in the
+/// scope of its two places' countries.
+#[test]
+fn place_trip_bands_counts_commutes_everyday_and_long_trips() {
+    use crate::demand::{
+        days::{day_rate, AVERAGE, WEEKDAY},
+        lengths::survey_band,
+        purpose::{everyday as ev_purpose, LONGER, WORK},
+    };
+    let mut packs = world_packs();
+    let mut p0: serde_json::Value = serde_json::from_str(&packs[0]).unwrap();
+    p0["commute_home"] = serde_json::json!([0]);
+    p0["commute_place"] = serde_json::json!([1]);
+    p0["commute_work"] = serde_json::json!([0]);
+    p0["commute_trips"] = serde_json::json!([500.]);
+    p0["everyday_home"] = serde_json::json!([0]);
+    p0["everyday_place"] = serde_json::json!([1]);
+    p0["everyday_zone"] = serde_json::json!([0]);
+    p0["everyday_kind"] = serde_json::json!([0]);
+    p0["everyday_trips"] = serde_json::json!([300.]);
+    p0["everyday_walk"] = serde_json::json!([0.0]);
+    packs[0] = p0.to_string();
+    let rows = rows_json(&packs);
+    let api = IntercityApi::new(&composition(&packs, Some(&rows))).unwrap();
+    let (h, w) = (api.m.places[0].off as usize, api.m.places[1].off as usize);
+    let b01 = survey_band(api.m.zone_km(&api.m.zones[h], &api.m.zones[w]) as f32);
+    let all_long = |api: &IntercityApi, p: usize, day: usize| -> f64 { api.place_trip_bands(p, day).long.iter().flatten().sum() };
+    for day in [WEEKDAY, AVERAGE] {
+        let got = api.place_trip_bands(0, day);
+        let want_c = 1000.0 * day_rate(day, WORK) as f64;
+        let want_e = 600.0 * day_rate(day, ev_purpose(0)) as f64;
+        assert!((got.commute[0][b01] - want_c).abs() < 1e-6, "day {day} commute: {} vs {want_c}", got.commute[0][b01]);
+        assert!((got.commute.iter().flatten().sum::<f64>() - want_c).abs() < 1e-6);
+        assert!((got.everyday[0][0][b01] - want_e).abs() < 1e-6, "day {day} errands: {} vs {want_e}", got.everyday[0][0][b01]);
+        assert!((got.everyday.iter().flatten().flatten().sum::<f64>() - want_e).abs() < 1e-6);
+        let want_leaving = api.m.cw.leaving_by[0] * day_rate(day, LONGER) as f64;
+        assert!((got.elsewhere - want_leaving).abs() <= 1e-9 * want_leaving.max(1.0));
+        // T-5975: place 2 alone is in another country, so place 0's international long trips are
+        // all in place 2's band, and its domestic ones (places 1 and 3, near) are not
+        let b02 = survey_band(api.m.pr(0, 2).km as f32);
+        let intl: f64 = got.long[1].iter().sum();
+        assert!(intl > 0.0 && got.long[1][b02] == intl, "day {day}: international {:?}", got.long[1]);
+        assert!(got.long[0].iter().sum::<f64>() > got.long[0][b02], "day {day}: domestic {:?}", got.long[0]);
+        // sum of resident long legs over all places and both scopes equals cw.daily * day_rate (directly tests 1x vs 2x)
+        let all: f64 = (0..api.m.places.len()).map(|p| all_long(&api, p, day)).sum();
+        let want_daily = api.m.cw.daily * day_rate(day, LONGER) as f64;
+        assert!(want_daily > 0.0 && (all - want_daily).abs() <= 1e-4 * want_daily, "day {day}: {all} vs {want_daily}");
+    }
+    // T-5975: with place 1 in another country, place 0's commute and errand to it are wholly international
+    packs[1] = packs[1].replace(r#""country":"AA""#, r#""country":"CC""#);
+    let rows_cc = rows_json(&packs);
+    let api_cc = IntercityApi::new(&composition(&packs, Some(&rows_cc))).unwrap();
+    let got = api_cc.place_trip_bands(0, WEEKDAY);
+    let (want_c, want_e) = (1000.0 * day_rate(WEEKDAY, WORK) as f64, 600.0 * day_rate(WEEKDAY, ev_purpose(0)) as f64);
+    assert!((got.commute[1][b01] - want_c).abs() < 1e-6, "international commute: {}", got.commute[1][b01]);
+    assert!((got.everyday[1][0][b01] - want_e).abs() < 1e-6, "international errands: {}", got.everyday[1][0][b01]);
+    assert_eq!(got.commute[0].iter().sum::<f64>(), 0.0);
+    assert_eq!(got.everyday[0].iter().flatten().sum::<f64>(), 0.0);
+    // T-5975: with places 1 (near, AA) and 2 (far, BB) closed, place 0's international long trips
+    // are exactly its far-rule trips to place 2, and its closed near trips to place 1 are domestic
+    let packs = world_packs();
+    let rows = rows_json(&packs);
+    let shut = IntercityApi::new(&composition(&[packs[0].clone(), packs[3].clone()], Some(&rows))).unwrap();
+    let m = &shut.m;
+    assert!(!m.places[1].open && !m.places[2].open && m.places[1].has && m.places[2].has);
+    let got = shut.place_trip_bands(0, WEEKDAY);
+    let (p0, p2, r02) = (&m.places[0], &m.places[2], m.pr(0, 2));
+    let want_intl = day_rate(WEEKDAY, LONGER) as f64 * m.directed(0, 2, p0.g, p0.t, p2.a, p2.ta, r02.km);
+    let b02 = survey_band(r02.km as f32);
+    assert!(want_intl > 0.0 && (got.long[1][b02] - want_intl).abs() <= 1e-9 * want_intl, "{} vs {want_intl}", got.long[1][b02]);
+    assert_eq!(got.long[1].iter().sum::<f64>(), got.long[1][b02]);
+    let b01 = survey_band(m.pr(0, 1).km as f32);
+    assert!(m.pr(0, 1).near && got.long[0][b01] > 0.0, "closed near domestic: {:?}", got.long[0]);
+    // 2-place check against `trips_at` for their corridor (each place has 1 zone, so no own-place pairs)
+    let two = vec![
+        zpack(0, (0.0, 50.0), "AA", 1.0, 0, &[(0.3, 0.3, 50000., 50000.)]),
+        zpack(1, (1.0, 50.0), "AA", 1.0, 0, &[(0.3, 0.3, 40000., 40000.)]),
+    ];
+    let api2 = IntercityApi::new(&composition(&two, Some(&rows_json(&two)))).unwrap();
+    let c01 = api2.m.corridor(0, 1);
+    let corr_trips = api2.m.trips_at(c01, 0, 1);
+    let pair_long = all_long(&api2, 0, WEEKDAY) + all_long(&api2, 1, WEEKDAY);
+    assert_eq!(api2.place_trip_bands(0, WEEKDAY).long[1].iter().sum::<f64>(), 0.0, "both places are AA");
+    assert!(corr_trips > 0.0 && (pair_long - corr_trips).abs() <= 1e-4 * corr_trips, "{pair_long} vs {corr_trips}");
+}
+
+/// T-5998: a place's elsewhere split by destination country from its zones' normaliser parts adds up
+/// to the game's elsewhere with nothing unknown, a country with no place takes exactly the departures
+/// its parts give it, a country whose places draw more than its parts send goes to `short` alone, the
+/// field's cells with no country go to `unknown`, and parts that drifted from the pack are refused.
+#[test]
+fn elsewhere_split_by_country() {
+    use crate::demand::days::{day_rate, AVERAGE};
+    use crate::demand::purpose::LONGER;
+    let packs = world_packs();
+    let api = IntercityApi::new(&composition(&packs, Some(&rows_json(&packs)))).unwrap();
+    let m = &api.m;
+    let place = (0..4).find(|&p| m.cw.leaving_by[p] > 0.).expect("a place with elsewhere");
+    let (lo, hi) = m.place_spans().into_iter().find(|s| s.0 == place).map(|s| (s.1, s.2)).unwrap();
+    let lw = day_rate(AVERAGE, LONGER) as f64;
+    // the zone files' normalisers (`zpack`) split over AA, BB and CC (no place) by `share`; `scale` one zone's;
+    // `code` writes CC's index (-1 makes its parts the field's cells with no country)
+    let parts_as = |share: [[f64; 3]; 2], scale: Option<(usize, f64)>, code: [i32; 3]| CountryParts {
+        zone: format!("p{place}"),
+        countries: ["AA", "BB", "CC"].map(String::from).to_vec(),
+        ng: (0..hi - lo).map(|z| (0..3).map(|c| (code[c], (2e4 + 1e3 * z as f64) * share[0][c] * scale.filter(|s| s.0 == z).map_or(1., |s| s.1))).collect()).collect(),
+        nt: (0..hi - lo).map(|z| (0..3).map(|c| (code[c], (3e5 + 1e4 * z as f64) * share[1][c])).collect()).collect(),
+    };
+    let parts = |share, scale| parts_as(share, scale, [0, 1, 2]);
+    let dep_of = |share: [[f64; 3]; 2], c: usize| -> f64 { m.zones[lo..hi].iter().enumerate().map(|(z, zz)| zz.g * (2e4 + 1e3 * z as f64) * share[0][c] + zz.t * (3e5 + 1e4 * z as f64) * share[1][c]).sum() };
+    let even = [[0.6, 0.25, 0.15], [0.5, 0.3, 0.2]];
+    let got = api.place_elsewhere_split(place, AVERAGE, &parts(even, None)).unwrap();
+    let game = api.place_trip_bands(place, AVERAGE).elsewhere;
+    assert!(got.short_by.is_empty(), "every residual positive: {got:?}");
+    assert!(got.unknown.abs() <= 1e-9 * game, "unknown {} of {game}", got.unknown);
+    let [dom, intl] = got.scoped();
+    assert!((dom + intl + got.short + got.unknown - game).abs() <= 1e-9 * game, "{got:?} vs {game}");
+    let of = |c: &str| got.by_country.iter().find(|e| e.0 == c).map_or(0., |e| e.1);
+    let cc = lw * dep_of(even, 2);
+    assert!(cc > 0. && (of("CC") - cc).abs() <= 1e-9 * cc, "CC {} vs {cc}", of("CC"));
+    assert_eq!(got.home, m.countries[m.places[place].country as usize]);
+    assert_eq!(dom, of(&got.home));
+    // AA's parts all moved to CC: AA's residual is minus its trips with places, so short, and unknown stays 0
+    let to_aa = dep_of(even, 0) - of("AA") / lw;
+    let cut = [[0., 0.25, 0.75], [0., 0.3, 0.7]];
+    let short = api.place_elsewhere_split(place, AVERAGE, &parts(cut, None)).unwrap();
+    let r_aa = lw * (dep_of(cut, 0) - to_aa);
+    assert!(r_aa < 0. && short.short_by.len() == 1 && short.short_by[0].0 == "AA", "{short:?}");
+    assert!((short.short - r_aa).abs() <= 1e-9 * r_aa.abs(), "short {} vs {r_aa}", short.short);
+    assert!(short.by_country.iter().all(|e| e.0 != "AA"), "{short:?}");
+    assert!(short.unknown.abs() <= 1e-9 * game, "unknown {}", short.unknown);
+    let [d2, i2] = short.scoped();
+    assert!((d2 + i2 + short.short + short.unknown - game).abs() <= 1e-9 * game);
+    // CC's parts as the field's cells with no country: counted, as unknown, and no other country moves
+    let none = api.place_elsewhere_split(place, AVERAGE, &parts_as(even, None, [0, 1, -1])).unwrap();
+    assert!(none.by_country.iter().all(|e| e.0 != "CC") && none.short_by.is_empty(), "{none:?}");
+    assert!((none.unknown - cc).abs() <= 1e-9 * cc, "unknown {} vs {cc}", none.unknown);
+    let [d3, i3] = none.scoped();
+    assert!((d3 - dom).abs() <= 1e-9 * game && (d3 + i3 + none.unknown - game).abs() <= 1e-9 * game, "{none:?}");
+    // one zone's parts 1% off its pack: refused, naming the place
+    let e = api.place_elsewhere_split(place, AVERAGE, &parts(even, Some((0, 1.01)))).unwrap_err();
+    assert!(e.contains(&format!("p{place}")) && e.contains("country_parts.py"), "{e}");
 }

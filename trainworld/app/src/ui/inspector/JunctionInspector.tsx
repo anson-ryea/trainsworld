@@ -6,9 +6,12 @@ import { duration, levelLabel, money } from "../../game/format";
 import { compass, stationTowards } from "../../game/places";
 import { DEMAND_INDEX } from "../../game/types";
 import { edit, linesByNum, say, world } from "../../game/world";
+import { sortLines } from "../../game/placeLineOrder";
 import { Actions, Built, Chip, Row } from "../widgets";
 import { useClockQuery } from "../useClockQuery";
-import { pctWhole } from "./tripText";
+import { pctWhole } from "../../game/tripText";
+import { movePlanRootForNodes } from "../../map/movePlan";
+import { MovePlanActions } from "./MovePlanActions";
 
 interface JPort {
   edge: number;
@@ -100,8 +103,7 @@ export function JunctionInspector({ node }: { node: number }) {
   const n = w?.nodes.get(node);
   if (!w || !n) return null;
   const built = n.builtPorts >= 3;
-  // a crossover's end keeps its shape, so no flyover there
-  const atCrossover = w.edges.some((e) => e.crossover && (e.a === node || e.b === node));
+  const movePlan = movePlanRootForNodes(w.movePlan, [node]);
   const setFlying = async (flying: boolean) => {
     const a = await edit({ op: "flying", node, flying });
     if (a.ok && flying) say(a.charge > 0 ? t("junctionInspector.built", { price: money(a.charge * 1e6) }) : t("junctionInspector.planned"));
@@ -133,7 +135,7 @@ export function JunctionInspector({ node }: { node: number }) {
             {t("junctionInspector.remove")}
           </button>
         </Actions>
-      )) : !atCrossover && (
+      )) : (
         <Actions>
           <span class="muted small">{built ? t("junctionInspector.paidAtOnce") : t("junctionInspector.addedToBlueprint")}</span>
           <button class="btn text" data-tip={t("junctionInspector.flyoverTip")} onClick={() => setFlying(true)}>
@@ -142,15 +144,14 @@ export function JunctionInspector({ node }: { node: number }) {
         </Actions>
       )}
       <Built built={built} />
+      {movePlan && <MovePlanActions root={movePlan.root} />}
       {!n.flying && (
         <>
           <p class="note muted">{crossing ? t("junctionInspector.wait") : t("junctionInspector.noCross")}</p>
-          {!atCrossover && (
-            <ul class="rows">
-              <Row label={t("junctionInspector.price")}>{price === null ? "" : money(price * 1e6)}</Row>
-              <Row label={t("junctionInspector.saves")}>{perTrain >= 1 ? t("junctionInspector.savesFigure", { time: duration(perTrain), demand: demandWord }) : t("junctionInspector.none")}</Row>
-            </ul>
-          )}
+          <ul class="rows">
+            <Row label={t("junctionInspector.price")}>{price === null ? "" : money(price * 1e6)}</Row>
+            <Row label={t("junctionInspector.saves")}>{perTrain >= 1 ? t("junctionInspector.savesFigure", { time: duration(perTrain), demand: demandWord }) : t("junctionInspector.none")}</Row>
+          </ul>
         </>
       )}
       {info && moves.length > 0 && (
@@ -165,7 +166,7 @@ export function JunctionInspector({ node }: { node: number }) {
               <li>
                 <span class="grow what">
                   <span>
-                    <span class="bullets">{m.lines.map((id) => lineOf.get(id) && <Chip line={lineOf.get(id)!} size="sm" />)}</span> {label(m)}
+                    <span class="bullets">{sortLines(m.lines.flatMap((id) => lineOf.get(id) ?? [])).map((l) => <Chip line={l} size="sm" />)}</span> {label(m)}
                   </span>
                   {m.crosses.length > 0 && <span class="muted small">{t("junctionInspector.crosses", { list: tSeries(m.crosses.map((k) => label(moves[k]))) })}</span>}
                 </span>

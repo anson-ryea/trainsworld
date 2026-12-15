@@ -19,6 +19,8 @@ import { acceptedType, dropImage, imageField, ImageTooBig, MAX_IMAGES, prepareIm
 import { diedLoadReport, loadFailure } from "../game/loading";
 import { stateReport } from "../game/diagnostics";
 import { saveStateReport } from "../game/saveState";
+import { BETA_BUILD } from "../game/trackBuild";
+import { BUILD } from "../game/buildInfo";
 import { saveSlotsState } from "../workers/clockClient";
 import { display } from "../game/ui";
 import { graphicsReport } from "../map/graphicsInfo";
@@ -27,9 +29,6 @@ import { Modal } from "./Modal";
 import { PassingNote, showPassingNote } from "./PassingNote";
 import { Icon } from "./widgets";
 import "./account.css";
-
-declare const __TW_BUILD__: string | undefined;
-const BUILD = typeof __TW_BUILD__ === "string" ? __TW_BUILD__ : "dev";
 
 export const feedbackOpen = signal(false);
 
@@ -57,7 +56,7 @@ export function browserOf(ua: string): string {
   const version = name === "Safari" ? /Version\/([\d.]+)/.exec(ua)?.[1] ?? m[1] : m[1];
   // Every iOS browser runs WebKit, so the iOS version is what places a WebKit bug (T-3612)
   const ios = /\b(?:iPhone )?OS (\d+(?:_\d+)*) like Mac OS X/.exec(ua)?.[1]?.replace(/_/g, ".");
-  return name + " " + version + (ios ? " (iOS " + ios + ")" : "");
+  return name + " " + version + (ios ? " (iOS " + ios + ")" : ""); // i18n-ignore: sent in a report
 }
 
 /** T-2826: what a report carries beside the message: the game version, the browser, whether the device
@@ -68,9 +67,10 @@ async function reportContext(): Promise<Record<string, string>> {
   const ctx: Record<string, string> = {
     version: BUILD,
     browser: typeof navigator === "undefined" ? "unknown" : browserOf(navigator.userAgent),
-    memory: typeof dm === "number" ? dm + " GB" : "not reported",
+    memory: typeof dm === "number" ? dm + " GB" : "not reported", // i18n-ignore: sent in a report
     language: language.peek(),
   };
+  if (BETA_BUILD) ctx.channel = "beta";
   const failure = loadFailure.peek();
   if (failure) ctx.lastFailure = failure.slice(0, 1000);
   // T-3927: which game was loading when the last load in this tab died

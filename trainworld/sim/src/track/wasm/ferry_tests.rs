@@ -102,7 +102,7 @@ fn a_ferry_line_runs_its_boats_at_its_speeds_and_pays_ports_and_boats() {
     let (c1, f1) = (a.cash(), a.fleet_ferry());
     assert_eq!(a.set_ferry_route(m, &[s, r, p], &straight(&[-8000.0, -4000.0, 0.0], &[0, 1, 2], 25.0)), 0, "{}", a.issues());
     let bought = a.fleet_ferry() - f1;
-    assert!(a.w.net.node_built[s as usize] && a.w.svc.lines[m as usize].running && a.fleet_ferry() == a.boats_needed().max(f1));
+    assert!(a.w.net.station_built(s) && a.w.svc.lines[m as usize].running && a.fleet_ferry() == a.boats_needed().max(f1));
     assert!((c1 - a.cash() - PORT_COST - bought as f64 * BOAT_PRICE).abs() < 1e-6, "{} {bought}", c1 - a.cash());
 }
 
@@ -139,6 +139,14 @@ fn a_port_is_a_station_off_the_track() {
     // a berth out of reach
     assert_ne!(a.add_port(5000.0, -100.0, 5000.0, 900.0, "Far".into()), 0);
     assert!(a.issue_kinds().contains("PortBerth") && a.last_port() == u32::MAX, "{}", a.issue_kinds());
+    // T-4989: the ghost's check is the click's own edit tried: the same refusal, and one that would work leaves nothing behind
+    assert_ne!(a.preview_port(5000.0, -100.0, 5000.0, 900.0), 0);
+    assert!(a.issue_kinds().contains("PortBerth"), "{}", a.issue_kinds());
+    let ports = a.ports().len();
+    assert_eq!(a.preview_port(5000.0, -100.0, 5000.0, 0.0), 0, "{}", a.issues());
+    assert_eq!(a.ports().len(), ports);
+    assert_eq!(a.preview_brt_station(3000.0, 20.0, 0.0), 0, "{}", a.issues());
+    assert!(a.brt_stations().is_empty());
     // a bus along the shore stops there as at a train station
     let b = a.new_line_id();
     assert_eq!(a.set_bus_line(b, &[-3000.0, -250.0, 1.0, 3000.0, -250.0, 1.0], 480, 600, 1200, 30.0, 120.0, 0, "B".into()), 0, "{}", a.issues());
@@ -150,7 +158,7 @@ fn a_port_is_a_station_off_the_track() {
     // leaves a line its route no longer fits)
     let l = ferry_line(&mut a, &[p, q], &straight(&[0.0, 250.0], &[0, 1], 10.0));
     assert_ne!(a.remove_station(p), 0);
-    assert!(a.is_port(p) && a.line_stops(l) == vec![p, q], "{}", a.issue_kinds());
+    assert!(a.issue_kinds().contains("StationInUse") && a.is_port(p) && a.line_stops(l) == vec![p, q], "{}", a.issue_kinds());
     // its route must start, stop and end at its ports' berths
     let refused = |a: &mut TrackApi, ports: &[u32], route: &[f64]| a.set_ferry_route(l, ports, route) != 0;
     assert!(refused(&mut a, &[p, q], &[0.0, 0.0, K_PORT as f64, 2.0, 250.0, 80.0, K_PORT as f64, 2.0]), "80 m off the berth");
@@ -365,4 +373,23 @@ fn a_saved_train_line_with_a_port_stop_loads_as_it_was() {
     b.w = w;
     assert_ne!(b.set_stops(l, &[p]), 0);
     assert!(b.issue_kinds().contains("PortStop"), "{}", b.issue_kinds());
+}
+
+/// T-5097: bus and ferry lines have no track segments, so `run_samples` must sample their drawn route rather than
+/// returning empty (which left their vehicles drawing on line 0's first two samples).
+#[test]
+fn ferry_and_bus_lines_sample_their_own_routes() {
+    let mut a = api();
+    let (p, q) = (port(&mut a, 1000.0, "A"), port(&mut a, 5000.0, "B"));
+    let f = ferry_line(&mut a, &[p, q], &straight(&[1000.0, 5000.0], &[0, 1], 25.0));
+    let endpoints = |raw: Vec<f64>, start: f64, end: f64| {
+        assert!(raw[0] >= 2.0, "route needs two samples");
+        let samples = &raw[1..1 + 3 * raw[0] as usize];
+        assert!((samples[0] - start).abs() < 1e-6 && (samples[samples.len() - 3] - end).abs() < 1e-6);
+        assert!(samples.chunks_exact(3).all(|p| p[2] == 0.0));
+    };
+    endpoints(a.run_samples(f, 0, 50.0, 0.25, 0, usize::MAX), 1000.0, 5000.0);
+    let b = a.new_line_id();
+    assert_eq!(a.set_bus_line(b, &[2000.0, 500.0, 1.0, 6000.0, 500.0, 1.0], 480, 600, 1200, 30.0, 120.0, 0, "B".into()), 0, "{}", a.issues());
+    endpoints(a.run_samples(b, 0, 50.0, 0.25, 0, usize::MAX), 2000.0, 6000.0);
 }

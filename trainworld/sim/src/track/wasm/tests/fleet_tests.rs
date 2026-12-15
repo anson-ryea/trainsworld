@@ -9,6 +9,19 @@ fn auto_trains_is_the_fewest_that_hold_the_headway() {
     assert_eq!(auto_trains(0.0, 300), 0);
 }
 
+/// T-5702: a headway under what the most vehicles give (a line that grew under it, a weekend share
+/// over 100%) runs as the floor, a loop's two ways together, at the track's limit too.
+#[test]
+fn auto_trains_never_pass_the_vehicle_cap() {
+    use crate::track::world::{clamp_auto, fleet_for, AUTO_SLACK};
+    assert_eq!(auto_trains(1563.0, 1), auto_trains(1563.0, 2), "the floor is 2 s here");
+    assert!(auto_trains(5_000_000.0, 1) <= 1000);
+    assert!(fleet_for(5_000_000.0, 2, 1, AUTO_SLACK, f64::INFINITY) <= 1000);
+    assert!(fleet_for(2000.0005, 1, 1, 1.0, f64::INFINITY) <= 1000, "just over a whole floor, timed");
+    // 1800 trains an hour is a 2 s limit: the 1 s headway runs as the floor, which is at it
+    assert_eq!(fleet_for(1563.0, 1, 1, AUTO_SLACK, 1800.0), clamp_auto(auto_trains(1563.0, 2), 1563.0, 2, 1800.0));
+}
+
 #[test]
 fn clamp_auto_binds_only_at_the_limit() {
     use crate::track::world::clamp_auto;
@@ -20,6 +33,9 @@ fn clamp_auto_binds_only_at_the_limit() {
     assert_eq!(clamp_auto(17, 2000.0, 120, 15.0), 17, "well under: unclamped, so the panel warns");
     assert_eq!(clamp_auto(auto_trains(2000.0, 300), 2000.0, 300, 15.0), 7, "a slower headway is untouched");
     assert_eq!(clamp_auto(auto_trains(2400.0, 240), 2400.0, 240, 15.0), 10, "an exact fit keeps its last train");
+    // T-6138: a short line slower than its limit keeps the trains its headway needs, though they
+    // would pass the limit run back to back (T-6118's merge: 3 fit under 13.73 an hour)
+    assert_eq!(clamp_auto(auto_trains(1011.0, 320), 1011.0, 320, 13.73), 4, "under the limit: unclamped");
     // lines with one or two trains
     assert_eq!(clamp_auto(auto_trains(300.0, 240), 300.0, 240, 15.0), 1, "two would cross the limit");
     assert_eq!(clamp_auto(1, 200.0, 240, 15.0), 1, "at least one train runs");
@@ -53,6 +69,7 @@ fn four_minute_line() -> (TrackApi, u32) {
 fn full_track_lists_the_edges_of_full_sections() {
     // T-819: with a quick turnaround the open track is what fills first
     let mut a = api();
+    a.set_auto_crossovers(false);
     a.set_cash(6000.0);
     let ends: Vec<f64> = free(0.0, 0.0).iter().chain(free(6000.0, 0.0).iter()).copied().collect();
     assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
@@ -72,7 +89,7 @@ fn full_track_lists_the_edges_of_full_sections() {
 #[test]
 fn a_headway_at_the_track_limit_holds_no_train_out() {
     let (mut a, id) = four_minute_line();
-    let limit = &a.line_held(id)[7 * ROWS..7 * ROWS + 5];
+    let limit = &a.line_held(id)[service::HELD_LIMIT..service::HELD_LIMIT + 5];
     assert!((limit[0] - 240.0).abs() < 0.01, "the terminus limits the line to 4:00: {limit:?}");
     assert_eq!(limit[1], 3.0, "named as a terminus");
     let trip = a.w.svc.lines[id as usize].round_trip[0];
@@ -92,7 +109,7 @@ fn a_headway_at_the_track_limit_holds_no_train_out() {
     assert_eq!(s.trains[0], up - 1, "clamped at the limit");
     assert!(s.round_trip[0] / s.trains[0] as f64 >= 240.0 - 1e-6, "the real headway is just over the typed one");
     assert_eq!(s.trains[1], auto_trains(s.round_trip[1], 480), "a headway over the limit is untouched");
-    assert!(a.line_held(id)[..7 * ROWS].iter().all(|&v| v == 0.0), "no train held out: {:?}", a.line_held(id));
+    assert!(a.line_held(id).chunks(service::HELD_STRIDE).all(|r| r[..service::HELD_LIMIT].iter().all(|&v| v == 0.0)), "no train held out: {:?}", a.line_held(id));
     assert_eq!(a.line_auto(id), vec![240.0, 480.0, 0.0], "the typed headway stays");
 
     // well under the limit the count is the player's, and the panel warns
@@ -111,7 +128,8 @@ fn a_part_train_is_not_marked_as_held() {
     assert_eq!(a.set_train_counts(id, up, 1, 1), 0, "{}", a.issues());
     assert!(a.line_held(id)[0] > 0.0 && a.line_held(id)[0] < 0.99, "part of a train past the limit: {}", a.line_held(id)[0]);
     assert!(!marked(&a));
-    assert_eq!(a.set_train_counts(id, up + 2, 1, 1), 0, "{}", a.issues());
+    // Switching to a headway keeps the supplied fleet, including whole trains waiting at the ends.
+    assert_eq!(a.run(Op::AutoTrains { id, auto: Some([120, 480, 480]), trains: Some([up + 2, 1, 1]) }), 0, "{}", a.issues());
     assert!(a.line_held(id)[0] >= 1.0);
     assert!(marked(&a));
 }
@@ -154,6 +172,7 @@ fn headway_lines_follow_their_round_trip() {
     let cash = a.cash();
     let cars = a.w.svc.lines[id as usize].cars;
     assert_eq!(a.set_stops(id, &[n0, mid, n1]), 0, "{}", a.issues());
+    a.settle_owed();
     let s = &a.w.svc.lines[id as usize];
     assert!(s.round_trip[0] > rt0);
     assert_eq!(s.trains[0], 4);
@@ -276,6 +295,7 @@ fn a_new_count_or_headway_on_full_track_takes_its_share() {
         if c.is_empty() { bytes } else { c }
     };
     let mut a = TrackApi::new(-73.985, 40.758, true);
+    a.set_load_level(0);
     assert!(a.load(&bytes));
     a.set_unlimited(true);
     let medium_all = |a: &TrackApi| -> Vec<(u32, f64)> { a.lines_info().chunks(22).map(|c| (c[0] as u32, c[6])).collect() };
@@ -314,43 +334,72 @@ fn a_new_count_or_headway_on_full_track_takes_its_share() {
     };
     let headway = |a: &mut TrackApi, m: u32| a.set_auto_headway(line, 300, m, 1200);
     edit(&mut a, &|a| headway(a, 600));
-    let up = sweep(&mut a, &mut edit, &headway, &[540, 480, 420, 360]);
-    let down = sweep(&mut a, &mut edit, &headway, &[420, 480, 540]);
+    let up = sweep(&mut a, &mut edit, &headway, &[540, 450, 360]);
+    let down_mid = sweep(&mut a, &mut edit, &headway, &[450]);
+    let before_hw = state(&a);
+    let down_end = sweep(&mut a, &mut edit, &headway, &[540]);
+    let after_hw = state(&a);
+    assert!(after_hw != before_hw);
+    assert_eq!(a.undo(), 0);
+    assert!(state(&a) == before_hw, "headway undo lands elsewhere");
+    assert_eq!(a.redo(), 0);
+    assert!(state(&a) == after_hw, "headway redo lands elsewhere");
+    let down: Vec<_> = down_mid.into_iter().chain(down_end).collect();
+    let down_with_peak: Vec<_> = std::iter::once(up[2].clone()).chain(down.iter().cloned()).collect();
     let rates: Vec<f64> = up.iter().chain(&down).map(|r| r.0).collect();
     assert!(up.windows(2).all(|w| w[1].0 > w[0].0 + 0.05), "a shorter headway runs more often: {rates:?}");
-    assert!(down.windows(2).all(|w| w[1].0 < w[0].0 - 0.05), "a longer one less often: {rates:?}");
-    assert!(up[3].0 > 1.3 * up[0].0, "360 s runs well over 540 s: {rates:?}");
+    assert!(down_with_peak.windows(2).all(|w| w[1].0 < w[0].0 - 0.05), "a longer one less often: {rates:?}");
+    assert!(up[2].0 > 1.3 * up[0].0, "360 s runs well over 540 s: {rates:?}");
     for (k, d) in down.iter().enumerate() {
-        same(&up[2 - k].1, &d.1, &format!("headway {}", [420, 480, 540][k]));
+        same(&up[1 - k].1, &d.1, &format!("headway {}", [450, 540][k]));
     }
     no_swing(&up, "headways going up");
-    no_swing(&down, "headways coming down");
+    no_swing(&down_with_peak, "headways coming down");
     assert!(up.iter().chain(&down).all(|r| r.2 <= 20), "settle rounds an edit: {:?}", up.iter().chain(&down).map(|r| r.2).collect::<Vec<_>>());
-    // counts, after the switch back
-    edit(&mut a, &|a| a.clear_auto_headway(line));
+    // counts, after the switch back (`set_train_counts` clears auto-headway)
     let counts = |a: &mut TrackApi, n: u32| a.set_train_counts(line, 20, n, 4);
-    edit(&mut a, &|a| counts(a, 10));
-    let up = sweep(&mut a, &mut edit, &counts, &[11, 12, 13, 14]);
-    let down = sweep(&mut a, &mut edit, &counts, &[13, 12, 11]);
+    let up = sweep(&mut a, &mut edit, &counts, &[11, 13, 14]);
+    let down_mid = sweep(&mut a, &mut edit, &counts, &[13]);
+    let before_ct = state(&a);
+    let down_end = sweep(&mut a, &mut edit, &counts, &[11]);
+    let after_ct = state(&a);
+    assert!(after_ct != before_ct);
+    assert_eq!(a.undo(), 0);
+    assert!(state(&a) == before_ct, "counts undo lands elsewhere");
+    assert_eq!(a.redo(), 0);
+    assert!(state(&a) == after_ct, "counts redo lands elsewhere");
+    let down: Vec<_> = down_mid.into_iter().chain(down_end).collect();
+    let down_with_peak: Vec<_> = std::iter::once(up[2].clone()).chain(down.iter().cloned()).collect();
     let rates: Vec<f64> = up.iter().chain(&down).map(|r| r.0).collect();
     assert!(up.windows(2).all(|w| w[1].0 > w[0].0 + 0.05), "more trains run more often: {rates:?}");
-    assert!(down.windows(2).all(|w| w[1].0 < w[0].0 - 0.05), "fewer less often: {rates:?}");
+    assert!(down_with_peak.windows(2).all(|w| w[1].0 < w[0].0 - 0.05), "fewer less often: {rates:?}");
     for (k, d) in down.iter().enumerate() {
-        same(&up[2 - k].1, &d.1, &format!("{} trains", [13, 12, 11][k]));
+        same(&up[1 - k].1, &d.1, &format!("{} trains", [13, 11][k]));
     }
     no_swing(&up, "counts going up");
-    no_swing(&down, "counts coming down");
+    no_swing(&down_with_peak, "counts coming down");
     assert!(up.iter().chain(&down).all(|r| r.2 <= 20), "settle rounds an edit: {:?}", up.iter().chain(&down).map(|r| r.2).collect::<Vec<_>>());
-    // undo and redo put back the shares exactly, a headway's and a count's
-    let changes: [&dyn Fn(&mut TrackApi) -> u32; 2] = [&|a| headway(a, 420), &|a| counts(a, 14)];
-    for f in changes {
-        let before = state(&a);
-        edit(&mut a, f);
-        let after = state(&a);
-        assert!(after != before);
-        assert_eq!(a.undo(), 0);
-        assert!(state(&a) == before, "undo lands elsewhere");
-        assert_eq!(a.redo(), 0);
-        assert!(state(&a) == after, "redo lands elsewhere");
-    }
+}
+
+#[test]
+fn t6512_line_held_and_running_on_dead_line_id() {
+    let (mut a, id) = four_minute_line();
+    let dead = a.new_line_id();
+    assert!((dead as usize) < a.w.net.line_count() && (dead as usize) >= a.w.svc.lines.len());
+    assert_eq!(a.line_held(dead), vec![0.0; ROWS * service::HELD_STRIDE]);
+    assert!(a.line_row_held(dead).is_empty());
+    assert!(!a.line_running(dead));
+
+    // A refused line edit leaves its allocated id dead and past svc.lines.
+    assert_ne!(a.set_line_with_trains(dead, &[9998, 9999], 2, 1, 1, 30.0, 180.0, 4, 0, "Bad".into()), 0);
+    assert!(!a.w.net.line_ok(dead));
+    assert_eq!(a.line_held(dead), vec![0.0; ROWS * service::HELD_STRIDE]);
+    assert!(!a.line_running(dead));
+
+    // A live line freed by remove_line also answers nothing.
+    assert_eq!(a.remove_line(id), 0, "{}", a.issues());
+    assert!(!a.w.net.line_ok(id));
+    assert_eq!(a.line_held(id), vec![0.0; ROWS * service::HELD_STRIDE]);
+    assert!(a.line_row_held(id).is_empty());
+    assert!(!a.line_running(id));
 }

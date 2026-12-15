@@ -64,11 +64,13 @@ poorer countries than before (below). The car's money stays at `FARE_MIN_PER_USD
 except on the regional market's longer trips, whose riders come in income groups that weigh every
 mode's money alike (T-1431, docs/regional.md 5.1). The
 fare is the player's curve of trip length (T-883, T-1112, T-1143, track-and-service.md, fares;
-a new game's matches real fares, T-1521)
-times the trip's country's fare scale (with fares by city, its city's, T-3766), charged once per trip including transfers on actual track
-length. **A transfer fare** (T-1801, `Params::xfer_fare`, $0 in a new game) is paid on each
+a new game's matches real fares, T-1521), charged once per trip including transfers on actual track
+length: the base times the mean of the fare scales of the first and last stops (`set_base_at`,
+`base_pair`), and each stretch times the mean of its two stops' fare scales (`set_fare_mul`,
+`meanScale`), so both directions cost the same and riders weigh the exact fare income charges
+(T-6525; a stop outside every city zone takes its nearest city's). **A transfer fare** (T-1801, `Params::xfer_fare`, $0 in a new game) is paid on each
 boarding after a trip's first, a change within a station complex included and a circle line ridden
-round not one, in the curve's units times the trip's country's scale like the curve, at `fare_w`.
+round not one, in the curve's units times the rider's country's (or city's) scale, at `fare_w`.
 It is in each boarding's cost with the change's fixed minutes (`Params::change_min`), which the
 trip's first boarding takes off again, so route choice sees it on each strategy's expected
 changes and mode choice on the skim; fare income counts it at the route node boarded after the
@@ -76,8 +78,7 @@ change (`fare_extra`, from `transfers_in`). A change between two zone rides of o
 pays none (T-3784): `ZoneWork` counts each station's expected such changes on its strategy, the
 route cost takes the fare off for them, and the assignment takes it off the route node boarded
 there; route choice still sees it on every change. The regional market's trips change free: its fares
-weigh by origin and income group on the base and km, which a cost inside the skim would miss. The regional market takes the curve unscaled at `curveWeight` (India's weight times its scale, the
-same perceived fare as every country at its default scale, T-2670), times each income group's factor on the longer trips, and the plane's fare at the group's weight. Route choice sees its first stretch as a base plus a rate per km on each ride; mode choice
+weigh by origin's value of time and income group on the base and km, which a cost inside the skim would miss. The regional market sets its base curve at the stop multiple most common in its network (`own`, `marketFareWeight / own`), with each country's `fareFactors` scaling charged dollars to that country's minutes a dollar (T-2670, T-6525), times each income group's factor on the longer trips, and the plane's fare at the group's weight. Route choice sees its first stretch as a base plus a rate per km on each ride; mode choice
 sees the whole curve, each station pair's cost corrected to the curve's fare at the expected km of
 its strategy (the riders' split over lines by their departures), and the assignment counts that
 correction on the lines the trips ride, by their km on each, for fare income (T-1516). Crowding multiplies ride time
@@ -146,19 +147,20 @@ serves**: those trips keep their place in every total, in no mode (`DemandApi::c
 `EverydayApi::cell_unreach_day`, the summaries' 14th number; driving is the rest), and of their
 riders the trains' room turns away, all stay home. Car ferries are no road (Anita, 2026-11-03): the
 player's ferry or train is an island's only way, and a rail bridge the player builds joins nothing.
-The everyday layer applies it per sample (a pair of subzones is on one pair of parts). The regional
-market applies it by 6 km zone (each zone on its main part's land, docs/regional.md 5.1, T-2216);
-the far-end selection does not yet (T-2256).
+The everyday layer applies it per sample (a pair of subzones is on one pair of parts), and both
+local layers apply it to a selection's far end (`DemandApi::flows_day` by slot,
+`EverydayApi::selection_sparse_day` per sample; T-2256). The regional market applies it by 6 km zone
+(each zone on its main part's land, docs/regional.md 5.1, T-2216).
 
 #### Weights, ferry fans, driving and parking
 
-Weights (perceived minutes per real minute), from Subway Builder's published constants where they
+Weights (perceived minutes per real minute), from published transit-model constants (research/) where they
 exist: riding 1.0, the walk to and from stations 1.5 (below), walking between platforms on a
 transfer 1.39, waiting for a train 1.0 (half the headway, plain minutes: Anita, T-585), congested
 driving 1.33 (2.66 on a ride to a station, below), plus parking (below).
 
 **Ferry fans** (Anita, 2026-11-03, T-2196; 2026-11-20, T-3892; design notes/T-2177.md 3.6 and notes/T-3892.md 3;
-`FAN_SHARES` in `sim/src/demand/everyday.rs`; `FAN_RIDE_W`, `COMMUTE_FAN_SHARE`, `FanCosts`, `CommuteFans` in
+each purpose's `fan_share` in `sim/src/demand/purpose.rs`; `FAN_RIDE_W`, `FanCosts`, `CommuteFans` in
 `sim/src/demand/kernel/fans.rs`). 15% of every everyday trip (errands, visits, school, university, attractions)
 and 7.5% of airport and medical trips and of commutes, weekend and holiday days alike, find ferries fun: each
 minute aboard a ferry counts 0.1 of a minute for them. Their walks, waits, changes, fares and
@@ -194,6 +196,9 @@ falling towards 16.5 km/h where it is dense, half way at 5,000 per km² (T-090's
 speed 10% quicker, T-938). So a dense end slows only its
 own last 10 km: 3 km inside Manhattan takes about 12 minutes, Brooklyn to Midtown (10 km) about
 27, 25 km between suburbs about 25, and 60 km from a suburb into a 30,000/km² centre about 65.
+Commutes and everyday outings across a zone line drive the same way (T-4721): each end's speeds are the mean over
+its 6 km market zone's sites, and the road is 1.25 times the straight line times the zone pair's routed road km
+ratio (docs/regional.md 5.1).
 
 **Parking** (T-380, T-372; `Params::park_parts`). At the destination every driver pays `park_min`, 7
 perceived minutes (T-636, T-637; the base of every car trip, with the ownership cost below), to park and any congestion charge there; a paid space costs `15 x ln(d / 3,000)` more per
@@ -228,8 +233,8 @@ drivers' choices per pair, `Params::car_choice`); the regional layer's market pa
 site's mean over drivers (`site_park`), written by `pipeline/intercity.py park_by_cell`, which
 mirrors `park_parts` and `cordon_by_zone` and is used for every zone's pack.
 
-**Driving to school** (T-3624, Anita 2026-11-18; `everyday::car_mul`). A school trip's car, all of the above
-(drive, ownership, parking at both ends, a paid space's extra), counts `SCHOOL_CAR_MUL` 2 times in mode choice,
+**Driving to school** (T-3624, Anita 2026-11-18; `purpose.rs` `car_mul`). A school trip's car, all of the above
+(drive, ownership, parking at both ends, a paid space's extra), counts `SCHOOL_ROW.car_mul` 2 times in mode choice,
 before the logit's damping reads it: pupils are driven by a parent who makes the trip too. The everyday pass, its
 walking share with no rail, the trip explorer and the outings across zone lines (`intercity/pass.rs`, whose
 station-choice softening keeps the plain car) read it; university, commutes, the longer trips and the drive to a
@@ -270,7 +275,10 @@ them, or with them made for other zones, has every walk and drive straight x 1.3
   supercells of 4 x 4 squares per region beyond (8 x 8 in a countryside zone, T-1084)
   (`drive_far`, `drive_super`). The roads are
   every public road but service ways; each place joins its nearest road point on its own land part
-  (below; any road point where its part has none) whose straight line crosses no water, at 1.3x that line. The speeds stay the density model's above: only the
+  (below; any road point where its part has none) whose straight line crosses no water, at 1.3x that line.
+  Only roads in a joined piece of 200 junctions or more count; a pack with none within 20 km of its
+  grid (an island such as Mapun, T-5718) drives every pair at 1.3x the straight line, as a far pair
+  with no road does. The speeds stay the density model's above: only the
   road's length comes from the routes. The factor is multiplied by `road_routed_scale`,
   1.3 / 1.210 (New York's commute- and distance-weighted routed factor): the density speeds were
   fitted on New York with 1.3, so New York keeps its fitted level and other places their
@@ -321,8 +329,8 @@ the same roads (unscaled).
 
 #### Route choice and getting to the station
 
-Route choice is not all-or-nothing shortest path. NIMBY Rails' best-known complaint is riders
-waiting 50 minutes for a fast train that arrives one minute earlier. A wait counts its plain
+Route choice is not all-or-nothing shortest path: riders do not wait 50 minutes for a fast train
+that arrives one minute earlier (research/rail-game-study.md). A wait counts its plain
 minutes (T-585) and the crowding loop (4.4) spreads riders, from 70% of a train's rated load (160
 a car). After it no line carries more in a period than its trains hold at crush (150% of rated,
 240 a car, T-2186) in the busiest hour: the

@@ -14,8 +14,33 @@
 // coarser levels; the finest last, with the holds on cells near folding frozen so the sheet settles. Pure: no DOM, no
 // fetch.
 
+import { EARTH_R, M_PER_DEG } from "../game/frame";
 import type { DiagramGraph } from "./graph";
 import { maskPixel, type GroundSea, type WaterMask } from "./waterReal";
+
+export interface SheetProbWasm {
+  addCoarseLevel: (n: number, rs: Int32Array, col: Int32Array, dg: Int32Array, pRs: Int32Array, pCol: Int32Array, pW: Float64Array, pTs: Int32Array, pTcol: Int32Array, pTw: Float64Array) => void;
+  setSizeT: (sizeT: Float64Array) => void;
+  setGuard: (guard: Float64Array) => void;
+  getGuard: () => Float64Array;
+  tighten: (qx: Float64Array, qy: Float64Array) => boolean;
+  assemble: (qx: Float64Array, qy: Float64Array, keep: number, hasKeep: boolean, matrix: boolean) => number;
+  invDiagTop: () => void;
+  galerkin: () => void;
+  pcg: (x: Float64Array, tol: number, maxIt: number) => number;
+  free: () => void;
+}
+export interface SheetWasm {
+  boundField: (f: Float64Array, dirty: Uint8Array, gw: number, gh: number, h: number, dOpt: number, maxStep: number) => void;
+  makeProb: (
+    nF: number, nt: number, h: number, pinV: number, pinF: number, wFold: number, lo: number, tightFrom: number, holdTurn: boolean, turnHold: number,
+    tv: Int32Array, tside: Float64Array, cellA: Float64Array, cellS: Float64Array, cellK0: Float64Array, sizeT: Float64Array, kx: Float64Array, ky: Float64Array,
+    eS: Int32Array, eC: Int32Array, eF: Int32Array, eW: Float64Array, sS: Int32Array, sSlot: Int32Array, aRs: Int32Array, aCol: Int32Array, aDg: Int32Array,
+  ) => SheetProbWasm;
+}
+let sheetWasm: SheetWasm | null = null;
+/** use the WASM rubber-sheet solver (sim/src/diagram.rs, T-2589) when set, or JavaScript when null */
+export const setSheetWasm = (w: SheetWasm | null) => void (sheetWasm = w);
 
 export interface SheetOptions {
   /** the distortion dial, as the layout's (T-2556) */
@@ -40,11 +65,13 @@ export interface SheetOptions {
   sWater: number;
   /** the cut, on a map 600 km across or more: the map's columns (rows) farther than cutKm across from every network
    * station (one with cutN others within cutKm; 0: off) are drawn narrow, past cutKm the width halving every cutD drawn
-   * pitches at the floor's scale, to cutMin at least (T-2609, T-2629) */
+   * pitches at the floor's scale, to cutMin at least; rows/columns near any station keep at least cutLine so thin land
+   * along an intercity line is not crushed below grid resolution */
   cutKm: number;
   cutN: number;
   cutD: number;
   cutMin: number;
+  cutLine: number;
   /** on such a map, land farther than freeKm from every network station costs aWater to stretch unevenly (0: off) */
   freeKm: number;
   /** on such a map, the floor falls away from the networks: each node's the best of the network stations' scales times
@@ -126,7 +153,7 @@ export interface SheetOptions {
 export const SHEET: SheetOptions = {
   dial: 0.5, D: 40, maxStep: 1.6, gap: 4, core: 1.8, coreCountry: 2.1,
   aLine: 4, sLine: 1, sMax: 6, aLand: 2, sLand: 0.1, aWater: 0.1, sWater: 0.1,
-  cutKm: 10, cutN: 2, cutD: 20, cutMin: 0.02, freeKm: 25, farP: 0.5, farKm: 2, farMin: 0.1, farS: 3,
+  cutKm: 10, cutN: 2, cutD: 20, cutMin: 0.02, cutLine: 0.2, freeKm: 25, farP: 0.5, farKm: 2, farMin: 0.1, farS: 3,
   wFold: 10, lo: 0.3, nearKm: 3, landShare: 0.4,
   islandKm2: 300, islandQ: 0.75, islandBoost: 2, aIsland: 80,
   nCity: 512, nCountry: 1024, cityRaster: 50, refN: 256, floorCountry: 1.2, flat: 1.15, flatCountry: 1.4, drawn: 12, coarse: 16, nearMax: 0, drift: 0, coastCity: 1, coastCountry: 4, uniform: false,
@@ -214,9 +241,9 @@ export const sheetPadM = (diagM: number) => Math.max(8000, 0.08 * diagM);
 /** the stations' box [w, s, e, n] (degrees) widened to the sheet's box, and a quarter more for the frame's scale: the
  * box whose zones' water masks the sheet reads, so no ground it reads is a guess where a zone has a mask (T-2591) */
 export function sheetZoneBox([w, s, e, n]: [number, number, number, number]): [number, number, number, number] {
-  const M = 111320, c = Math.cos((Math.min(80, Math.max(Math.abs(s), Math.abs(n))) * Math.PI) / 180);
-  const pad = 1.25 * sheetPadM(Math.hypot((e - w) * M * Math.cos((((s + n) / 2) * Math.PI) / 180), (n - s) * M));
-  return [w - pad / (M * c), s - pad / M, e + pad / (M * c), n + pad / M];
+  const c = Math.cos((Math.min(80, Math.max(Math.abs(s), Math.abs(n))) * Math.PI) / 180);
+  const pad = 1.25 * sheetPadM(Math.hypot((e - w) * M_PER_DEG * Math.cos((((s + n) / 2) * Math.PI) / 180), (n - s) * M_PER_DEG));
+  return [w - pad / (M_PER_DEG * c), s - pad / M_PER_DEG, e + pad / (M_PER_DEG * c), n + pad / M_PER_DEG];
 }
 
 /** the land mass at a real place, its number plus 1; 0 on water or off the raster */
@@ -245,7 +272,7 @@ export function sheetFinest(s: Sheet): { gw: number; gh: number; qx: Float64Arra
   return { gw: W, gh: H, qx: X, qy: Y };
 }
 
-const RAD = Math.PI / 180, EARTH_R = 6371008.8;
+const RAD = Math.PI / 180;
 /** the quadtree's roots are 2^K0 finest cells a side */
 const K0 = 7;
 
@@ -396,8 +423,17 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
   const capM = 2000 * Math.pow(E / 4.5e6, 0.62) * 1000;
 
   // ---- what each station needs, pitches per metre: the dial's hop lengths (the median over its hops), or its room
-  // beside its 4 nearest (strokes + gap pitches over their distance, the median, times `core`), the larger
+  // beside its 4 nearest (strokes + hub room + gap pitches over their distance, the median, times `core`), the larger
   const strokes = new Uint16Array(n), deg = new Int32Array(n + 1), hopLen = new Float64Array(2 * nE), hopAt = new Int32Array(n + 1);
+  const hubRoom = new Float64Array(n);
+  {
+    const stopCols: Set<string>[] = Array.from({ length: n }, () => new Set());
+    for (const ln of g.lines) {
+      for (let i = 0; i < ln.chain.length; i++) if (ln.stop[i]) stopCols[ln.chain[i]].add(ln.colour);
+    }
+    // T-2246: busy interchanges need extra room for multi-direction bundles, pills and their name at the opening zoom
+    for (let i = 0; i < n; i++) if (stopCols[i].size >= 2) hubRoom[i] = Math.min(5, 1.2 * (stopCols[i].size - 1));
+  }
   const Tlen = (l: number) => 1000 * Math.pow(l / 1000, 1 - 0.7 * o.dial);
   const tg = new Float64Array(nE);
   {
@@ -450,7 +486,7 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
         if ((cnt >= 4 && (r - 1) * cs > bd[3]) || cnt >= n - 1) break;
       }
       d4[i] = cnt ? bd[cnt - 1] : 5000;
-      for (let k = 0; k < cnt; k++) tmp[k] = ((strokes[i] + strokes[bj[k]]) / 2 + o.gap) / bd[k];
+      for (let k = 0; k < cnt; k++) tmp[k] = ((strokes[i] + hubRoom[i] + strokes[bj[k]] + hubRoom[bj[k]]) / 2 + o.gap) / bd[k];
       const sRoom = cnt ? (E < 6e5 ? o.core : o.coreCountry) * median(tmp.subarray(0, cnt)) : 0;
       sSt[i] = Math.max(sDial, sRoom);
     }
@@ -488,17 +524,21 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
       if (c >= o.cutN) xs.push(PX[s]), ys.push(PY[s]), (netSt[s] = 1);
     }
     const rate = (sFloor * Math.LN2) / o.cutD;
-    const band = (v: number[], k: Float64Array, o0: number) => {
+    const band = (v: number[], k: Float64Array, o0: number, peak = 1, reach = cutM) => {
       if (!v.length) return;
       v.sort((a, b) => a - b);
       for (let i = 0, p = 0; i < k.length; i++) {
         const c = o0 + (i + 0.5) * h;
         while (p + 1 < v.length && v[p + 1] <= c) p++;
         const d = Math.min(Math.abs(c - v[p]), p + 1 < v.length ? Math.abs(v[p + 1] - c) : Infinity);
-        k[i] = d <= cutM ? 1 : Math.max(o.cutMin, 1 / (1 + (d - cutM) * rate));
+        k[i] = Math.max(k[i], d <= reach ? peak : Math.max(o.cutMin, peak / (1 + (d - reach) * rate)));
       }
     };
-    band(xs.slice(), kxF, bx0), band(ys.slice(), kyF, by0);
+    if (xs.length) {
+      kxF.fill(o.cutMin), kyF.fill(o.cutMin);
+      band(xs.slice(), kxF, bx0), band(ys.slice(), kyF, by0);
+      band(Array.from(PX), kxF, bx0, o.cutLine, 3 * cutM), band(Array.from(PY), kyF, by0, o.cutLine, 3 * cutM);
+    }
   }
   /** prefix sums of the columns' and rows' rest sizes, so a cell's is its finest cells' mean */
   const kxS = new Float64Array(GX + 1), kyS = new Float64Array(GY + 1);
@@ -563,6 +603,10 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
   // forward and back raising the low side, as T-2566's prototype, each node looked at again only once a neighbour moved
   const dirty = new Uint8Array(GN);
   const bound = (F: Float64Array) => {
+    if (sheetWasm) {
+      sheetWasm.boundField(F, dirty, GW, GH, h, o.D, o.maxStep);
+      return;
+    }
     const c = Math.LN2 / o.D, lstep = Math.log(o.maxStep), cs = c * h, cd = c * h * Math.SQRT2, ld = lstep * Math.SQRT2;
     for (let sweep = 0; sweep < 24; sweep++) {
       const fwd = !(sweep & 1);
@@ -1096,6 +1140,7 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
     eS: Int32Array; eC: Int32Array; eF: Int32Array; eW: Float64Array; sS: Int32Array; sSlot: Int32Array; A: Bsr; AL: Bsr[]; bufs: { x: Float64Array; b: Float64Array; r: Float64Array }[];
     dense: (b: Float64Array, x: Float64Array) => void; QX: Float64Array; QY: Float64Array; XY: Float64Array; rhs: Float64Array;
     guard: Float64Array; stTri: Int32Array; stW: Float64Array; pin: number; built: boolean;
+    wasm: SheetProbWasm | null;
   }
   const cellOfTmp = new Int32Array(NFC);
   const makeProb = (d: number): Prob => {
@@ -1204,11 +1249,22 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
       const k = L.key[v], dd = (k % GW - mi) ** 2 + (((k / GW) | 0) - mj) ** 2;
       if (dd < bd) (bd = dd), (pin = v);
     }
+    let wasm: SheetProbWasm | null = null;
+    if (sheetWasm) {
+      wasm = sheetWasm.makeProb(
+        nF, NT, h, pin, L.free[pin], o.wFold, o.lo, o.tightFrom, holdTurn, o.turnHold,
+        tv, tside, cellA, cellS, cellK0, sizeT, kx, ky, eS, eC, eF, eW, sS, sSlot, A.rs, A.col, A.dg,
+      );
+      for (let e = d - 1; e >= 0; e--) {
+        const C = AL[e], Pr = PR[e];
+        wasm.addCoarseLevel(C.n, C.rs, C.col, C.dg, Pr.rs, Pr.col, Pr.w, Pr.ts, Pr.tcol, Pr.tw);
+      }
+    }
     const P: Prob = {
       d, L, nV, nF, NL, NT, tv, tside, cellA, cellS, cellK0, sizeT, kx, ky, eS, eC, eF, eW, sS, sSlot, A, AL,
-      bufs: AL.map((C) => ({ x: new Float64Array(C.n * 2), b: new Float64Array(C.n * 2), r: new Float64Array(C.n * 2) })),
+      bufs: wasm ? [] : AL.map((C) => ({ x: new Float64Array(C.n * 2), b: new Float64Array(C.n * 2), r: new Float64Array(C.n * 2) })),
       dense: () => {}, QX: new Float64Array(nV), QY: new Float64Array(nV), XY: new Float64Array(nF * 2), rhs: new Float64Array(nF * 2),
-      guard: new Float64Array(NT), stTri, stW, pin, built: false,
+      guard: new Float64Array(NT), stTri, stW, pin, built: false, wasm,
     };
     planOf(P);
     ms.prob = (ms.prob ?? 0) + Math.round(performance.now() - tp0);
@@ -1217,8 +1273,10 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
   const planOf = (P: Prob) => {
     const L = P.L;
     for (let c = 0; c < P.NL; c++) P.sizeT[c] = rect(SP, L.ci[c], L.cj[c], L.cs[c]) / rect(SS, L.ci[c], L.cj[c], L.cs[c]);
+    P.wasm?.setSizeT(P.sizeT);
   };
   const galerkin = (P: Prob) => {
+    if (P.wasm) { P.wasm.galerkin(); return; }
     const { AL, d } = P;
     let mark = new Int32Array(1);
     for (let e = 0; e < d; e++) if (LV[e].nF + 1 > mark.length) mark = new Int32Array(LV[e].nF + 1);
@@ -1284,6 +1342,7 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
   };
   /** conjugate gradients on A x = rhs from x, the V-cycle as preconditioner; its iterations */
   const pcg = (P: Prob, tol: number, maxIt: number): number => {
+    if (P.wasm) return P.wasm.pcg(P.XY, tol, maxIt);
     const { A, rhs, XY: x } = P, m = x.length, r = new Float64Array(m), z = new Float64Array(m), p = new Float64Array(m), qv = new Float64Array(m), top = P.bufs[P.d];
     mulBsr(A, x, qv);
     let bn = 0;
@@ -1332,6 +1391,7 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
   /** with the holds frozen, a hold may still tighten (never loosen), where a cell has come nearer folding than its
    * hold allows; whether any did */
   const tighten = (P: Prob): boolean => {
+    if (P.wasm) return P.wasm.tighten(P.QX, P.QY);
     const { tv, QX, QY, guard } = P;
     let any = false;
     for (let t = 0; t < P.NT; t++) {
@@ -1350,6 +1410,10 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
    * current turn; its hold the larger of what its stretch asks now and its last hold times `keep` (null: holds as they
    * are) */
   const assemble = (P: Prob, keep: number | null, matrix: boolean) => {
+    if (P.wasm) {
+      nearFold = P.wasm.assemble(P.QX, P.QY, keep ?? 0, keep !== null, matrix);
+      return;
+    }
     const { A, rhs, tv, QX, QY, L, guard } = P;
     if (matrix) A.val.fill(0);
     rhs.fill(0);
@@ -1446,6 +1510,7 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
       if (matrix) {
         // a tightened hold changes the finest matrix; the coarser levels keep up only every galEvery rounds
         if (!tightened || !P.built || it % o.galEvery === 0) galerkin(P);
+        else if (P.wasm) P.wasm.invDiagTop();
         else invDiag(P.A);
         P.built = keep === null;
       }
@@ -1516,13 +1581,17 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
     cellOfTmp.fill(-1);
     const L = P.L;
     for (let c = 0; c < P.NL; c++) for (let j = L.cj[c]; j < L.cj[c] + L.cs[c]; j++) cellOfTmp.fill(c, j * GX + L.ci[c], j * GX + L.ci[c] + L.cs[c]);
+    const pg = P.wasm ? P.wasm.getGuard() : P.guard;
     for (let c = 0; c < Q.NL; c++) {
       const i0 = Q.L.ci[c], j0 = Q.L.cj[c], s = Q.L.cs[c], pc = cellOfTmp[j0 * GX + i0], pi = L.ci[pc], pj = L.cj[pc], ps = L.cs[pc];
       for (let tri = 0; tri < 2; tri++) {
         const fi = (i0 + s * (tri ? 1 / 3 : 2 / 3) - pi) / ps, fj = (j0 + s * (tri ? 2 / 3 : 1 / 3) - pj) / ps;
-        Q.guard[2 * c + tri] = P.guard[2 * pc + (fi >= fj ? 0 : 1)];
+        Q.guard[2 * c + tri] = pg[2 * pc + (fi >= fj ? 0 : 1)];
       }
     }
+    Q.wasm?.setGuard(Q.guard);
+    P.wasm?.free();
+    P.wasm = null;
     return Q;
   };
   /** cores that came out smaller than the field asks get their wish raised by 80% of the shortfall (at most 0.5 in
@@ -1564,36 +1633,41 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
   // ---- the rounds, as the schedule says; the first problem starts from the field's scale integrated along the
   // finest nodes' rows and columns
   let P: Prob | null = null;
-  for (const st of (far ? o.scheduleFar : o.schedule).split(",")) {
-    if (st === "raise") { if (P) raise(P); continue; }
-    // "L:R:K" moving rounds; "sN" frozen on the finest; "fL:N" frozen on level K0 + L, holds as they are; "hL:N" holds
-    // taken from the map as it is, then frozen rounds that may tighten them
-    const kind = st[0] === "s" ? "s" : st[0] === "f" ? "f" : st[0] === "h" ? "h" : st[0] === "e" ? "e" : st[0] === "u" ? "u" : "m";
-    const parts = (kind === "m" ? st : st.slice(1)).split(":").map(Number);
-    const lev = kind === "s" || kind === "u" ? K0 : K0 + parts[0];
-    if (!P) {
-      P = makeProb(lev);
-      // only along the rows and columns that hold a vertex
-      const rowUsed = new Uint8Array(GH), colUsed = new Uint8Array(GW), IX = new Float64Array(GN), IY = new Float64Array(GN);
-      for (let v = 0; v < P.nV; v++) { const k = P.L.key[v], i = k % GW; (colUsed[i] = 1), (rowUsed[(k - i) / GW] = 1); }
-      for (let j = 0; j <= GY; j++) if (rowUsed[j]) for (let i = 1; i <= GX; i++) IX[j * GW + i] = IX[j * GW + i - 1] + Math.exp(Lf[j * GW + i]) * h * kxF[i - 1];
-      for (let i = 0; i <= GX; i++) if (colUsed[i]) for (let j = 1; j <= GY; j++) IY[j * GW + i] = IY[(j - 1) * GW + i] + Math.exp(Lf[j * GW + i]) * h * kyF[j - 1];
-      for (let v = 0; v < P.nV; v++) (P.QX[v] = IX[P.L.key[v]]), (P.QY[v] = IY[P.L.key[v]]);
-      toXY(P);
+  try {
+    for (const st of (far ? o.scheduleFar : o.schedule).split(",")) {
+      if (st === "raise") { if (P) raise(P); continue; }
+      // "L:R:K" moving rounds; "sN" frozen on the finest; "fL:N" frozen on level K0 + L, holds as they are; "hL:N" holds
+      // taken from the map as it is, then frozen rounds that may tighten them
+      const kind = st[0] === "s" ? "s" : st[0] === "f" ? "f" : st[0] === "h" ? "h" : st[0] === "e" ? "e" : st[0] === "u" ? "u" : "m";
+      const parts = (kind === "m" ? st : st.slice(1)).split(":").map(Number);
+      const lev = kind === "s" || kind === "u" ? K0 : K0 + parts[0];
+      if (!P) {
+        P = makeProb(lev);
+        // only along the rows and columns that hold a vertex
+        const rowUsed = new Uint8Array(GH), colUsed = new Uint8Array(GW), IX = new Float64Array(GN), IY = new Float64Array(GN);
+        for (let v = 0; v < P.nV; v++) { const k = P.L.key[v], i = k % GW; (colUsed[i] = 1), (rowUsed[(k - i) / GW] = 1); }
+        for (let j = 0; j <= GY; j++) if (rowUsed[j]) for (let i = 1; i <= GX; i++) IX[j * GW + i] = IX[j * GW + i - 1] + Math.exp(Lf[j * GW + i]) * h * kxF[i - 1];
+        for (let i = 0; i <= GX; i++) if (colUsed[i]) for (let j = 1; j <= GY; j++) IY[j * GW + i] = IY[(j - 1) * GW + i] + Math.exp(Lf[j * GW + i]) * h * kyF[j - 1];
+        for (let v = 0; v < P.nV; v++) (P.QX[v] = IX[P.L.key[v]]), (P.QY[v] = IY[P.L.key[v]]);
+        toXY(P);
+      }
+      while (P.d < lev) P = finer(P);
+      if (kind === "s") runRounds(P, parts[0], null);
+      else if (kind === "f") runRounds(P, parts[1], null, false);
+      else if (kind === "h") { tighten(P), (P.built = false), runRounds(P, parts[1], null, false); }
+      else if (kind === "u") {
+        // where a cell folded: rounds with holds that may tighten (no mixing), until settled
+        if (foldsOf(P)) (P.built = false), runRounds(P, parts[0], null, true, 0);
+      }
+      else if (kind === "e") runRounds(P, parts[1], -parts[2]);
+      else runRounds(P, parts[1], parts[2] ?? 0.9);
     }
-    while (P.d < lev) P = finer(P);
-    if (kind === "s") runRounds(P, parts[0], null);
-    else if (kind === "f") runRounds(P, parts[1], null, false);
-    else if (kind === "h") { tighten(P), (P.built = false), runRounds(P, parts[1], null, false); }
-    else if (kind === "u") {
-      // where a cell folded: rounds with holds that may tighten (no mixing), until settled
-      if (foldsOf(P)) (P.built = false), runRounds(P, parts[0], null, true, 0);
-    }
-    else if (kind === "e") runRounds(P, parts[1], -parts[2]);
-    else runRounds(P, parts[1], parts[2] ?? 0.9);
+    if (!P) P = makeProb(K0);
+    while (P.d < K0) P = finer(P);
+  } finally {
+    P?.wasm?.free();
+    if (P) P.wasm = null;
   }
-  if (!P) P = makeProb(K0);
-  while (P.d < K0) P = finer(P);
   tick("solve");
 
   // ---- the result
@@ -1625,16 +1699,44 @@ export function rubberSheet(g: DiagramGraph, ground: SheetGround, o: SheetOption
   };
 }
 
+/** T-4806: a map of real places to drawn ones over a lattice's box [x0, y0, x1, y1] (`inside` the map within it), past the box
+ * as at the box's nearest point and the rest of the way by the turn and scale that fit the whole lattice (`fit`, as
+ * `latticeFit` gives). So a place past the lattice keeps the way it lies from it: taken onto the edge, a far town named a
+ * city's middle, and carried on by the edge cell's own slope, which over open water can point any way, the ferry from
+ * Tallinn to Helsinki headed south. */
+export function pastEdge(inside: (x: number, y: number) => [number, number], [x0, y0, x1, y1]: readonly number[], [a, b]: readonly [number, number]): (x: number, y: number) => [number, number] {
+  return (x, y) => {
+    const cx = Math.min(x1, Math.max(x0, x)), cy = Math.min(y1, Math.max(y0, y)), p = inside(cx, cy);
+    if (cx === x && cy === y) return p;
+    const dx = x - cx, dy = y - cy;
+    return [p[0] + a * dx - b * dy, p[1] + b * dx + a * dy];
+  };
+}
+
+/** the turn and scale (a, b: the scale times its cosine and sine) that best carry the real places `real(v)` of vertices 0 to
+ * n - 1 to their drawn ones `drawn(v)`, by least squares about their middles */
+export function latticeFit(n: number, real: (v: number) => readonly [number, number], drawn: (v: number) => readonly [number, number]): [number, number] {
+  let px = 0, py = 0, qx = 0, qy = 0;
+  for (let v = 0; v < n; v++) { const p = real(v), q = drawn(v); (px += p[0]), (py += p[1]), (qx += q[0]), (qy += q[1]); }
+  (px /= n || 1), (py /= n || 1), (qx /= n || 1), (qy /= n || 1);
+  let sa = 0, sb = 0, d = 0;
+  for (let v = 0; v < n; v++) {
+    const p = real(v), q = drawn(v), ux = p[0] - px, uy = p[1] - py, wx = q[0] - qx, wy = q[1] - qy;
+    (sa += ux * wx + uy * wy), (sb += ux * wy - uy * wx), (d += ux * ux + uy * uy);
+  }
+  return d > 0 ? [sa / d, sb / d] : [0, 0];
+}
+
 /** the sheet's map of real places (graph metres) to drawn ones (pitches): linear in each cell's triangle, places past
- * the lattice as on its edge's cells */
+ * the lattice by `pastEdge` */
 export function sheetWarp(s: Sheet): (x: number, y: number) => [number, number] {
-  const { h, x0, y0, gx, key, qx, qy, cell } = s.mesh, GW = gx + 1, nc = cell.length / 3;
+  const { h, x0, y0, gx, nx, ny, key, qx, qy, cell } = s.mesh, GW = gx + 1, nc = cell.length / 3;
   let gy = 0;
   for (let c = 0; c < nc; c++) gy = Math.max(gy, cell[3 * c + 1] + cell[3 * c + 2]);
   const leafOf = new Int32Array(gx * gy).fill(-1);
   for (let c = 0; c < nc; c++) { const i0 = cell[3 * c], j0 = cell[3 * c + 1], sz = cell[3 * c + 2]; for (let j = j0; j < j0 + sz; j++) leafOf.fill(c, j * gx + i0, j * gx + i0 + sz); }
   const vAt = (i: number, j: number) => findKey(key, j * GW + i);
-  return (x, y) => {
+  const inside = (x: number, y: number): [number, number] => {
     let fi = (x - x0) / h, fj = (y - y0) / h;
     let ci = Math.min(gx - 1, Math.max(0, Math.floor(fi))), cj = Math.min(gy - 1, Math.max(0, Math.floor(fj)));
     let c = leafOf[cj * gx + ci];
@@ -1646,4 +1748,6 @@ export function sheetWarp(s: Sheet): (x: number, y: number) => [number, number] 
     if (fi >= fj) return [(1 - fi) * qx[a] + (fi - fj) * qx[b] + fj * qx[cc], (1 - fi) * qy[a] + (fi - fj) * qy[b] + fj * qy[cc]];
     return [(1 - fj) * qx[a] + fi * qx[cc] + (fj - fi) * qx[d], (1 - fj) * qy[a] + fi * qy[cc] + (fj - fi) * qy[d]];
   };
+  const fit = latticeFit(key.length, (v) => [x0 + (key[v] % GW) * h, y0 + Math.floor(key[v] / GW) * h], (v) => [qx[v], qy[v]]);
+  return pastEdge(inside, [x0, y0, x0 + nx * h, y0 + ny * h], fit);
 }

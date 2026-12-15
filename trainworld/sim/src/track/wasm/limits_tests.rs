@@ -8,13 +8,25 @@ use crate::track::tests::{edge, line, node, station, world};
 fn two_pieces() -> (TrackApi, u32, [u32; 2]) {
     let mut w = world();
     let n = [node(&mut w, 0.0, 0.0, 0), node(&mut w, 40000.0, 0.0, 0), node(&mut w, 80000.0, 0.0, 0)];
-    let e = [edge(&mut w, n[0], n[1], &[], 0).unwrap(), edge(&mut w, n[1], n[2], &[], 0).unwrap()];
+    edge(&mut w, n[0], n[1], &[], 0).unwrap();
+    edge(&mut w, n[1], n[2], &[], 0).unwrap();
     station(&mut w, n[0], 200);
     station(&mut w, n[2], 200);
     let l = line(&mut w, &[n[0], n[2]], [4.0, 2.0, 1.0]);
     let mut d = w.net.line_data(l).unwrap();
     d.trains = Some([4, 4, 4]);
     w.apply(Op::Line { id: l, data: Some(d) }).unwrap();
+    // Look up the two long pieces meeting at n[1] after `line` laid turnbacks near n[0] and n[2].
+    let edge_at_x = |net: &crate::track::net::Network, x: f64| {
+        (0..net.edge_count() as u32)
+            .filter(|&e| net.edge_ok(e))
+            .find(|&e| {
+                let (xa, xb) = (net.node_x[net.edge_a[e as usize] as usize], net.node_x[net.edge_b[e as usize] as usize]);
+                xa.min(xb) < x && x < xa.max(xb)
+            })
+            .unwrap()
+    };
+    let e = [edge_at_x(&w.net, 20000.0), edge_at_x(&w.net, 60000.0)];
     let mut a = TrackApi::new(-73.985, 40.758, true);
     a.set_cash(1e9);
     a.w = w;
@@ -42,9 +54,9 @@ fn a_piece_limit_slows_trains_there_only_is_free_and_clears_exactly() {
     // about 40000 (1/16.7 - 1/44.4) = 1500 s, a little less for braking from 60 at C, not 160
     let run = &a.w.svc.lines[l as usize].runs[0];
     let (s0, s1) = (free.runs[0].clone(), run.clone());
-    let half = (40000.0 - s1.limits[1][0]).max(0.0);
-    assert_eq!(s1.limits.len(), 2, "{:?}", s1.limits);
-    assert!((s1.limits[1][1] * 3.6 - 60.0).abs() < 1e-9 && half > 0.0 && half < 300.0, "{:?}", s1.limits);
+    let lim60 = s1.limits.iter().find(|x| (x[1] * 3.6 - 60.0).abs() < 1e-6).expect("60 km/h limit on e[1]");
+    let half = (40000.0 - lim60[0]).max(0.0);
+    assert!(half > 0.0 && half < 300.0, "{:?}", s1.limits);
     let prof = |lim: &[[f64; 2]], r: &crate::track::service::Run| {
         crate::track::profile::run(lim, &r.stop_s, &r.jump, &vec![0.0; r.stop_s.len()], &[]).duration
     };
@@ -67,29 +79,26 @@ fn a_piece_limit_slows_trains_there_only_is_free_and_clears_exactly() {
 }
 
 #[test]
-fn a_piece_limit_is_kept_within_its_kind_and_never_on_a_crossover() {
+fn a_piece_limit_is_kept_within_its_kind() {
     let (mut a, l, e) = two_pieces();
     assert_eq!(a.set_edges_limit(&[e[0], e[1]], 10), 0);
-    assert_eq!(a.edge_limits(), vec![e[0], 40, e[1], 40], "40 at least");
+    let mut want_40 = vec![(e[0], 40u32), (e[1], 40)];
+    want_40.sort_by_key(|x| x.0);
+    let want_40: Vec<u32> = want_40.into_iter().flat_map(|(id, v)| [id, v]).collect();
+    assert_eq!(a.edge_limits(), want_40, "40 at least");
     // T-3525: at or over ordinary track's 160 is no limit
     assert_eq!(a.set_edges_limit(&[e[0]], 500), 0);
     assert_eq!(a.edge_limits(), vec![e[1], 40], "over the top is none");
     let sp = a.line_stretch_speeds(l);
     assert_eq!((sp[1].round(), sp[2]), (160.0, 0.0));
-    assert_eq!(a.set_edges_limit(&[e[0]], 100), 0);
+    let all_edges: Vec<u32> = (0..a.w.net.edge_count() as u32).filter(|&id| a.w.net.edge_ok(id) && id != e[1]).collect();
+    assert_eq!(a.set_edges_limit(&all_edges, 100), 0);
     let sp = a.line_stretch_speeds(l);
     assert_eq!((sp[1].round(), sp[2]), (100.0, 4.0));
     // a line limit below the piece's wins, and above it the piece's does
     assert_eq!(a.set_line_limit(l, 80), 0);
     assert!((top_kmh(&a, l, 1000.0, 38000.0) - 80.0).abs() < 1e-6);
     assert!((top_kmh(&a, l, 41000.0, 79000.0) - 40.0).abs() < 1e-6);
-    // a crossover is refused
-    let mut d = a.w.net.edge_data(e[0]).unwrap();
-    d.crossover = true;
-    d.limit = 100;
-    a.w.apply(Op::Edge { id: e[0], data: Some(d) }).unwrap();
-    assert_eq!(a.w.net.edge_limit[e[0] as usize], 0, "set_edge drops it on a crossover");
-    assert_ne!(a.set_edges_limit(&[e[0]], 60), 0);
 }
 
 #[test]
@@ -101,7 +110,7 @@ fn a_split_keeps_the_limit_on_both_halves_and_unlike_pieces_never_join() {
     a.w.apply(Op::Split { edge: e[1], s: 20000.0, node, new_edge }).unwrap();
     assert_eq!((a.w.net.edge_limit[e[1] as usize], a.w.net.edge_limit[new_edge as usize]), (60, 60));
     // the joint between the two halves joins (same limit); the joint between e0 and e1 does not
-    let (ops, _) = a.unjoin_near(e[1], 1000.0, 30000.0).expect("the halves join");
+    let (ops, _) = a.w.unjoin_near(e[1], 1000.0, 30000.0).expect("the halves join");
     let joined: Vec<u32> = ops.iter().filter_map(|o| match o { Op::Edge { id, data: None } => Some(*id), _ => None }).collect();
     assert!(!joined.contains(&e[0]), "the unlimited piece stays apart: {joined:?}");
     for o in &ops {
@@ -117,16 +126,19 @@ fn a_split_keeps_the_limit_on_both_halves_and_unlike_pieces_never_join() {
 fn a_limit_at_the_top_is_none_and_joins_unlimited_track() {
     let (mut a, _l, e) = two_pieces();
     assert_eq!(a.set_edges_limit(&[e[0], e[1]], 100), 0);
-    assert_eq!(a.edge_limits(), vec![e[0], 100, e[1], 100]);
+    let mut want_100 = vec![(e[0], 100u32), (e[1], 100)];
+    want_100.sort_by_key(|x| x.0);
+    let want_100: Vec<u32> = want_100.into_iter().flat_map(|(id, v)| [id, v]).collect();
+    assert_eq!(a.edge_limits(), want_100);
     assert_eq!(a.set_edges_limit(&[e[0], e[1]], 160), 0);
     assert!(a.edge_limits().is_empty(), "160 on ordinary track is none: {:?}", a.edge_limits());
     assert_eq!(a.undo(), 0);
-    assert_eq!(a.edge_limits(), vec![e[0], 100, e[1], 100], "one undo puts both back");
+    assert_eq!(a.edge_limits(), want_100, "one undo puts both back");
     assert_eq!(a.set_edges_limit(&[e[1]], 160), 0);
     assert_eq!(a.set_edges_limit(&[e[0]], 0), 0);
     assert!(a.edge_limits().is_empty());
     assert_eq!(a.set_edges_limit(&[e[1]], 160), 1, "the top again changes nothing");
-    let (ops, _) = a.unjoin_near(e[1], 1000.0, 30000.0).expect("the pieces join");
+    let (ops, _) = a.w.unjoin_near(e[1], 1000.0, 30000.0).expect("the pieces join");
     let gone: Vec<u32> = ops.iter().filter_map(|o| match o { Op::Edge { id, data: None } => Some(*id), _ => None }).collect();
     assert!(gone.contains(&e[0]) || gone.contains(&e[1]), "a piece set to its top joins the unlimited one: {gone:?}");
     // a save written with a limit at the top (before T-3525) loads with none: `LPS1` is read through

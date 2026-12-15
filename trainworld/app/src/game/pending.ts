@@ -11,7 +11,8 @@
 
 import { signal } from "@preact/signals";
 import type { EdgeLook, EditOp, EditWord, StationBox } from "../workers/protocol";
-import { strokesFromPieces, type NetworkBuffers, type Strokes } from "../map/network";
+import { TRAITS } from "../workers/editTraits";
+import type { NetworkBuffers, Strokes } from "../map/networkTypes";
 import type { RawStations } from "../map/lineAhead";
 import type { BusAhead } from "../map/busAhead";
 
@@ -47,6 +48,15 @@ export interface Show {
   /** T-4214 stage E: edges of the map the tools pick on drawn as track, by id with their points (local units), with the
    * look their rows there give: a segment's stand-in once its patch is in (map/aheadShow.ts) */
   pieces?: Map<number, Float32Array>;
+}
+
+/** T-3060: the look of edges while a choice is made for them (the Select bar's rebuild), drawn under every edit's. It is not
+ * an edit: nothing sends it and nothing clears it but its owner (`setPreview`). */
+let preview: Map<number, EdgeLook> | null = null;
+export function setPreview(edges: Map<number, EdgeLook> | null) {
+  const was = preview;
+  preview = edges?.size ? edges : null;
+  if (was || preview) changed(true);
 }
 
 /** The edits drawn ahead, composed: every entry's map part, later edits over earlier ones. */
@@ -136,8 +146,17 @@ const hasDrawn = (s: Show) => !!(s.lines?.size || some(s.hideEdges) || s.edges?.
 /** anything drawn at the click: the network's, or the bus layer's */
 const hasMap = (s: Show) => hasDrawn(s) || !!s.buses?.size;
 
+/** T-5816: a later edit's look of an edge over an earlier one's: its fields win; its stretches join the earlier ones
+ * (the later winning where they overlap), and a later look with none drops them, since it was made from the edge as the
+ * model had it after them */
+export function mergeLook(was: EdgeLook | undefined, look: EdgeLook): EdgeLook {
+  const { spans: _, ...rest } = was ?? {};
+  return { ...rest, ...look, ...(look.spans && was?.spans ? { spans: [...was.spans, ...look.spans] } : {}) };
+}
+
 function compose(): Composed {
   const c: Composed = { lines: new Map(), hideEdges: new Set(), edges: new Map(), hideStations: new Set(), stations: [], colours: new Map(), track: [], lineStrokes: [], hideLines: new Set(), rawStations: [], buses: new Map(), pieces: new Map(), opened: new Map() };
+  if (preview) for (const [x, look] of preview) c.edges.set(x, look);
   for (const e of [...entries].sort((a, b) => a.t - b.t)) {
     // (the bus layer's routes come from the world, so they go with the rows, not the network)
     if (e.panel) for (const [l, b] of e.show.buses ?? []) c.buses.set(l, b);
@@ -153,7 +172,7 @@ function compose(): Composed {
       if (p) { c.pieces.delete(x); c.opened.set(x, p); }
     }
     for (const [x, pts] of s.pieces ?? []) { c.pieces.set(x, pts); c.opened.delete(x); }
-    for (const [x, look] of s.edges ?? []) c.edges.set(x, { ...c.edges.get(x), ...look });
+    for (const [x, look] of s.edges ?? []) c.edges.set(x, mergeLook(c.edges.get(x), look));
     for (const x of s.hideStations ?? []) c.hideStations.add(x);
     c.stations.push(...(s.stations ?? []));
     for (const [l, rgb] of s.colours ?? []) c.colours.set(l, rgb);
@@ -319,15 +338,15 @@ function warmLater(l: NonNullable<typeof last>) {
   idle(() => { if (last === l) undoWarm?.(l.was); idle(() => { const n = netNow(); if (last === l && n) undoWarm?.(n); }); });
 }
 /** edits outside the track model's undo history: the page keeps the fares' own (game/fareUndo.ts), loans have none */
-const offHistory = (op: EditOp) => op.op.startsWith("fare") || op.op === "stationFares" || op.op === "borrow" || op.op === "repay";
+const offHistory = (op: EditOp) => TRAITS[op.op].history === "off";
 /** edits outside that history that change what is drawn: an undo after one takes back an older edit than it shows */
-const drawnOffHistory = (op: EditOp) => op.op === "link" || op.op === "addBuilding" || op.op === "reshapeBuilding" || op.op === "renameBuilding" || op.op === "removeBuilding";
+const drawnOffHistory = (op: EditOp) => TRAITS[op.op].history === "drawn";
 
 /** An undo's show at its click: what the newest edit changed, from the network before it (null when that cannot be told) */
 function undoGuess(op: EditOp, quiet: boolean): Show | null {
   const l = last, now = netNow();
   last = null;
-  undoMiss = op.op !== "undo" ? "redo" : !l ? "no edit kept" : !l.ok ? "not answered" : !l.netIn ? "its network not in" : !quiet ? "another edit out" : !now || now === l.was || !undoShow ? "no network" : now.anchor?.version !== l.was.anchor?.version ? "the draw anchor moved" : entries.some((e) => e.armed >= 0 && e.map) ? "another edit drawn ahead" : "";
+  undoMiss = op.op !== "undo" ? "redo" : !l ? "no edit kept" : !l.ok ? "not answered" : !l.netIn ? "its network not in" : !quiet ? "another edit out" : !now || now === l.was || !undoShow ? "no network" : now.anchor?.version !== l.was.anchor?.version ? "the draw anchor moved" : entries.some((e) => e.armed >= 0 && e.map) ? "another edit drawn ahead" : ""; // i18n-ignore: diagnostics, not shown to players
   return undoMiss ? null : undoShow!(l!.was, now!);
 }
 /** why the last undo was not drawn at its click, "" when it was (for checks) */
@@ -371,11 +390,12 @@ export function pendingWord(seq: number, word: EditWord, order: number, noNet = 
 function wordShow(w: EditWord): Show {
   const s: Show = {};
   if (w.lines?.length) s.lines = new Map(w.lines.map((l) => [l.line, l.edges]));
-  if (w.hideEdges?.length) s.hideEdges = w.hideEdges;
-  if (w.edges?.length) s.edges = new Map(w.edges.map(({ edge, ...look }) => [edge, look]));
+  // (a word's pieces, an empty list too, replace the guess's: T-5442, a piece the guess hid that the edit kept is drawn,
+  // and a look the edit did not give is not)
+  if (w.hideEdges) s.hideEdges = w.hideEdges;
+  if (w.edges) s.edges = new Map(w.edges.map(({ edge, ...look }) => [edge, look]));
   if (w.hideStations?.length) s.hideStations = w.hideStations;
   if (w.stations?.length) s.stations = w.stations;
-  if (w.pieces?.length) s.track = [strokesFromPieces(w.pieces)];
   if (w.colours?.length) s.colours = new Map(w.colours.map((c) => [c.line, c.rgb]));
   if (w.charge !== undefined) s.cost = w.charge;
   return s;

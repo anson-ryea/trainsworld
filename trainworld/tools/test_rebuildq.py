@@ -1,0 +1,1037 @@
+"""The rebuild queue's backup pruning (a clean job drops its backup, the newest 2 stay), and the rules that stalled
+Spain's jobs (T-5708): the disk reserve, a task still taking, a run fault.
+
+Run from the maps root:
+    venv\\Scripts\\python.exe -m unittest trainworld/tools/test_rebuildq.py
+"""
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import testroot  # noqa: E402
+from testroot import rebuildq  # noqa: E402
+
+
+def make_backup(task, age):
+    d = rebuildq.WORK / f"pre-{task.replace('-', '')}"
+    (d / "packs").mkdir(parents=True)
+    t = 1_700_000_000 + age
+    os.utime(d, (t, t))
+    return d
+
+
+class PruneBackup(unittest.TestCase):
+    def setUp(self):
+        testroot.make(self)
+        rebuildq.WORK.mkdir(parents=True)
+
+    def job(self, jid, task):
+        return {"id": jid, "task": task}
+
+    def test_deletes_old_backup_keeps_newest_two(self):
+        old = make_backup("T-1", 1)
+        make_backup("T-2", 2)
+        make_backup("T-3", 3)
+        j = self.job("a", "T-1")
+        what = rebuildq.prune_backup(j, [j], {"jobs": {}})
+        self.assertIn("deleted", what)
+        self.assertFalse(old.exists())
+        self.assertEqual(len(list(rebuildq.WORK.glob("pre-*"))), 2)
+
+    def test_newest_two_stay(self):
+        make_backup("T-1", 1)
+        d = make_backup("T-2", 2)
+        j = self.job("b", "T-2")
+        self.assertIn("kept", rebuildq.prune_backup(j, [j], {"jobs": {}}))
+        self.assertTrue(d.exists())
+
+    def test_other_job_of_task_not_ended_keeps_it(self):
+        old = make_backup("T-1", 1)
+        make_backup("T-2", 2)
+        make_backup("T-3", 3)
+        a, b = self.job("a", "T-1"), self.job("b", "T-1")
+        what = rebuildq.prune_backup(a, [a, b], {"jobs": {"b": {"status": "running"}}})
+        self.assertIn("not ended", what)
+        self.assertTrue(old.exists())
+
+    def test_approval_prunes_shared_backup_only_after_last_hold_clears(self):
+        from unittest import mock
+        old = make_backup("T-1", 1)
+        make_backup("T-2", 2)
+        make_backup("T-3", 3)
+        jobs = [dict(self.job(jid, "T-1"), writes=["packs"]) for jid in ("a", "b")]
+        records = {"a": {"status": "fit held", "fit_held": ["CH"]},
+                   "b": {"status": "fit held", "fit_held": ["LU"]}}
+        rebuildq.change_state(lambda st: st.update(jobs=records))
+        with mock.patch.object(rebuildq, "load_queue", return_value=jobs), \
+                mock.patch.object(rebuildq.fit_board, "held", return_value={"LU": ["far"]}) as held:
+            rebuildq.sweep_dead()
+            self.assertTrue(old.exists())
+            self.assertEqual(rebuildq.load_state()["jobs"]["a"]["status"], "done")
+            held.return_value = {}
+            rebuildq.sweep_dead()
+            self.assertFalse(old.exists())
+            self.assertEqual(rebuildq.load_state()["jobs"]["b"]["status"], "done")
+
+    def test_no_backup_no_action(self):
+        j = self.job("c", "T-9")
+        self.assertIsNone(rebuildq.prune_backup(j, [j], {"jobs": {}}))
+
+
+class Rules(unittest.TestCase):
+    """T-5708: the rules that stalled Spain's queue jobs."""
+
+    def setUp(self):
+        from unittest import mock
+        self.root = testroot.make(self)
+        rebuildq.STATE_DIR.mkdir(parents=True)
+        for name, val in (("load_waiting", []), ("load", (16, [])), ("prune", ([], []))):
+            p = mock.patch.object(rebuildq.ledger, name, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(rebuildq.ledger, "claimed", return_value=0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def free(self, gb):
+        from unittest import mock
+        import collections
+        usage = collections.namedtuple("usage", "total used free")
+        return mock.patch.object(rebuildq.shutil, "disk_usage", return_value=usage(0, 0, gb * 1e9))
+
+    def test_disk_reserve_only_for_pack_writers(self):
+        rows = []
+        writer = {"id": "p", "cores": 1, "writes": ["packs"]}
+        with self.free(30):
+            self.assertIsNone(rebuildq.why_not({"id": "c", "cores": 1, "writes": ["registry"]}, rows))
+            self.assertIn("40 stay free", rebuildq.why_not(writer, rows))
+        with self.free(40):
+            self.assertIsNone(rebuildq.why_not(writer, rows))
+            self.assertIn("40 stay free", rebuildq.why_not(dict(writer, need_gb=1), rows))
+        with self.free(6):
+            self.assertIn("5 stay free", rebuildq.why_not({"id": "c", "cores": 1, "need_gb": 2}, rows))
+
+    def test_job_of_a_task_taking_waits(self):
+        (self.root / "TASKS.md").write_text(
+            "- T-7 [P1] {L:x} Ferries (taking, 2026-12-07, agent ferries)\n- T-8 [P1] {L:x} Done code\n", encoding="utf-8")
+        taken = rebuildq.taken_tasks()
+        self.assertEqual(rebuildq.job_status({"id": "a", "task": "T-7"}, {"jobs": {}}, taken)[0], "blocked")
+        self.assertEqual(rebuildq.job_status({"id": "b", "task": "T-8"}, {"jobs": {}}, taken)[0], "ready")
+
+    JOB = {"id": "j", "task": "T-1", "what": "x", "cmd": ["{py}", "x.py", "--rows", "mpn"], "cores": 1}
+    WHY = "T-5718 landed: routes.py drive_tables no longer indexes past the end"
+
+    def run_job(self, printed, rc, job=JOB):
+        import subprocess
+        from unittest import mock
+        real = subprocess.run
+
+        def fake_run(args, **kw):
+            if args[0] == "git":   # simbin.ran_on's stamp
+                return real(args, **kw)
+            if str(rebuildq.CORES) in map(str, args):
+                return subprocess.CompletedProcess(args, 0, stdout="1\n", stderr="")
+            kw["stdout"].write(printed + "\n")
+            return subprocess.CompletedProcess(args, rc)
+        with mock.patch.object(rebuildq.subprocess, "run", fake_run), \
+                mock.patch.object(rebuildq, "load_queue", return_value=[job]), \
+                mock.patch.dict(os.environ, {"TW_SIM_DIR": str(self.root / "sim")}):
+            said = rebuildq.exec_job(job["id"])
+        return said, rebuildq.job_status(job, rebuildq.load_state())
+
+    def plan(self, **mpn):
+        (self.root / "pipeline").mkdir(exist_ok=True)
+        rows = [{"id": "mpn", "units": {"x": [1]}, **mpn}, {"id": "ang", "units": {"x": [2]}}]
+        (self.root / "pipeline" / "world_plan.json").write_text(json.dumps({"metros": rows}), encoding="utf-8")
+
+    def again(self, *args):
+        from unittest import mock
+        with mock.patch.object(rebuildq, "load_queue", return_value=[self.JOB]):
+            return rebuildq.main(["again", "j", *args])
+
+    def test_unchanged_failure_is_not_tried_again_without_a_why(self):
+        self.plan(status="parked")
+        self.run_job("mpn: PARKED: routes failed", 1)
+        self.plan(status="parked", run={"reason": "routes failed"})   # its own outcome is no change
+        self.assertEqual(self.again(), 1)
+        with self.assertRaises(SystemExit):
+            self.again("--why", "retry")
+        self.assertEqual(self.again("--why", self.WHY), 0)
+        self.assertEqual(rebuildq.load_state()["jobs"]["j"], {"again": self.WHY})
+
+    def test_a_changed_plan_row_or_entry_may_go_again(self):
+        self.plan()
+        self.run_job("mpn: PARKED: routes failed", 1)
+        self.plan(gate_relax={"pop_vs_fua": "T-5718"})
+        self.assertEqual(self.again(), 0)
+        self.run_job("mpn: PARKED: routes failed", 1)
+        self.assertEqual(rebuildq.retry([dict(self.JOB, cmd=["{py}", "x.py", "--rows", "ang"])], None, forget=True), True)
+
+    def test_unchanged_fault_keeps_the_queue_stopped_without_a_why(self):
+        from unittest import mock
+        said, _ = self.run_job("RUN FAULT, the run stops (no row parked for it): Vite on 6393 did not start", 2)
+        self.assertIn("faulted", said)
+        with mock.patch.object(rebuildq, "load_queue", return_value=[self.JOB]):
+            self.assertEqual(rebuildq.run(), 1)
+            self.assertTrue(rebuildq.STOP.exists())
+            self.assertTrue(rebuildq.retry([self.JOB], self.WHY))
+        self.assertEqual(rebuildq.load_state()["jobs"]["j"]["again"], self.WHY)
+
+    def test_lost_state_keeps_a_failed_job_failed(self):
+        self.run_job("Traceback: KeyError 'x'", 1)
+        rebuildq.STATE.unlink()
+        self.assertEqual(rebuildq.job_status(self.JOB, rebuildq.load_state())[0], "failed")
+        self.assertEqual(self.again(), 1)
+
+    def test_run_fault_stops_queue_job_stays_ready(self):
+        said, (status, _) = self.run_job("RUN FAULT, the run stops (no row parked for it): sim/ did not compile", 2)
+        self.assertIn("faulted", said)
+        self.assertEqual(status, "ready")
+        self.assertIn("RUN FAULT", rebuildq.STOP.read_text(encoding="utf-8"))
+        self.assertIn("RUN FAULT", rebuildq.why_not({"id": "k", "cores": 1}, []))
+
+    def test_own_failure_fails_and_queue_goes_on(self):
+        said, (status, _) = self.run_job("Traceback: KeyError 'x'", 1)
+        self.assertEqual(status, "failed")
+        self.assertFalse(rebuildq.STOP.exists())
+
+
+class WorldAllowance(unittest.TestCase):
+    """T-5935: world data always gets its pool allowance (6), capped only by pool claims and the shared cap."""
+
+    def setUp(self):
+        from unittest import mock
+        import collections
+        self.root = testroot.make(self)
+        rebuildq.STATE_DIR.mkdir(parents=True)
+        usage = collections.namedtuple("usage", "total used free")
+        for obj, name, val in ((rebuildq.ledger, "load_waiting", []),
+                               (rebuildq.shutil, "disk_usage", usage(0, 0, 200e9))):
+            p = mock.patch.object(obj, name, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def why(self, job, cap, claims):
+        from unittest import mock
+        with mock.patch.object(rebuildq.ledger, "load", return_value=(cap, claims)), \
+                mock.patch.object(rebuildq.ledger, "prune", side_effect=lambda cs: (cs, [])):
+            return rebuildq.why_not(job, [])
+
+    def test_world_2_job_4_starts_even_with_no_extra_reserve(self):
+        claims = [{"name": "t5548j", "cores": 2, "pool": "world"}, {"name": "t5900", "cores": 4}]
+        # cap 10: 6 claimed (2 world + 4 unpooled), 4 free; job wants 4 -> fits both world pool (4 left) and cap (4 free)
+        self.assertIsNone(self.why({"id": "j", "cores": 4}, cap=10, claims=claims))
+
+    def test_world_4_job_4_waits_even_with_cap_free(self):
+        claims = [{"name": "t5548j", "cores": 2, "pool": "world"}, {"name": "rust-t5548j", "cores": 2, "pool": "world"}]
+        got = self.why({"id": "j", "cores": 4}, cap=16, claims=claims)
+        self.assertIsNotNone(got)
+        self.assertIn("world pool uses 4 of 6", got)
+
+    def test_cap_full_waits(self):
+        claims = [{"name": "cargo-t1", "cores": 6}, {"name": "t5900", "cores": 2}]
+        got = self.why({"id": "j", "cores": 4}, cap=10, claims=claims)
+        self.assertIsNotNone(got)
+        self.assertIn("2 of cap 10 free", got)
+
+    def test_exec_job_sets_world_pool_env(self):
+        import subprocess
+        from unittest import mock
+        job = {"id": "j", "task": "T-1", "what": "x", "cmd": ["{py}", "x.py"], "cores": 6, "min": 2}
+        seen_envs = []
+
+        real = subprocess.run
+
+        def fake_run(args, **kw):
+            if args[0] == "git":
+                return real(args, **kw)
+            seen_envs.append((list(map(str, args)), kw.get("env") or {}))
+            if str(rebuildq.CORES) in map(str, args):
+                return subprocess.CompletedProcess(args, 0, stdout="4\n", stderr="")
+            return subprocess.CompletedProcess(args, 0)
+
+        with mock.patch.object(rebuildq.subprocess, "run", fake_run), \
+                mock.patch.object(rebuildq, "load_queue", return_value=[job]), \
+                mock.patch.dict(os.environ, {"TW_SIM_DIR": str(self.root / "sim")}):
+            rebuildq.exec_job("j")
+        claim_env = next(e for a, e in seen_envs if "claim" in a)
+        job_env = next(e for a, e in seen_envs if "x.py" in a)
+        self.assertEqual(claim_env.get(rebuildq.ledger.POOL_ENV), "world")
+        self.assertEqual(job_env.get(rebuildq.ledger.POOL_ENV), "world")
+
+    def test_check_refuses_min_above_world_pool(self):
+        script = self.root / "x.py"
+        script.write_text("", encoding="utf-8")
+        ok = {"id": "ok", "what": "x", "cmd": ["{py}", str(script)], "cores": 8, "min": 4}
+        bad_min = {"id": "badmin", "what": "x", "cmd": ["{py}", str(script)], "cores": 8, "min": 7}
+        bad_cores = {"id": "badcores", "what": "x", "cmd": ["{py}", str(script)], "cores": 8}
+        for job, want in ((ok, 0), (bad_min, 1), (bad_cores, 1)):
+            rebuildq.QUEUE.write_text(json.dumps({"world_cores": 6, "jobs": [job]}), encoding="utf-8")
+            self.assertEqual(rebuildq.check(), want)
+
+
+class WorldCores(unittest.TestCase):
+    """T-6083: top-level world_cores sizes every {cores} job without its own cores; explicit cores stays."""
+
+    def setUp(self):
+        from unittest import mock
+        import collections
+        self.root = testroot.make(self)
+        rebuildq.STATE_DIR.mkdir(parents=True)
+        self.script = self.root / "x.py"
+        self.script.write_text("", encoding="utf-8")
+        usage = collections.namedtuple("usage", "total used free")
+        for obj, name, val in ((rebuildq.ledger, "load_waiting", []),
+                               (rebuildq.shutil, "disk_usage", usage(0, 0, 200e9))):
+            p = mock.patch.object(obj, name, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write_q(self, data):
+        rebuildq.QUEUE.write_text(json.dumps(data), encoding="utf-8")
+
+    def dyn_job(self, jid="dyn", **kw):
+        return {"id": jid, "task": "T-1", "what": "dynamic", "cmd": ["{py}", str(self.script), "--jobs", "{cores}"], **kw}
+
+    def fixed_job(self, jid="fix", cores=1, **kw):
+        return {"id": jid, "task": "T-2", "what": "fixed", "cmd": ["{py}", str(self.script)], "cores": cores, **kw}
+
+    def test_job_cores_resolution(self):
+        self.assertEqual(rebuildq.job_cores(self.dyn_job(), 6), (6, 4))
+        self.assertEqual(rebuildq.job_cores(self.dyn_job(), 4), (4, 4))
+        self.assertEqual(rebuildq.job_cores(self.dyn_job(), 2), (2, 2))
+        self.assertEqual(rebuildq.job_cores(self.dyn_job(min=2), 6), (6, 2))
+        self.assertEqual(rebuildq.job_cores(self.dyn_job(min=2), 4), (4, 2))
+        self.assertEqual(rebuildq.job_cores(self.dyn_job(min=5), 4), (4, 4))
+        # explicit cores wins even when cmd uses {cores}
+        self.assertEqual(rebuildq.job_cores(self.dyn_job(cores=3), 6), (3, 3))
+        self.assertEqual(rebuildq.job_cores(self.dyn_job(cores=3, min=2), 6), (3, 2))
+        self.assertEqual(rebuildq.job_cores(self.fixed_job(cores=1), 6), (1, 1))
+        # no cores and no {cores} -> None
+        self.assertEqual(rebuildq.job_cores({"id": "bare", "cmd": ["{py}", str(self.script)]}, 6), (None, None))
+
+    def test_why_not_uses_effective_min(self):
+        from unittest import mock
+        self.write_q({"world_cores": 4, "jobs": [self.dyn_job()]})
+        # world pool has 2 used of 6 (4 left); dyn job with world_cores=4 has min=min(4,4)=4 -> fits
+        claims = [{"name": "hand", "cores": 2, "pool": "world"}]
+        with mock.patch.object(rebuildq.ledger, "load", return_value=(10, claims)), \
+                mock.patch.object(rebuildq.ledger, "prune", side_effect=lambda cs: (cs, [])):
+            self.assertIsNone(rebuildq.why_not(self.dyn_job(), []))
+        # world_cores=2 -> min=min(4,2)=2 -> fits when 4 are used in pool (2 left)
+        self.write_q({"world_cores": 2, "jobs": [self.dyn_job()]})
+        claims4 = [{"name": "hand", "cores": 4, "pool": "world"}]
+        with mock.patch.object(rebuildq.ledger, "load", return_value=(10, claims4)), \
+                mock.patch.object(rebuildq.ledger, "prune", side_effect=lambda cs: (cs, [])):
+            self.assertIsNone(rebuildq.why_not(self.dyn_job(), []))
+        # world_cores=6 -> min=4 -> waits when 4 are used in pool
+        self.write_q({"world_cores": 6, "jobs": [self.dyn_job()]})
+        with mock.patch.object(rebuildq.ledger, "load", return_value=(10, claims4)), \
+                mock.patch.object(rebuildq.ledger, "prune", side_effect=lambda cs: (cs, [])):
+            got = rebuildq.why_not(self.dyn_job(), [])
+            self.assertIn("it needs 4", got)
+
+    def test_exec_job_claims_world_cores_and_min(self):
+        import subprocess
+        from unittest import mock
+        self.write_q({"world_cores": 4, "jobs": [self.dyn_job(min=2), self.fixed_job(cores=1)]})
+        claims = []
+        real = subprocess.run
+
+        def fake_run(args, **kw):
+            if args[0] == "git":
+                return real(args, **kw)
+            if str(rebuildq.CORES) in map(str, args) and "claim" in args:
+                claims.append(list(map(str, args)))
+                return subprocess.CompletedProcess(args, 0, stdout="4\n", stderr="")
+            return subprocess.CompletedProcess(args, 0)
+
+        with mock.patch.object(rebuildq.subprocess, "run", fake_run), \
+                mock.patch.object(rebuildq.inbox, "send", return_value="world"), \
+                mock.patch.dict(os.environ, {"TW_SIM_DIR": str(self.root / "sim")}):
+            rebuildq.exec_job("dyn")
+            rebuildq.exec_job("fix")
+        self.assertEqual(claims[0][claims[0].index("claim") + 1], "4")
+        self.assertEqual(claims[0][claims[0].index("--min") + 1], "2")
+        self.assertEqual(claims[1][claims[1].index("claim") + 1], "1")
+        self.assertEqual(claims[1][claims[1].index("--min") + 1], "1")
+
+    def test_status_shows_effective_cores(self):
+        import contextlib
+        import io
+        from unittest import mock
+        self.write_q({"world_cores": 4, "jobs": [self.dyn_job(), self.fixed_job(cores=3)]})
+        with mock.patch.object(rebuildq.ledger, "load", return_value=(16, [])), \
+                mock.patch.object(rebuildq.ledger, "prune", return_value=([], [])):
+            buf_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_json):
+                rebuildq.status(as_json=True)
+            data = json.loads(buf_json.getvalue())
+            self.assertEqual(data["world_cores"], 4)
+            self.assertEqual({j["id"]: j["cores"] for j in data["jobs"]}, {"dyn": 4, "fix": 3})
+
+            buf_txt = io.StringIO()
+            with contextlib.redirect_stdout(buf_txt):
+                rebuildq.status(as_json=False)
+            txt = buf_txt.getvalue()
+            self.assertIn("world_cores: 4", txt)
+            self.assertRegex(txt, r"dyn\s+ready\s+4\s+T-1")
+            self.assertRegex(txt, r"fix\s+ready\s+3\s+T-2")
+
+    def test_check_world_cores_and_omitted_job_cores(self):
+        # valid: {cores} job without cores + fixed job with cores
+        self.write_q({"world_cores": 6, "jobs": [self.dyn_job(), self.fixed_job(cores=1)]})
+        self.assertEqual(rebuildq.check(), 0)
+        self.write_q({"world_cores": 4, "jobs": [self.dyn_job(min=5)]})
+        self.assertEqual(rebuildq.check(), 0)
+        # missing world_cores refused even when every job has explicit cores
+        self.write_q({"jobs": [self.fixed_job(cores=1)]})
+        self.assertEqual(rebuildq.check(), 1)
+        # out-of-range or non-int world_cores refused
+        for bad_wc in (0, -1, 7, "6", True):
+            self.write_q({"world_cores": bad_wc, "jobs": [self.dyn_job()]})
+            self.assertEqual(rebuildq.check(), 1, f"should refuse world_cores={bad_wc!r}")
+        # non-{cores} job without cores refused
+        self.write_q({"world_cores": 6, "jobs": [{"id": "nocores", "what": "x", "cmd": ["{py}", str(self.script)]}]})
+        self.assertEqual(rebuildq.check(), 1)
+
+    def test_any_time_no_night_block_and_check_refuses_when(self):
+        # T-6125: country adds are ready at any hour, and removed "when" is refused as an unknown field.
+        self.assertEqual(rebuildq.job_status({"id": "c", "kind": "country"}, {"jobs": {}})[0], "ready")
+        self.write_q({"world_cores": 6, "jobs": [self.fixed_job("c", kind="country")]})
+        self.assertEqual(rebuildq.check(), 0)
+        self.write_q({"world_cores": 6, "jobs": [self.fixed_job("a", when="any")]})
+        self.assertEqual(rebuildq.check(), 1)
+
+
+class RealTreeRefused(unittest.TestCase):
+    """T-5715: no path into the real main tree while a test or a worker run is going."""
+
+    def test_test_without_its_root_is_refused(self):
+        from unittest import mock
+        import twpaths
+        import shared_lock
+        with mock.patch.dict(os.environ, {twpaths.OVERRIDE: ""}):
+            for name in rebuildq.ROOT_PATHS:
+                with self.assertRaises(twpaths.Refused):
+                    getattr(rebuildq, name)
+            for fn in (twpaths.tree, lambda: shared_lock._dir(None)):
+                with self.assertRaises(twpaths.Refused):
+                    fn()
+
+    def test_worker_run_gets_the_ledger_not_the_main_tree(self):
+        from unittest import mock
+        import twpaths
+        with mock.patch.dict(os.environ, {twpaths.OVERRIDE: "", "TW_WORKER_RUN": "run-a"}), \
+                mock.patch.object(twpaths, "in_test", return_value=False):
+            self.assertTrue((twpaths.maps() / ".git").exists())
+            self.assertEqual(twpaths.tree(), testroot._TW)   # its own tree
+            for fn in (twpaths.main, twpaths.data):
+                with self.assertRaises(twpaths.Refused):
+                    fn()
+
+
+class DirectMessages(unittest.TestCase):
+    """T-6002: every queue end sends one direct message via inbox.send, plus spawn-token, write-on-change, and .err cleanup."""
+
+    def setUp(self):
+        from unittest import mock
+        self.root = testroot.make(self)
+        rebuildq.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.jobs = [
+            {"id": "j1", "task": "T-1", "what": "one", "cmd": ["{py}", "x.py"], "cores": 1},
+            {"id": "j2", "task": "T-2", "what": "two", "cmd": ["{py}", "x.py"], "cores": 1},
+        ]
+        rebuildq.QUEUE.write_text(json.dumps({"jobs": self.jobs}), encoding="utf-8")
+        self.sent = []
+        p = mock.patch.object(rebuildq.inbox, "send", side_effect=lambda text, **kw: (self.sent.append(text), "world")[1])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def write_state(self, st):
+        rebuildq.STATE.write_text(json.dumps(st), encoding="utf-8")
+
+    def _run_exec(self, job, printed, rc, freeze_err=None, queue=None, fit_held=None, settle_rc=0):
+        import subprocess
+        from unittest import mock
+        real = subprocess.run
+
+        def fake_run(args, **kw):
+            if args[0] == "git":
+                return real(args, **kw)
+            if str(rebuildq.CORES) in map(str, args):
+                return subprocess.CompletedProcess(args, 0, stdout="1\n", stderr="")
+            if "settle" in args:
+                kw["stdout"].write(rebuildq.run_report.fit_line(fit_held or []) + "\n")
+                return subprocess.CompletedProcess(args, settle_rc)
+            kw["stdout"].write(printed + "\n")
+            return subprocess.CompletedProcess(args, rc)
+
+        with mock.patch.object(rebuildq.subprocess, "run", fake_run), \
+                mock.patch.object(rebuildq, "load_queue", return_value=queue or [job, *self.jobs[1:]]), \
+                mock.patch.object(rebuildq.run_commit, "commit", return_value=("ok", None)), \
+                mock.patch.object(rebuildq.freeze, "freeze", side_effect=SystemExit(freeze_err) if freeze_err else None), \
+                mock.patch.dict(os.environ, {"TW_SIM_DIR": str(self.root / "sim")}):
+            return rebuildq.exec_job(job["id"])
+
+    def test_fit_held_releases_after_and_survives_log_recovery(self):
+        from unittest import mock
+        job, later = self.jobs
+        job.update(cmd=["{py}", "-I", "trainworld/tools/chain.py"], writes=["packs"], locks="own", backup=False)
+        later["after"] = [job["id"]]
+        results = "\n".join(rebuildq.run_report.fit_line([cc]) for cc in ("IT", "CH"))
+        with mock.patch.object(rebuildq.fit_board, "held", return_value={"CH": ["trips"], "DE": ["far"]}) as held:
+            self._run_exec(job, results, 0)
+            self.assertFalse(rebuildq.STOP.exists())
+            st = rebuildq.load_state()
+            self.assertEqual(st["jobs"]["j1"]["fit_held"], ["CH", "IT"])
+            self.assertEqual(rebuildq.ended_from_logs()["j1"]["status"], "fit held")
+            held.return_value = {"CH": ["trips"]}
+            self.assertEqual(rebuildq.job_status(job, st)[0], "fit held")
+            self.assertEqual(rebuildq.job_status(later, st)[0], "blocked")
+            held.return_value = {"DE": ["trips"]}
+            self.assertEqual(rebuildq.job_status(job, st), ("done", ""))
+            self.assertEqual(rebuildq.job_status(later, st)[0], "ready")
+
+    def test_tunisia_is_done_without_inheriting_holds_or_blocking_after(self):
+        from unittest import mock
+        job, later = self.jobs
+        job.update(cmd=["{py}", "-I", "trainworld/pipeline/world_run.py", "run", "--countries", "TN"],
+                   writes=["packs"], locks="own", backup=False)
+        later["after"] = [job["id"]]
+        with mock.patch.object(rebuildq.fit_board, "held", return_value={"CH": [], "LU": []}) as held, \
+                mock.patch.object(rebuildq, "finish_data") as finish:
+            self._run_exec(job, "shipped: tun", 0)
+            st = rebuildq.load_state()
+            self.assertEqual(rebuildq.job_status(job, st)[0], "done")
+            self.assertEqual(rebuildq.job_status(later, st)[0], "ready")
+            held.assert_not_called()
+            finish.assert_not_called()
+
+    def test_settle_failure_fails_the_job(self):
+        job = dict(self.jobs[0], writes=["packs"], backup=False)
+        self._run_exec(job, "ok", 0, settle_rc=1)
+        self.assertEqual(rebuildq.load_state()["jobs"]["j1"]["status"], "failed")
+
+    def test_sweep_after_yes_releases_job_and_prunes_old_backup(self):
+        from unittest import mock
+        board = rebuildq.fit_board
+        old = make_backup("T-1", 1)
+        make_backup("T-2", 2)
+        make_backup("T-3", 3)
+        self.jobs[0]["writes"] = ["packs"]
+        rebuildq.QUEUE.write_text(json.dumps({"jobs": self.jobs}), encoding="utf-8")
+        self.write_state({"jobs": {"j1": {"status": "fit held", "fit_held": ["CH"]}}})
+        rows = []
+        board.update(rows, dict(country="CH", state="live", chosen=True, live={"trips": dict(real=None, model=1)}))
+        board.save(self.root, rows)
+        self.assertEqual(board.held(self.root), {"CH": ["trips"]})
+        with mock.patch.object(board, "ROOT", self.root), mock.patch.object(sys, "argv", ["fit_board.py", "yes", "CH"]), \
+                mock.patch.object(sys, "path", sys.path.copy()), mock.patch.object(rebuildq.freeze, "live_runs", return_value=["batch"]):
+            board.main()
+        self.assertTrue(old.exists())
+        self.assertEqual(rebuildq.load_state()["jobs"]["j1"]["status"], "fit held")
+        rebuildq.sweep_dead()
+        self.assertEqual(rebuildq.load_state()["jobs"]["j1"]["status"], "done")
+        self.assertFalse(old.exists())
+
+    def test_queue_settle_holds_keep_backup(self):
+        from unittest import mock
+        job = dict(self.jobs[0], writes=["packs"])
+        with mock.patch.object(rebuildq, "backup", return_value=("dir", "contents")), \
+                mock.patch.object(rebuildq, "prune_backup") as prune:
+            self._run_exec(job, "ok", 0, fit_held=["IT"])
+            self.assertEqual(rebuildq.load_state()["jobs"]["j1"]["status"], "fit held")
+            self._run_exec(job, "ok", 0, freeze_err="refused")
+            prune.assert_not_called()
+
+    def test_job_leases_one_sim_across_settle_and_freeze_outside_landing_waits(self):
+        import contextlib
+        from unittest import mock
+        job = dict(self.jobs[0], writes=["packs"], backup=False)
+        board, sb = rebuildq.fit_board, rebuildq.simbin
+        cache = self.root.parent / "frozen"
+        (self.root / "sim").mkdir()
+        (self.root / "sim/Cargo.toml").touch()
+        top = cache / sb.sim_hash(self.root / "sim")
+        held = rebuildq.shared_lock.held
+
+        @contextlib.contextmanager
+        def trace_lock(name, *args, **kw):
+            with held(name, *args, **kw):
+                if name == "packs":
+                    events.append("lock")
+                yield
+            if name == "packs":
+                events.append("unlock")
+
+        def run(cmd, out, env):
+            events.append("settle" if "settle" in cmd else "write")
+            paths.append((env["TW_SIM_DIR"], env["TW_CARGO_TARGET_DIR"]))
+            return 0
+
+        def freeze(*args):
+            events.append(("freeze", sb._key_in_use(cache, top.name)))
+            if refused:
+                raise SystemExit("refused")
+
+        for refused in (False, True):
+            events, paths = [], []
+            board.save(self.root, [dict(country=c, state="live", live={}, error="retry") for c in ("XX", "YY")])
+            with self.subTest(refused=refused), mock.patch.dict(os.environ, TW_SIM_DIR="", TW_CARGO_TARGET_DIR="other"), \
+                    mock.patch.object(rebuildq, "load_queue", return_value=[job]), \
+                    mock.patch.object(rebuildq.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="1\n")), \
+                    mock.patch.object(rebuildq, "run_logged", side_effect=run), \
+                    mock.patch.object(rebuildq.shared_lock, "held", side_effect=trace_lock), \
+                    mock.patch.object(sb, "sim_cache_dir", return_value=cache), mock.patch.object(sb, "link_into"), \
+                    mock.patch.object(sb, "_wait_landing", side_effect=lambda *a, **k: events.append("wait")), \
+                    mock.patch.object(sb, "build", return_value=("program", None)) as build, \
+                    mock.patch.object(board, "measure", side_effect=ValueError("no survey")) as measure, \
+                    mock.patch.object(rebuildq.freeze, "_freeze", side_effect=freeze), \
+                    mock.patch.object(rebuildq.run_commit, "commit", side_effect=lambda *a, **k: events.append("sync") or ("ok", None)):
+                rebuildq.exec_job(job["id"])
+                self.assertEqual(events, ["wait", "lock", "write", "settle", ("freeze", True), "unlock", "sync"])
+                self.assertFalse(sb._key_in_use(cache, top.name))
+                self.assertEqual(paths, [(str(top / "sim"), str(top / "target"))] * 2)
+                build.assert_called_once_with(self.root, "trip_bands", sim=paths[0][0], target=paths[0][1],
+                                              jobs=os.environ.get("TW_CORES", "1"))
+                self.assertEqual([c.kwargs["binary"] for c in measure.call_args_list], ["program", "program"])
+                self.assertEqual(rebuildq.load_state()["jobs"]["j1"]["status"], "not frozen" if refused else "done")
+
+    def test_exec_end_sends_once(self):
+        # failed
+        self._run_exec(self.jobs[0], "KeyError: 'boom'", 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith('[rebuildq, automatic] j1 (T-1) failed: "KeyError: \'boom\'"'))
+        self.assertIn("| log ", self.sent[0])
+
+        # faulted
+        self.sent.clear()
+        self._run_exec(self.jobs[0], "RUN FAULT: sim/ did not compile", 2)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith('[rebuildq, automatic] j1 (T-1) faulted: "RUN FAULT: sim/ did not compile"'))
+
+        # not frozen
+        self.sent.clear()
+        data_job = {**self.jobs[0], "writes": ["packs"], "backup": False}
+        self._run_exec(data_job, "ok", 0, freeze_err="pack_fit is false")
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith('[rebuildq, automatic] j1 (T-1) not frozen: "pack_fit is false"'))
+
+        # done
+        self.sent.clear()
+        self._run_exec(self.jobs[0], "ok", 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith("[rebuildq, automatic] j1 (T-1) done"))
+
+        # multi-line / >300-char reason clipped to one quoted line of at most 300 chars
+        self.sent.clear()
+        long_reason = "line1\nline2 " + ("x" * 400)
+        msg = rebuildq._job_msg("j1", self.jobs[0], {"status": "faulted", "why": long_reason})
+        self.assertNotIn("\n", msg)
+        self.assertTrue(msg.startswith('[rebuildq, automatic] j1 (T-1) faulted: "line1 line2 '))
+        quoted = msg.split('"', 2)[1]
+        self.assertEqual(len(quoted), 300)
+
+    def test_exec_end_notes_runner_gone(self):
+        # Runner lock not held -> message notes no runner + ready count (j2 is ready).
+        with rebuildq.shared_lock.held("rebuildq-runner", "test", root=self.root):
+            self._run_exec(self.jobs[0], "ok", 0)
+        self.assertNotIn("no runner is running", self.sent[-1])
+
+        self.sent.clear()
+        self._run_exec(self.jobs[0], "ok", 0)
+        self.assertIn("no runner is running; 1 jobs ready", self.sent[-1])
+
+    def test_run_sends_on_every_return(self):
+        from unittest import mock
+        # 1. nothing left to start
+        with mock.patch.object(rebuildq, "load_queue", return_value=[]):
+            self.assertEqual(rebuildq.run(), 0)
+        self.assertEqual(self.sent, ['[rebuildq, automatic] runner ended: "nothing left to start"'])
+
+        # 2. STOP written during tick
+        self.sent.clear()
+        def write_stop(spawned=None):
+            rebuildq.STOP.write_text("paused for maintenance", encoding="utf-8")
+            return "waits"
+        with mock.patch.object(rebuildq, "tick", side_effect=write_stop):
+            self.assertEqual(rebuildq.run(), 0)
+        self.assertEqual(self.sent, ['[rebuildq, automatic] runner ended: "stopped: paused for maintenance"'])
+
+        # 3. raised exception
+        self.sent.clear()
+        rebuildq.STOP.unlink(missing_ok=True)
+        with mock.patch.object(rebuildq, "tick", side_effect=RuntimeError("X")):
+            with self.assertRaises(RuntimeError):
+                rebuildq.run()
+        self.assertEqual(self.sent, ['[rebuildq, automatic] runner ended: "raised: RuntimeError: X"'])
+
+        # 4. refused: runner already running -> "runner not started" (not "runner ended")
+        self.sent.clear()
+        with rebuildq.shared_lock.held("rebuildq-runner", "test", root=self.root):
+            self.assertEqual(rebuildq.run(), 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("runner not started", self.sent[0])
+        self.assertNotIn("runner ended", self.sent[0])
+        self.assertIn("already running", self.sent[0])
+
+        # 5. refused: STOP present and retry refused -> "runner not started" (not "runner ended")
+        self.sent.clear()
+        rebuildq.STOP.write_text("prior fault", encoding="utf-8")
+        with mock.patch.object(rebuildq, "retry", return_value=False):
+            self.assertEqual(rebuildq.run(), 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("runner not started", self.sent[0])
+        self.assertNotIn("runner ended", self.sent[0])
+        self.assertIn("STOP", self.sent[0])
+
+    def test_dead_job_sent_once(self):
+        from unittest import mock
+        self.write_state({"jobs": {"j1": {"status": "running", "pid": 999999, "started": "2026-12-09T10:00:01"}}})
+        with mock.patch.object(rebuildq, "pid_alive", return_value=False), \
+                mock.patch.object(rebuildq, "why_not", return_value="waits"):
+            rebuildq.tick()
+            rebuildq.tick()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('[rebuildq, automatic] j1 (T-1) failed: "its process died"', self.sent[0])
+
+        # sweep_dead() directly (as handoff.py status calls it) also marks and sends once.
+        self.sent.clear()
+        self.write_state({"jobs": {"j2": {"status": "running", "pid": 999999, "started": "2026-12-09T10:00:01"}}})
+        with mock.patch.object(rebuildq, "pid_alive", return_value=False):
+            rebuildq.sweep_dead()
+            rebuildq.sweep_dead()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('[rebuildq, automatic] j2 (T-2) failed: "its process died"', self.sent[0])
+
+    def test_corrupt_queue_file_does_not_lose_end_messages(self):
+        from unittest import mock
+        # Corrupt rebuildq.json during sweep_dead -> still sends with task "-".
+        rebuildq.QUEUE.write_text("{half-written", encoding="utf-8")
+        self.write_state({"jobs": {"j1": {"status": "running", "pid": 999999, "started": "2026-12-09T10:00:01"}}})
+        with mock.patch.object(rebuildq, "pid_alive", return_value=False):
+            rebuildq.sweep_dead()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('[rebuildq, automatic] j1 (-) failed: "its process died"', self.sent[0])
+
+        # Corrupt rebuildq.json during reap_spawned -> still sends with task "-".
+        self.sent.clear()
+        err = rebuildq.STATE_DIR / "exec-j2.err"
+        err.write_text("SyntaxError: bad\n", encoding="utf-8")
+        p = mock.Mock(pid=3333)
+        p.poll.return_value = 1
+        rebuildq.reap_spawned([("j2", p, err, "tok2")])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('[rebuildq, automatic] j2 (-) faulted: "exec crashed before it started: SyntaxError: bad"', self.sent[0])
+
+        # snapshot() failing after exec_job's end() -> still sends done message.
+        self.sent.clear()
+        with mock.patch.object(rebuildq, "snapshot", side_effect=ValueError("corrupt queue")):
+            self._run_exec(self.jobs[0], "ok", 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("[rebuildq, automatic] j1 (T-1) done", self.sent[0])
+        self.assertIn("no runner is running", self.sent[0])
+
+    def test_begun_job_killed_is_not_a_spawn_fault(self):
+        from unittest import mock
+        tok = "tok123"
+        self.write_state({"jobs": {"j1": {"status": "running", "pid": 222, "spawn": tok, "started": "2026-12-09T10:00:00"}}})
+        err = rebuildq.STATE_DIR / "exec-j1.err"
+        err.write_text("killed\n", encoding="utf-8")
+        proc = mock.Mock(pid=111)  # launcher pid != child pid 222
+        proc.poll.return_value = 1
+        spawned = [("j1", proc, err, tok)]
+        rebuildq.reap_spawned(spawned)
+        self.assertEqual(spawned, [])
+        self.assertFalse(err.exists())
+        self.assertFalse(rebuildq.STOP.exists())
+        self.assertEqual(self.sent, [])
+        self.assertEqual(rebuildq.load_state()["jobs"]["j1"]["status"], "running")
+        with mock.patch.object(rebuildq, "pid_alive", return_value=False), \
+                mock.patch.object(rebuildq, "why_not", return_value="waits"):
+            rebuildq.tick()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("its process died", self.sent[0])
+
+    def test_crash_before_begin_is_a_fault(self):
+        from unittest import mock
+        # Exit 0: quiet wait, no message, .err deleted.
+        err0 = rebuildq.STATE_DIR / "exec-j0.err"
+        err0.write_text("no cores\n", encoding="utf-8")
+        p0 = mock.Mock(pid=1111)
+        p0.poll.return_value = 0
+        spawned = [("j0", p0, err0, "tok0")]
+        rebuildq.reap_spawned(spawned)
+        self.assertEqual(spawned, [])
+        self.assertFalse(err0.exists())
+        self.assertFalse(rebuildq.STOP.exists())
+        self.assertEqual(self.sent, [])
+
+        # Non-zero exit with no record carrying token -> faulted + STOP + one message + .err deleted + preserves `again`.
+        self.write_state({"jobs": {"j1": {"again": "my diagnosis"}}})
+        err1 = rebuildq.STATE_DIR / "exec-j1.err"
+        err1.write_text("Traceback...\nImportError: no module foo\n", encoding="utf-8")
+        p1 = mock.Mock(pid=2222)
+        p1.poll.return_value = 1
+        spawned = [("j1", p1, err1, "tok1")]
+        rebuildq.reap_spawned(spawned)
+        self.assertEqual(spawned, [])
+        self.assertFalse(err1.exists())
+        rec = rebuildq.load_state()["jobs"]["j1"]
+        self.assertEqual(rec["status"], "faulted")
+        self.assertEqual(rec["again"], "my diagnosis")
+        self.assertIn("ImportError: no module foo", rec["why"])
+        self.assertTrue(rebuildq.STOP.exists())
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('[rebuildq, automatic] j1 (T-1) faulted: "exec crashed before it started: ImportError: no module foo"', self.sent[0])
+
+    def test_exec_two_args_still_runs(self):
+        import subprocess
+        from unittest import mock
+        real = subprocess.run
+        def fake_run(args, **kw):
+            if args[0] == "git":
+                return real(args, **kw)
+            if str(rebuildq.CORES) in map(str, args):
+                return subprocess.CompletedProcess(args, 0, stdout="1\n", stderr="")
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch.object(rebuildq.subprocess, "run", fake_run), \
+                mock.patch.dict(os.environ, {"TW_SIM_DIR": str(self.root / "sim")}):
+            rc = rebuildq.main(["exec", "j1"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rebuildq.load_state()["jobs"]["j1"]["status"], "done")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_quiet_poll_does_not_write(self):
+        raw = '{"jobs":{"j1":{"status":"done","ended":"2026-12-09T10:00:00"}}}'
+        rebuildq.STATE.write_text(raw, encoding="utf-8")
+        os.utime(rebuildq.STATE, (1_700_000_000, 1_700_000_000))
+        before_mtime = rebuildq.STATE.stat().st_mtime
+        rebuildq.change_state(rebuildq.mark_dead)
+        self.assertEqual(rebuildq.STATE.stat().st_mtime, before_mtime)
+        self.assertEqual(rebuildq.STATE.read_text(encoding="utf-8"), raw)
+
+
+class RowOverlap(unittest.TestCase):
+    """T-6161: check and tick refuse two unfinished jobs building the same rows unless folded_into or again_after."""
+
+    def setUp(self):
+        from unittest import mock
+        import collections
+        self.root = testroot.make(self)
+        rebuildq.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.wr = self.root / "world_run.py"
+        self.wr.write_text("", encoding="utf-8")
+        self.ps1 = self.root / "kit.ps1"
+        self.ps1.write_text("", encoding="utf-8")
+        self.bc = self.root / "build_city.py"
+        self.bc.write_text("", encoding="utf-8")
+        self.ch = self.root / "chain.py"
+        self.ch.write_text("", encoding="utf-8")
+        usage = collections.namedtuple("usage", "total used free")
+        for obj, name, val in ((rebuildq.ledger, "load_waiting", []),
+                               (rebuildq.ledger, "load", (16, [])),
+                               (rebuildq.ledger, "prune", ([], [])),
+                               (rebuildq.ledger, "claimed", 0),
+                               (rebuildq.shutil, "disk_usage", usage(0, 0, 200e9))):
+            p = mock.patch.object(obj, name, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write_q(self, jobs):
+        rebuildq.QUEUE.write_text(json.dumps({"world_cores": 6, "jobs": jobs}), encoding="utf-8")
+
+    def write_state(self, st):
+        rebuildq.STATE.write_text(json.dumps(st), encoding="utf-8")
+
+    def wr_job(self, jid, args, **kw):
+        return {"id": jid, "task": "T-1", "what": jid, "cmd": ["{py}", str(self.wr), *args], "cores": 1, **kw}
+
+    def test_overlap_and_folded_into(self):
+        a = self.wr_job("ja", ["run", "--rows", "a,b", "--rebuild", "T-1"])
+        b = self.wr_job("jb", ["run", "--rows", "b,c", "--rebuild", "T-2"])
+        self.write_q([a, b])
+        bad = rebuildq.problems()
+        self.assertEqual(rebuildq.check(), 1)
+        self.assertTrue(any("ja" in m and "jb" in m and "b" in m for m in bad), bad)
+
+        # folded_into with a row the target lacks -> refused, naming the missing row
+        self.write_q([a, {**b, "folded_into": "ja"}])
+        bad = rebuildq.problems()
+        self.assertEqual(rebuildq.check(), 1)
+        self.assertTrue(any("c" in m and "ja" in m for m in bad), bad)
+
+        # target covers all of jb's rows with --rows --rebuild -> clean
+        a_full = self.wr_job("ja", ["run", "--rows", "a,b,c", "--rebuild", "T-1"])
+        self.write_q([a_full, {**b, "folded_into": "ja"}])
+        self.assertEqual(rebuildq.check(), 0)
+
+        # folded job with after on its own target is allowed
+        self.write_q([a_full, {**b, "folded_into": "ja", "after": ["ja"]}])
+        self.assertEqual(rebuildq.check(), 0)
+
+        # folded job's other after dep must be done or in target's after chain
+        prep = self.wr_job("prep", ["join"])
+        self.write_q([prep, a_full, {**b, "folded_into": "ja", "after": ["prep"]}])
+        self.assertEqual(rebuildq.check(), 1)
+        self.write_q([prep, {**a_full, "after": ["prep"]}, {**b, "folded_into": "ja", "after": ["prep"]}])
+        self.assertEqual(rebuildq.check(), 0)
+
+        # unreadable target with explicit rows is foldable too
+        kit = {"id": "kit", "what": "k", "cmd": ["powershell", "-File", str(self.ps1)],
+               "cores": 1, "writes": ["packs"], "rows": ["a", "b", "c"]}
+        self.write_q([kit, {**b, "folded_into": "kit"}])
+        self.assertEqual(rebuildq.check(), 0)
+
+    def test_folded_into_refuses_unsafe_or_running_target(self):
+        b = self.wr_job("jb", ["run", "--rows", "b", "--rebuild", "T-2"], folded_into="ja")
+        # plain --rows without --rebuild may drop shipped rows -> refused
+        self.write_q([self.wr_job("ja", ["run", "--rows", "a,b"]), b])
+        self.assertEqual(rebuildq.check(), 1)
+        # --countries may truncate at --limit -> refused
+        (self.root / "pipeline").mkdir(exist_ok=True)
+        metros = [{"id": "b", "iso2": "XX", "status": "planned", "units": {"x": [1]}}]
+        (self.root / "pipeline" / "world_plan.json").write_text(json.dumps({"metros": metros}), encoding="utf-8")
+        self.write_q([self.wr_job("ja", ["run", "--countries", "XX"]), b])
+        self.assertEqual(rebuildq.check(), 1)
+        # running target has already started -> refused
+        self.write_q([self.wr_job("ja", ["run", "--rows", "a,b", "--rebuild", "T-1"]), b])
+        self.write_state({"jobs": {"ja": {"status": "running", "pid": os.getpid()}}})
+        self.assertEqual(rebuildq.check(), 1)
+
+    def test_finished_job_with_missing_script_does_not_fail_check(self):
+        stale = {"id": "old", "what": "done", "cmd": ["{py}", str(self.root / "gone.py")], "cores": 1}
+        live = self.wr_job("ja", ["run", "--rows", "a", "--rebuild", "T-1"])
+        self.write_q([stale, live])
+        self.write_state({"jobs": {"old": {"status": "done"}}})
+        self.assertEqual(rebuildq.check(), 0)
+
+    def test_finished_or_running_pair_allowed(self):
+        a = self.wr_job("ja", ["run", "--rows", "b"])
+        b = self.wr_job("jb", ["run", "--rows", "b"])
+        self.write_q([a, b])
+        for st in ({"ja": {"status": "done"}},
+                   {"ja": {"status": "failed", "why": "exit 1"}},
+                   {"ja": {"status": "running", "pid": os.getpid()}}):
+            self.write_state({"jobs": st})
+            self.assertEqual(rebuildq.check(), 0, st)
+
+    def test_folded_job_waits_then_ends_done_with_target_and_prunes_backup(self):
+        import subprocess
+        from unittest import mock
+        a = self.wr_job("ja", ["run", "--rows", "a,b"], task="T-1")
+        b = self.wr_job("jb", ["run", "--rows", "b"], task="T-1", folded_into="ja")
+        self.write_q([a, b])
+        self.assertEqual(rebuildq.job_status(b, {"jobs": {}}), ("waits", "folded into ja"))
+
+        # prune_backup skips jb folded into ja even when both share T-1
+        old = make_backup("T-1", 1)
+        make_backup("T-2", 2)
+        make_backup("T-3", 3)
+        what = rebuildq.prune_backup(a, [a, b], {"jobs": {}})
+        self.assertIn("deleted", what)
+        self.assertFalse(old.exists())
+
+        real = subprocess.run
+
+        def fake_run(args, **kw):
+            if args[0] == "git":
+                return real(args, **kw)
+            if str(rebuildq.CORES) in map(str, args):
+                return subprocess.CompletedProcess(args, 0, stdout="1\n", stderr="")
+            return subprocess.CompletedProcess(args, 0)
+
+        with mock.patch.object(rebuildq.subprocess, "run", fake_run), \
+                mock.patch.object(rebuildq.inbox, "send", return_value="world"), \
+                mock.patch.dict(os.environ, {"TW_SIM_DIR": str(self.root / "sim")}):
+            rebuildq.exec_job("ja")
+        st = rebuildq.load_state()["jobs"]
+        self.assertEqual(st["ja"]["status"], "done")
+        self.assertEqual(st["jb"]["status"], "done")
+        self.assertEqual(st["jb"]["why"], "folded into ja")
+
+    def test_again_after_rules(self):
+        a = self.wr_job("ja", ["run", "--rows", "hyd", "--rebuild", "T-3033"])
+        # same --rebuild tag -> refused
+        b_same = self.wr_job("jb", ["run", "--rows", "hyd", "--rebuild", "T-3033"], after=["ja"], again_after="ja")
+        self.write_q([a, b_same])
+        self.assertEqual(rebuildq.check(), 1)
+        # different tag and in after -> allowed
+        b_ok = self.wr_job("jb", ["run", "--rows", "hyd", "--rebuild", "T-5059"], after=["ja"], again_after="ja")
+        self.write_q([a, b_ok])
+        self.assertEqual(rebuildq.check(), 0)
+        # different tag but not in after -> refused
+        b_no_after = self.wr_job("jb", ["run", "--rows", "hyd", "--rebuild", "T-5059"], again_after="ja")
+        self.write_q([a, b_no_after])
+        self.assertEqual(rebuildq.check(), 1)
+        # no --rebuild tag on B -> refused
+        b_no_tag = self.wr_job("jb", ["run", "--rows", "hyd"], after=["ja"], again_after="ja")
+        self.write_q([a, b_no_tag])
+        self.assertEqual(rebuildq.check(), 1)
+
+    def test_tick_refuses_overlap_writes_stop_and_sends_once(self):
+        from unittest import mock
+        a = self.wr_job("ja", ["run", "--rows", "b"])
+        b = self.wr_job("jb", ["run", "--rows", "b"])
+        self.write_q([a, b])
+        sent = []
+        with mock.patch.object(rebuildq.subprocess, "Popen") as popen, \
+                mock.patch.object(rebuildq.inbox, "send", side_effect=lambda t, **kw: (sent.append(t), "world")[1]):
+            res = rebuildq.tick()
+        popen.assert_not_called()
+        self.assertIn("stopped", res)
+        self.assertTrue(rebuildq.STOP.exists())
+        self.assertIn("ja", rebuildq.STOP.read_text(encoding="utf-8"))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("queue check refused", sent[0])
+
+    def test_unreadable_rows_required_and_readable_rows_refused(self):
+        ps_no = {"id": "kit", "what": "k", "cmd": ["powershell", "-File", str(self.ps1)], "cores": 1, "writes": ["packs"]}
+        self.write_q([ps_no])
+        self.assertEqual(rebuildq.check(), 1)
+        self.write_q([{**ps_no, "rows": ["ank"]}])
+        self.assertEqual(rebuildq.check(), 0)
+        wr_rows = self.wr_job("ja", ["run", "--rows", "ank"], rows=["ank"])
+        self.write_q([wr_rows])
+        self.assertEqual(rebuildq.check(), 1)
+
+    def test_countries_selects_planned_built_and_gated_only(self):
+        (self.root / "pipeline").mkdir(exist_ok=True)
+        metros = [
+            {"id": "p1", "iso2": "XX", "status": "planned", "units": {"x": [1]}},
+            {"id": "b1", "iso2": "XX", "status": "built", "units": {"x": [1]}},
+            {"id": "g1", "iso2": "XX", "status": "gated", "units": {"x": [1]}},
+            {"id": "s1", "iso2": "XX", "status": "shipped", "units": {"x": [1]}},
+            {"id": "o1", "iso2": "YY", "status": "planned", "units": {"x": [1]}},
+        ]
+        (self.root / "pipeline" / "world_plan.json").write_text(json.dumps({"metros": metros}), encoding="utf-8")
+        c = self.wr_job("cxx", ["run", "--countries", "XX"])
+        for hit in ("p1", "b1", "g1"):
+            self.write_q([c, self.wr_job("j2", ["run", "--rows", hit])])
+            self.assertEqual(rebuildq.check(), 1, hit)
+        for miss in ("s1", "o1"):
+            self.write_q([c, self.wr_job("j2", ["run", "--rows", miss])])
+            self.assertEqual(rebuildq.check(), 0, miss)
+
+    def test_finished_folded_pair_and_done_build_city_chain_allowed(self):
+        a = self.wr_job("ja", ["run", "--rows", "b"])
+        b = self.wr_job("jb", ["run", "--rows", "b"], folded_into="ja")
+        bc = {"id": "old-bc", "what": "old", "cmd": ["{py}", str(self.ch), "{py}", str(self.bc), "seo"],
+              "cores": 1, "writes": ["packs"]}
+        self.write_q([a, b, bc])
+        self.write_state({"jobs": {"ja": {"status": "done"}, "jb": {"status": "done"}, "old-bc": {"status": "done"}}})
+        self.assertEqual(rebuildq.check(), 0)
+
+    def test_trailing_valued_flag_is_a_problem_not_traceback(self):
+        bad_job = self.wr_job("badflag", ["run", "--rows"])
+        self.write_q([bad_job])
+        bad = rebuildq.problems()
+        self.assertEqual(rebuildq.check(), 1)
+        self.assertTrue(any("badflag" in m for m in bad), bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

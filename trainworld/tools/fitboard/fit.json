@@ -1,0 +1,5913 @@
+{
+  "bar": 0.4,
+  "records": [
+    {
+      "country": "JP",
+      "name": "Japan",
+      "state": "live",
+      "held": false,
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-13T02:09:22+00:00",
+      "packs": {
+        "akt": [
+          1296032,
+          1797052967850681800
+        ],
+        "aom": [
+          1207694,
+          1797052961101901000
+        ],
+        "ehm": [
+          1399713,
+          1797052977241684800
+        ],
+        "fki": [
+          722562,
+          1797052967881427600
+        ],
+        "fks": [
+          1995055,
+          1797052964852077700
+        ],
+        "fuk": [
+          2026437,
+          1797052966426364300
+        ],
+        "gnm": [
+          1342298,
+          1797052970840357800
+        ],
+        "hij": [
+          1971965,
+          1797052954622680300
+        ],
+        "isk": [
+          939609,
+          1797052965438016100
+        ],
+        "iwt": [
+          1808683,
+          1797052964456172300
+        ],
+        "kch": [
+          1002465,
+          1797052972514776800
+        ],
+        "kgs": [
+          1841467,
+          1797052981557550500
+        ],
+        "kgw": [
+          781194,
+          1797052975326391500
+        ],
+        "kmk": [
+          1127531,
+          1797052985535132700
+        ],
+        "kmm": [
+          1624833,
+          1797052979455294600
+        ],
+        "mzk": [
+          1192854,
+          1797052978106410800
+        ],
+        "ngn": [
+          1824345,
+          1797052974471373900
+        ],
+        "ngo": [
+          5273354,
+          1797052976916249500
+        ],
+        "ngs": [
+          1547418,
+          1797052977203728300
+        ],
+        "nig": [
+          1911486,
+          1797052974542613100
+        ],
+        "oit": [
+          1256920,
+          1797052981504520600
+        ],
+        "oka": [
+          706591,
+          1797052983288154400
+        ],
+        "oky": [
+          1762648,
+          1797052969354783800
+        ],
+        "osa": [
+          5423100,
+          1797052982315358700
+        ],
+        "osh": [
+          491536,
+          1797052978369573200
+        ],
+        "sag": [
+          895330,
+          1797052974473887300
+        ],
+        "sdj": [
+          1652959,
+          1797052958082416500
+        ],
+        "shg": [
+          888744,
+          1797052969467584500
+        ],
+        "smn": [
+          1300223,
+          1797052976386347900
+        ],
+        "spk": [
+          2138848,
+          1797052963664811400
+        ],
+        "szo": [
+          1850368,
+          1797052966279734400
+        ],
+        "tcg": [
+          1587432,
+          1797052968119240100
+        ],
+        "tkc": [
+          1829254,
+          1797052988604231500
+        ],
+        "tks": [
+          767436,
+          1797052973915587300
+        ],
+        "ttr": [
+          613480,
+          1797052973910551700
+        ],
+        "tym": [
+          759757,
+          1797052963698767000
+        ],
+        "tyo": [
+          9187640,
+          1797052959144045000
+        ],
+        "wky": [
+          882609,
+          1797052971971043000
+        ],
+        "ygt": [
+          1081024,
+          1797052960640501100
+        ],
+        "ymg": [
+          1459171,
+          1797052972068368400
+        ],
+        "yns": [
+          691246,
+          1797052971147879900
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 1.9151,
+          "model": 1.743175585080877,
+          "source": "MLIT nationwide person-trip survey (zenkoku toshi kotsu tokusei chosa) H27 (FY2015), cross-tab a006_H27, gross rate, all modes",
+          "year": "FY2015 (H27); taken over the 2021 edition, which was surveyed under COVID-19 (her 12-09)",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.23706333872904808,
+          "model": 0.21116337538077898,
+          "source": "MLIT nationwide person-trip survey (zenkoku toshi kotsu tokusei chosa) H27 (FY2015), cross-tab a006_H27, gross rate, all modes",
+          "year": "FY2015 (H27); taken over the 2021 edition, which was surveyed under COVID-19 (her 12-09)",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 0.6049646933789761,
+          "model": 1.0203972523931926,
+          "source": "Census table 4, employed people by municipality, home workplaces excluded",
+          "year": 2020,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 48283.3723959465,
+        "gdp_year": "2025",
+        "dense": 0.7310156630985025,
+        "cars": null,
+        "cars_year": null
+      },
+      "accepted": {
+        "trips": {
+          "real": 1.9151,
+          "model": 1.743175585080877,
+          "source": "MLIT nationwide person-trip survey (zenkoku toshi kotsu tokusei chosa) H27 (FY2015), cross-tab a006_H27, gross rate, all modes",
+          "year": "FY2015 (H27); taken over the 2021 edition, which was surveyed under COVID-19 (her 12-09)",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.23706333872904808,
+          "model": 0.21116337538077898,
+          "source": "MLIT nationwide person-trip survey (zenkoku toshi kotsu tokusei chosa) H27 (FY2015), cross-tab a006_H27, gross rate, all modes",
+          "year": "FY2015 (H27); taken over the 2021 edition, which was surveyed under COVID-19 (her 12-09)",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 0.6049646933789761,
+          "model": 1.0203972523931926,
+          "source": "Census table 4, employed people by municipality, home workplaces excluded",
+          "year": 2020,
+          "lower_bound": false
+        }
+      },
+      "ranges": {},
+      "off": [
+        "between"
+      ]
+    },
+    {
+      "country": "NL",
+      "name": "Netherlands",
+      "state": "live",
+      "label": "",
+      "reach": 16,
+      "chosen": true,
+      "measured": "2026-12-15T08:04:26+00:00",
+      "packs": {
+        "ams": [
+          951394,
+          1797320395774252700
+        ],
+        "ane": [
+          1216161,
+          1797320488960730100
+        ],
+        "flv": [
+          817963,
+          1797320493922275700
+        ],
+        "kop": [
+          669323,
+          1797320354448747500
+        ],
+        "noe": [
+          879959,
+          1797320357051519200
+        ],
+        "nox": [
+          862290,
+          1797320358262924500
+        ],
+        "nrf": [
+          1192272,
+          1797320495122557300
+        ],
+        "nro": [
+          1642064,
+          1797320487293941000
+        ],
+        "ove": [
+          809089,
+          1797320361941265200
+        ],
+        "rot": [
+          1818631,
+          1797320356162238900
+        ],
+        "twe": [
+          658769,
+          1797320355765358500
+        ],
+        "utr": [
+          1044353,
+          1797320353419034100
+        ],
+        "vew": [
+          850626,
+          1797320491408771500
+        ],
+        "wed": [
+          1283353,
+          1797320490281943400
+        ],
+        "zui": [
+          690275,
+          1797320374426835900
+        ],
+        "zul": [
+          1041142,
+          1797320492885027200
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 2.5483999999999996,
+          "model": 2.7070355047866452,
+          "source": "Netherlands ODiN 2019 (Onderweg in Nederland), CBS StatLine 84708NED, trips by distance class, all modes",
+          "year": "2019 (the last edition before 2020, the register's pre-COVID rule)",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.259613875372783,
+          "model": 0.2173259314510809,
+          "source": "Netherlands ODiN 2019 (Onderweg in Nederland), CBS StatLine 84708NED, trips by distance class, all modes",
+          "year": "2019 (the last edition before 2020, the register's pre-COVID rule)",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 9.407973774474527,
+          "model": 9.275022982798887,
+          "source": "CBS StatLine 85481NED, December employee jobs by COROP (provisional)",
+          "year": 2024,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 71378.4856331012,
+        "gdp_year": "2025",
+        "dense": 0.5934831520605419,
+        "cars": 493.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": 2.5483999999999996,
+          "model": 2.7070355047866452,
+          "source": "Netherlands ODiN 2019 (Onderweg in Nederland), CBS StatLine 84708NED, trips by distance class, all modes",
+          "year": "2019 (the last edition before 2020, the register's pre-COVID rule)",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.259613875372783,
+          "model": 0.2173259314510809,
+          "source": "Netherlands ODiN 2019 (Onderweg in Nederland), CBS StatLine 84708NED, trips by distance class, all modes",
+          "year": "2019 (the last edition before 2020, the register's pre-COVID rule)",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 9.407973774474527,
+          "model": 9.275022982798887,
+          "source": "CBS StatLine 85481NED, December employee jobs by COROP (provisional)",
+          "year": 2024,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {},
+      "off": []
+    },
+    {
+      "country": "GB",
+      "name": "England",
+      "state": "live",
+      "label": "",
+      "reach": 12,
+      "chosen": true,
+      "measured": "2026-12-15T08:04:38+00:00",
+      "packs": {
+        "bef": [
+          222507,
+          1797286246288073900
+        ],
+        "bek": [
+          433008,
+          1797286069428405600
+        ],
+        "bir": [
+          804687,
+          1797286021807956700
+        ],
+        "bop": [
+          751174,
+          1797320506017524300
+        ],
+        "bry": [
+          610276,
+          1797286308409331600
+        ],
+        "cah": [
+          956027,
+          1797286031547686100
+        ],
+        "cea": [
+          401397,
+          1797286239687122600
+        ],
+        "ceh": [
+          818409,
+          1797286075379685500
+        ],
+        "chy": [
+          386557,
+          1797286071836969100
+        ],
+        "cnw": [
+          956356,
+          1797286068415644300
+        ],
+        "cum": [
+          1132984,
+          1797286071015011300
+        ],
+        "dev": [
+          1520612,
+          1797320376550415700
+        ],
+        "ead": [
+          929079,
+          1797286226009971900
+        ],
+        "eae": [
+          657136,
+          1797320504173394400
+        ],
+        "eak": [
+          422983,
+          1797320506903658400
+        ],
+        "eal": [
+          282864,
+          1797286072676910600
+        ],
+        "eat": [
+          1075717,
+          1797320379750777500
+        ],
+        "ese": [
+          536831,
+          1797320336430512600
+        ],
+        "ess": [
+          312790,
+          1797320400933586000
+        ],
+        "glo": [
+          813626,
+          1797286039757251600
+        ],
+        "hak": [
+          386494,
+          1797286034483039600
+        ],
+        "iso": [
+          190701,
+          1797320337431637600
+        ],
+        "lee": [
+          1352722,
+          1797286017883318100
+        ],
+        "lei": [
+          882448,
+          1797286043582268300
+        ],
+        "lic": [
+          1302441,
+          1797286042391414700
+        ],
+        "liv": [
+          608414,
+          1797286015029915600
+        ],
+        "lon": [
+          5334080,
+          1797320336640679900
+        ],
+        "man": [
+          1087448,
+          1797286013859089400
+        ],
+        "mda": [
+          664958,
+          1797286235812128000
+        ],
+        "mit": [
+          213340,
+          1797286073488744700
+        ],
+        "mkx": [
+          411132,
+          1797320507872308500
+        ],
+        "new": [
+          1504074,
+          1797286024175721400
+        ],
+        "nom": [
+          378696,
+          1797286040744789500
+        ],
+        "nor": [
+          1614029,
+          1797286033595145400
+        ],
+        "not": [
+          1447923,
+          1797286019590880400
+        ],
+        "nrw": [
+          1302971,
+          1797286230886467700
+        ],
+        "oxf": [
+          821273,
+          1797286050784240100
+        ],
+        "por": [
+          1017066,
+          1797320342837466800
+        ],
+        "she": [
+          592889,
+          1797286020543051800
+        ],
+        "shr": [
+          906996,
+          1797286029625459800
+        ],
+        "smr": [
+          897664,
+          1797320497551117700
+        ],
+        "sta": [
+          1047677,
+          1797286026512964700
+        ],
+        "was": [
+          813309,
+          1797286224374718200
+        ],
+        "weh": [
+          753931,
+          1797286236982681100
+        ],
+        "wew": [
+          431658,
+          1797320505022065300
+        ],
+        "wil": [
+          920656,
+          1797320381261398700
+        ],
+        "woc": [
+          1154648,
+          1797286028373317300
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 2.6098000000000003,
+          "model": 2.790494623556468,
+          "source": "England National Travel Survey 2019, table NTS0308a (trips by trip length and main mode), all modes",
+          "year": "2019 (NTS0308 as updated 10 September 2026)",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.22315886274810323,
+          "model": 0.2008300778262921,
+          "source": "England National Travel Survey 2019, table NTS0308a (trips by trip length and main mode), all modes",
+          "year": "2019 (NTS0308 as updated 10 September 2026)",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 5.183291948582468,
+          "model": 5.490151655769177,
+          "source": "Census WU01EW, MSOA of residence to workplace in England and Wales",
+          "year": 2011,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 53993.1172607885,
+        "gdp_year": "2025",
+        "dense": 0.6949730981249226,
+        "cars": 474.0,
+        "cars_year": 2018
+      },
+      "accepted": {
+        "trips": {
+          "real": 2.6098000000000003,
+          "model": 2.790494623556468,
+          "source": "England National Travel Survey 2019, table NTS0308a (trips by trip length and main mode), all modes",
+          "year": "2019 (NTS0308 as updated 10 September 2026)",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.22315886274810323,
+          "model": 0.2008300778262921,
+          "source": "England National Travel Survey 2019, table NTS0308a (trips by trip length and main mode), all modes",
+          "year": "2019 (NTS0308 as updated 10 September 2026)",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 5.183291948582468,
+          "model": 5.490151655769177,
+          "source": "Census WU01EW, MSOA of residence to workplace in England and Wales",
+          "year": 2011,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {},
+      "off": []
+    },
+    {
+      "country": "DE",
+      "name": "Germany",
+      "state": "live",
+      "label": "",
+      "reach": 12,
+      "chosen": true,
+      "measured": "2026-12-15T08:05:12+00:00",
+      "packs": {
+        "asb": [
+          1049928,
+          1797320474289061600
+        ],
+        "aui": [
+          1602259,
+          1797320425101777900
+        ],
+        "auu": [
+          645849,
+          1797320471677254200
+        ],
+        "bdz": [
+          1722093,
+          1797320437154516500
+        ],
+        "ber": [
+          3242973,
+          1797286012077626500
+        ],
+        "bic": [
+          750334,
+          1797320454072931000
+        ],
+        "bif": [
+          1210550,
+          1797320421782191100
+        ],
+        "bkn": [
+          569037,
+          1797320434265139600
+        ],
+        "bmb": [
+          1633504,
+          1797286222485956700
+        ],
+        "bmx": [
+          1293861,
+          1797320423360083300
+        ],
+        "bun": [
+          1218589,
+          1797286171658403100
+        ],
+        "but": [
+          1450411,
+          1797286154826724800
+        ],
+        "clp": [
+          1017063,
+          1797320433242621600
+        ],
+        "col": [
+          1654080,
+          1797320350086581000
+        ],
+        "dad": [
+          921035,
+          1797320467264378200
+        ],
+        "dor": [
+          2701266,
+          1797320345893705000
+        ],
+        "drd": [
+          1560552,
+          1797286143256622400
+        ],
+        "dus": [
+          725694,
+          1797320534380324100
+        ],
+        "ems": [
+          1038045,
+          1797320360182400100
+        ],
+        "ere": [
+          1165587,
+          1797286149191967300
+        ],
+        "eru": [
+          1829097,
+          1797286207212806900
+        ],
+        "fra": [
+          1865315,
+          1797320348416278100
+        ],
+        "frr": [
+          1117670,
+          1797320451434737300
+        ],
+        "fud": [
+          1460275,
+          1797320469048431900
+        ],
+        "gex": [
+          1390218,
+          1797286209550196000
+        ],
+        "gix": [
+          1051455,
+          1797320465942850300
+        ],
+        "gtt": [
+          673369,
+          1797286186698787100
+        ],
+        "guh": [
+          1245218,
+          1797320426691342700
+        ],
+        "ham": [
+          1740912,
+          1797320363084663000
+        ],
+        "han": [
+          717448,
+          1797320364472603800
+        ],
+        "heo": [
+          1481643,
+          1797320459013897400
+        ],
+        "hid": [
+          978972,
+          1797320429916468500
+        ],
+        "hle": [
+          1493489,
+          1797286147402884800
+        ],
+        "hrz": [
+          983540,
+          1797286163614215100
+        ],
+        "ing": [
+          745113,
+          1797320370128706100
+        ],
+        "kle": [
+          541226,
+          1797320383201317200
+        ],
+        "klh": [
+          597235,
+          1797320461362394500
+        ],
+        "kss": [
+          625597,
+          1797286131982996800
+        ],
+        "lig": [
+          1054775,
+          1797286144868386700
+        ],
+        "lne": [
+          1417046,
+          1797320431813455600
+        ],
+        "luk": [
+          542676,
+          1797320417812621600
+        ],
+        "lut": [
+          1585011,
+          1797320441538147000
+        ],
+        "mah": [
+          1127293,
+          1797320409395308500
+        ],
+        "mcn": [
+          2077692,
+          1797320414325541000
+        ],
+        "mde": [
+          2214250,
+          1797320439573789400
+        ],
+        "mun": [
+          1247156,
+          1797320531363670500
+        ],
+        "myn": [
+          921315,
+          1797320438600475600
+        ],
+        "nex": [
+          941224,
+          1797320472936449100
+        ],
+        "nur": [
+          901159,
+          1797320394647873700
+        ],
+        "oba": [
+          1158649,
+          1797320470652198100
+        ],
+        "obr": [
+          460755,
+          1797320363570546000
+        ],
+        "oru": [
+          1434448,
+          1797320450005622200
+        ],
+        "osk": [
+          801652,
+          1797320434090737600
+        ],
+        "pab": [
+          688168,
+          1797320384674274800
+        ],
+        "pss": [
+          2257540,
+          1797320445983519500
+        ],
+        "reb": [
+          2558456,
+          1797320436447068100
+        ],
+        "rge": [
+          2362834,
+          1797320443061229100
+        ],
+        "rse": [
+          1580408,
+          1797320529907420100
+        ],
+        "rst": [
+          1027645,
+          1797320460394798700
+        ],
+        "rut": [
+          985876,
+          1797320452881759700
+        ],
+        "rve": [
+          741301,
+          1797320455439411000
+        ],
+        "sbr": [
+          834144,
+          1797320462615727200
+        ],
+        "sdx": [
+          1722331,
+          1797320428588885600
+        ],
+        "ssx": [
+          1473692,
+          1797320457203308300
+        ],
+        "stc": [
+          1162894,
+          1797320447770271000
+        ],
+        "stn": [
+          1575263,
+          1797320420328279600
+        ],
+        "stu": [
+          1266470,
+          1797320373896320100
+        ],
+        "trb": [
+          1073650,
+          1797320378020550500
+        ],
+        "vix": [
+          455305,
+          1797320382197213800
+        ],
+        "vop": [
+          1387948,
+          1797320416121187400
+        ],
+        "wei": [
+          953615,
+          1797320372149092900
+        ],
+        "wer": [
+          797164,
+          1797320439846665600
+        ],
+        "wur": [
+          1361849,
+          1797320464475619700
+        ],
+        "zwi": [
+          726687,
+          1797286021199854200
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 3.134,
+          "model": 2.818070407795594,
+          "source": "Germany MiD 2017 (Mobilitaet in Deutschland), table volume, Tabelle A W1 rows Wegelaenge, all legs, all modes",
+          "year": "2017 edition, fieldwork 2016-2017",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.2185386088066369,
+          "model": 0.21618556698771693,
+          "source": "Germany MiD 2017 (Mobilitaet in Deutschland), table volume, Tabelle A W1 rows Wegelaenge, all legs, all modes",
+          "year": "2017 edition, fieldwork 2016-2017",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 6.681882538974465,
+          "model": 6.567915348855324,
+          "source": "BA Pendlerverflechtungen nach Kreisen, employees subject to social insurance, 30 June",
+          "year": 2023,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 62823.7736648822,
+        "gdp_year": "2025",
+        "dense": 0.44842840140799123,
+        "cars": 574.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": 3.134,
+          "model": 2.818070407795594,
+          "source": "Germany MiD 2017 (Mobilitaet in Deutschland), table volume, Tabelle A W1 rows Wegelaenge, all legs, all modes",
+          "year": "2017 edition, fieldwork 2016-2017",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.2185386088066369,
+          "model": 0.21618556698771693,
+          "source": "Germany MiD 2017 (Mobilitaet in Deutschland), table volume, Tabelle A W1 rows Wegelaenge, all legs, all modes",
+          "year": "2017 edition, fieldwork 2016-2017",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 6.681882538974465,
+          "model": 6.567915348855324,
+          "source": "BA Pendlerverflechtungen nach Kreisen, employees subject to social insurance, 30 June",
+          "year": 2023,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {},
+      "off": []
+    },
+    {
+      "country": "FR",
+      "name": "France",
+      "state": "live",
+      "label": "",
+      "reach": 16,
+      "chosen": true,
+      "measured": "2026-12-15T08:06:03+00:00",
+      "packs": {
+        "ain": [
+          1615056,
+          1797320381896314100
+        ],
+        "ais": [
+          1379640,
+          1797320341055872400
+        ],
+        "bor": [
+          2291714,
+          1797320407996806300
+        ],
+        "bsr": [
+          1129703,
+          1797320401346658200
+        ],
+        "ces": [
+          877937,
+          1797320515797737000
+        ],
+        "cex": [
+          2495379,
+          1797320441093513100
+        ],
+        "clv": [
+          3821878,
+          1797320433286393200
+        ],
+        "coe": [
+          1740368,
+          1797320398993657500
+        ],
+        "crm": [
+          2654587,
+          1797320483516950600
+        ],
+        "cte": [
+          1242576,
+          1797320345545527200
+        ],
+        "dbs": [
+          2838074,
+          1797320464322838300
+        ],
+        "doe": [
+          2958137,
+          1797320480865800600
+        ],
+        "drx": [
+          2311596,
+          1797320452160615800
+        ],
+        "eur": [
+          1521243,
+          1797320386639719100
+        ],
+        "fin": [
+          1845556,
+          1797320395249859000
+        ],
+        "gar": [
+          1422235,
+          1797320390860532100
+        ],
+        "hat": [
+          918029,
+          1797320402883656300
+        ],
+        "hea": [
+          1310354,
+          1797320388882451300
+        ],
+        "htc": [
+          1098360,
+          1797320495624481800
+        ],
+        "hte": [
+          2199203,
+          1797320491059363800
+        ],
+        "hup": [
+          1778431,
+          1797320474552515300
+        ],
+        "huv": [
+          2138487,
+          1797320449592354100
+        ],
+        "ill": [
+          2026077,
+          1797320393012144500
+        ],
+        "int": [
+          3728105,
+          1797320437966977500
+        ],
+        "ise": [
+          1995781,
+          1797320377687181100
+        ],
+        "lil": [
+          2011070,
+          1797320400353819900
+        ],
+        "loe": [
+          1503973,
+          1797320343262173100
+        ],
+        "loi": [
+          2077339,
+          1797320367229579000
+        ],
+        "lor": [
+          1303778,
+          1797320379623744500
+        ],
+        "loz": [
+          619601,
+          1797320517574493400
+        ],
+        "lyo": [
+          1328359,
+          1797320386053879700
+        ],
+        "maf": [
+          3370423,
+          1797320457441562400
+        ],
+        "mar": [
+          1534005,
+          1797320402383497300
+        ],
+        "mie": [
+          1874656,
+          1797320369565110200
+        ],
+        "mob": [
+          1871309,
+          1797320397193280900
+        ],
+        "mol": [
+          1504905,
+          1797320334213292600
+        ],
+        "mrt": [
+          2821440,
+          1797320460966653600
+        ],
+        "nic": [
+          797502,
+          1797320486707822200
+        ],
+        "ois": [
+          1360961,
+          1797320337046222100
+        ],
+        "par": [
+          4040690,
+          1797320341491794500
+        ],
+        "pas": [
+          1809136,
+          1797320374504614400
+        ],
+        "pum": [
+          4169569,
+          1797320446539738700
+        ],
+        "pyi": [
+          2241453,
+          1797320471848294600
+        ],
+        "pys": [
+          2860276,
+          1797320477496364300
+        ],
+        "sbk": [
+          2588663,
+          1797320488685272600
+        ],
+        "sei": [
+          1664586,
+          1797320384403272000
+        ],
+        "soe": [
+          1754448,
+          1797320348290455200
+        ],
+        "som": [
+          1242178,
+          1797320338731744400
+        ],
+        "tan": [
+          4199916,
+          1797320468984646600
+        ],
+        "tou": [
+          1709114,
+          1797320377738949500
+        ],
+        "vau": [
+          946398,
+          1797320404486919300
+        ],
+        "ved": [
+          1783552,
+          1797320371718309400
+        ],
+        "vee": [
+          2412948,
+          1797320486305315100
+        ],
+        "vxx": [
+          2668417,
+          1797320392020816800
+        ],
+        "yne": [
+          2149892,
+          1797320493758106600
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 2.6294,
+          "model": 2.709039101771536,
+          "source": "France EMP 2019, local and long-distance trips by distance class (SDES, 'Les pratiques de mobilite des Francais varient selon la densite des territoires', 29 August 2024, figure 1 and complementary table 1)",
+          "year": "2018-2019, labelled 2019",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.2808245227047996,
+          "model": 0.21048181356988097,
+          "source": "France EMP 2019, local and long-distance trips by distance class (SDES, 'Les pratiques de mobilite des Francais varient selon la densite des territoires', 29 August 2024, figure 1 and complementary table 1)",
+          "year": "2018-2019, labelled 2019",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 2.8620277472069624,
+          "model": 3.8090413387406037,
+          "source": "INSEE MOBPRO, employed people by commune of usual workplace",
+          "year": 2022,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 55124.5392564395,
+        "gdp_year": "2025",
+        "dense": 0.40810565039102703,
+        "cars": 569.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": 2.6294,
+          "model": 2.709039101771536,
+          "source": "France EMP 2019, local and long-distance trips by distance class (SDES, 'Les pratiques de mobilite des Francais varient selon la densite des territoires', 29 August 2024, figure 1 and complementary table 1)",
+          "year": "2018-2019, labelled 2019",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.2808245227047996,
+          "model": 0.21048181356988097,
+          "source": "France EMP 2019, local and long-distance trips by distance class (SDES, 'Les pratiques de mobilite des Francais varient selon la densite des territoires', 29 August 2024, figure 1 and complementary table 1)",
+          "year": "2018-2019, labelled 2019",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 2.8620277472069624,
+          "model": 3.8090413387406037,
+          "source": "INSEE MOBPRO, employed people by commune of usual workplace",
+          "year": 2022,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {},
+      "off": []
+    },
+    {
+      "country": "IT",
+      "name": "Italy",
+      "state": "live",
+      "label": "",
+      "reach": 9,
+      "chosen": true,
+      "measured": "2026-12-15T08:06:26+00:00",
+      "packs": {
+        "aez": [
+          1859183,
+          1797320465270575600
+        ],
+        "agg": [
+          939069,
+          1797286201740536200
+        ],
+        "alx": [
+          1211568,
+          1797320469628857800
+        ],
+        "ano": [
+          1032919,
+          1797286178124855400
+        ],
+        "avl": [
+          1097970,
+          1797286186214852500
+        ],
+        "bai": [
+          709991,
+          1797286045302981500
+        ],
+        "bbp": [
+          1672478,
+          1797320452553466300
+        ],
+        "bea": [
+          879043,
+          1797320353979061800
+        ],
+        "bnt": [
+          1604226,
+          1797286176042447800
+        ],
+        "boz": [
+          891063,
+          1797320364434642100
+        ],
+        "bre": [
+          1166125,
+          1797320349384145500
+        ],
+        "caw": [
+          1027751,
+          1797286194506480900
+        ],
+        "cbc": [
+          1190025,
+          1797286189691848200
+        ],
+        "cgr": [
+          1134589,
+          1797286200049018600
+        ],
+        "cmx": [
+          786542,
+          1797320463080007100
+        ],
+        "cos": [
+          918702,
+          1797286050313967200
+        ],
+        "cun": [
+          1143845,
+          1797320353419034100
+        ],
+        "fog": [
+          865443,
+          1797286052534658400
+        ],
+        "frn": [
+          1199695,
+          1797320448560967300
+        ],
+        "gno": [
+          1174479,
+          1797320450482698400
+        ],
+        "lec": [
+          636432,
+          1797286048585061300
+        ],
+        "ltn": [
+          1349577,
+          1797286165031518800
+        ],
+        "lxx": [
+          697998,
+          1797320470747391500
+        ],
+        "mav": [
+          722658,
+          1797320354798823800
+        ],
+        "mct": [
+          1036984,
+          1797286187779480900
+        ],
+        "mes": [
+          588612,
+          1797286055704077300
+        ],
+        "mil": [
+          2043180,
+          1797320493251070500
+        ],
+        "mod": [
+          823740,
+          1797286061198639900
+        ],
+        "nap": [
+          1307488,
+          1797286041702550300
+        ],
+        "nvr": [
+          1041557,
+          1797320468071140400
+        ],
+        "pae": [
+          742430,
+          1797286054404835700
+        ],
+        "pav": [
+          836457,
+          1797320351023036800
+        ],
+        "pdo": [
+          1579341,
+          1797320456391978800
+        ],
+        "pgi": [
+          2129180,
+          1797286153419646900
+        ],
+        "pma": [
+          1795010,
+          1797320461713305100
+        ],
+        "psc": [
+          1693473,
+          1797286170039296700
+        ],
+        "psx": [
+          903371,
+          1797320466504833300
+        ],
+        "reg": [
+          702609,
+          1797286062378159700
+        ],
+        "rgg": [
+          1425554,
+          1797286167315113500
+        ],
+        "rom": [
+          1586166,
+          1797286039972185100
+        ],
+        "rvn": [
+          1280366,
+          1797320459553466700
+        ],
+        "scu": [
+          771081,
+          1797286203481263600
+        ],
+        "sle": [
+          958743,
+          1797286047450605900
+        ],
+        "son": [
+          301127,
+          1797320355833206100
+        ],
+        "ssi": [
+          2099017,
+          1797320473621198400
+        ],
+        "tno": [
+          900377,
+          1797286173388353600
+        ],
+        "tra": [
+          463551,
+          1797286056900626300
+        ],
+        "trn": [
+          788718,
+          1797320362637302300
+        ],
+        "trv": [
+          1462715,
+          1797320458094601200
+        ],
+        "tur": [
+          1382595,
+          1797320352488736200
+        ],
+        "udn": [
+          1495465,
+          1797320454796419700
+        ],
+        "vao": [
+          302994,
+          1797320358028140000
+        ],
+        "veb": [
+          323334,
+          1797320356890281000
+        ],
+        "ven": [
+          956221,
+          1797320495026923900
+        ],
+        "ver": [
+          933887,
+          1797320359253564900
+        ],
+        "vic": [
+          898839,
+          1797320360530636300
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 1.933,
+          "model": 2.426712159856219,
+          "source": "Italy ISFORT Audimob 2019 (17th report on Italians' mobility, 2020), trips by length class, all modes",
+          "year": "2019",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.2322814278323849,
+          "model": 0.19592840035234538,
+          "source": "Italy ISFORT Audimob 2019 (17th report on Italians' mobility, 2020), trips by length class, all modes",
+          "year": "2019",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 1.9177293203963832,
+          "model": 3.7104722795167273,
+          "source": "ISTAT Matrice del pendolarismo, daily work trips between communes (L)",
+          "year": 2011,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 53606.0789571011,
+        "gdp_year": "2025",
+        "dense": 0.49318481860272406,
+        "cars": 663.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": 1.933,
+          "model": 2.426712159856219,
+          "source": "Italy ISFORT Audimob 2019 (17th report on Italians' mobility, 2020), trips by length class, all modes",
+          "year": "2019",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.2322814278323849,
+          "model": 0.19592840035234538,
+          "source": "Italy ISFORT Audimob 2019 (17th report on Italians' mobility, 2020), trips by length class, all modes",
+          "year": "2019",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 1.9177293203963832,
+          "model": 3.7104722795167273,
+          "source": "ISTAT Matrice del pendolarismo, daily work trips between communes (L)",
+          "year": 2011,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {},
+      "off": [
+        "between"
+      ]
+    },
+    {
+      "country": "NL",
+      "name": "Netherlands",
+      "state": "candidate",
+      "held": false,
+      "label": "no cut",
+      "reach": 16,
+      "chosen": true,
+      "measured": "2026-12-13T02:11:59+00:00",
+      "packs": {},
+      "live": {
+        "trips": {
+          "real": 2.5483999999999996,
+          "model": 2.83790254186077,
+          "source": "Netherlands ODiN 2019 (Onderweg in Nederland), CBS StatLine 84708NED, trips by distance class, all modes",
+          "year": "2019 (the last edition before 2020, the register's pre-COVID rule)",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.259613875372783,
+          "model": 0.2271546098870545,
+          "source": "Netherlands ODiN 2019 (Onderweg in Nederland), CBS StatLine 84708NED, trips by distance class, all modes",
+          "year": "2019 (the last edition before 2020, the register's pre-COVID rule)",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 11.065600769788906,
+          "model": 10.903113433097465,
+          "source": "CBS StatLine 85481NED, December employee jobs by COROP (provisional)",
+          "year": 2024,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 71378.4856331012,
+        "gdp_year": "2025",
+        "dense": 0.5934831520605419,
+        "cars": 493.0,
+        "cars_year": 2019
+      },
+      "ranges": {},
+      "off": []
+    },
+    {
+      "country": "GB",
+      "name": "England",
+      "state": "candidate",
+      "held": false,
+      "label": "no cut",
+      "reach": 12,
+      "chosen": true,
+      "measured": "2026-12-13T02:12:16+00:00",
+      "packs": {
+        "bef": [
+          246231,
+          1797093295319310700
+        ],
+        "bek": [
+          479607,
+          1797093293792148500
+        ],
+        "bir": [
+          863958,
+          1797093291972545600
+        ],
+        "bop": [
+          805373,
+          1797093294978326000
+        ],
+        "bry": [
+          690333,
+          1797093294193895900
+        ],
+        "cah": [
+          1039631,
+          1797093292666869200
+        ],
+        "cea": [
+          448497,
+          1797093295232715400
+        ],
+        "ceh": [
+          901428,
+          1797093294041213100
+        ],
+        "chy": [
+          431283,
+          1797093293884135800
+        ],
+        "cnw": [
+          1001513,
+          1797093293746661000
+        ],
+        "cum": [
+          1182152,
+          1797093293845012500
+        ],
+        "dev": [
+          1601811,
+          1797093292277208300
+        ],
+        "ead": [
+          986841,
+          1797093294628659800
+        ],
+        "eae": [
+          712408,
+          1797093294883801400
+        ],
+        "eak": [
+          451085,
+          1797093295130844100
+        ],
+        "eal": [
+          315425,
+          1797093293914771200
+        ],
+        "eat": [
+          1158265,
+          1797093292905022900
+        ],
+        "ese": [
+          588013,
+          1797093293695055300
+        ],
+        "ess": [
+          345113,
+          1797093293646865400
+        ],
+        "glo": [
+          886029,
+          1797093293055014200
+        ],
+        "hak": [
+          415184,
+          1797093292817939000
+        ],
+        "iso": [
+          206201,
+          1797093293957902900
+        ],
+        "lee": [
+          1447171,
+          1797093291664094900
+        ],
+        "lei": [
+          966481,
+          1797093293273560100
+        ],
+        "lic": [
+          1387978,
+          1797093293194244800
+        ],
+        "liv": [
+          655549,
+          1797093291460111100
+        ],
+        "lon": [
+          5650648,
+          1797093291311240200
+        ],
+        "man": [
+          1170847,
+          1797093291400567100
+        ],
+        "mda": [
+          718416,
+          1797093295032072100
+        ],
+        "mit": [
+          237009,
+          1797093293936522500
+        ],
+        "mkx": [
+          453720,
+          1797093295183399400
+        ],
+        "new": [
+          1562309,
+          1797093292047032300
+        ],
+        "nom": [
+          421665,
+          1797093293095912100
+        ],
+        "nor": [
+          1730719,
+          1797093292779414300
+        ],
+        "not": [
+          1557552,
+          1797093291849846100
+        ],
+        "nrw": [
+          1382999,
+          1797093294818301100
+        ],
+        "oxf": [
+          903925,
+          1797093293388311000
+        ],
+        "por": [
+          1086905,
+          1797093291558818600
+        ],
+        "she": [
+          640854,
+          1797093291905271200
+        ],
+        "shr": [
+          986144,
+          1797093292583661800
+        ],
+        "smr": [
+          974698,
+          1797093294258050000
+        ],
+        "sta": [
+          1151651,
+          1797093292386249900
+        ],
+        "was": [
+          895717,
+          1797093294568514600
+        ],
+        "weh": [
+          831043,
+          1797093295099002600
+        ],
+        "wew": [
+          471811,
+          1797093294928127200
+        ],
+        "wil": [
+          1004195,
+          1797093292982266700
+        ],
+        "woc": [
+          1254881,
+          1797093292495547000
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 2.6098000000000003,
+          "model": 2.825740328322605,
+          "source": "England National Travel Survey 2019, table NTS0308a (trips by trip length and main mode), all modes",
+          "year": "2019 (NTS0308 as updated 10 September 2026)",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.22315886274810323,
+          "model": 0.2018908381484734,
+          "source": "England National Travel Survey 2019, table NTS0308a (trips by trip length and main mode), all modes",
+          "year": "2019 (NTS0308 as updated 10 September 2026)",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 5.183519075619189,
+          "model": 6.185318223336841,
+          "source": "Census WU01EW, MSOA of residence to workplace in England and Wales",
+          "year": 2011,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 53993.1172607885,
+        "gdp_year": "2025",
+        "dense": 0.6949813497489807,
+        "cars": 474.0,
+        "cars_year": 2018
+      },
+      "ranges": {},
+      "off": []
+    },
+    {
+      "country": "FR",
+      "name": "France",
+      "state": "candidate",
+      "held": false,
+      "label": "no cut",
+      "reach": 16,
+      "chosen": true,
+      "measured": "2026-12-13T02:13:14+00:00",
+      "packs": {
+        "ain": [
+          1731375,
+          1797093062029189300
+        ],
+        "ais": [
+          1473889,
+          1797093063871101500
+        ],
+        "bor": [
+          2391619,
+          1797093061089790700
+        ],
+        "bsr": [
+          1195749,
+          1797093063228797100
+        ],
+        "ces": [
+          917841,
+          1797093068231603100
+        ],
+        "cex": [
+          2599855,
+          1797093065171543800
+        ],
+        "clv": [
+          4017762,
+          1797093064695832600
+        ],
+        "coe": [
+          1837768,
+          1797093063151541700
+        ],
+        "crm": [
+          2789382,
+          1797093067493698100
+        ],
+        "cte": [
+          1298710,
+          1797093064061288600
+        ],
+        "dbs": [
+          2987107,
+          1797093066412760000
+        ],
+        "doe": [
+          3113100,
+          1797093067319609600
+        ],
+        "drx": [
+          2445707,
+          1797093065821567500
+        ],
+        "eur": [
+          1641857,
+          1797093062393469700
+        ],
+        "fin": [
+          1932317,
+          1797093062900665100
+        ],
+        "gar": [
+          1517724,
+          1797093062637387900
+        ],
+        "hat": [
+          984022,
+          1797093063299350700
+        ],
+        "hea": [
+          1379668,
+          1797093062518432800
+        ],
+        "htc": [
+          1128700,
+          1797093068136668900
+        ],
+        "hte": [
+          2300409,
+          1797093067967067000
+        ],
+        "hup": [
+          1869312,
+          1797093066945219900
+        ],
+        "huv": [
+          2265754,
+          1797093065650031100
+        ],
+        "ill": [
+          2155568,
+          1797093062781624100
+        ],
+        "int": [
+          3936363,
+          1797093065033426200
+        ],
+        "ise": [
+          2138721,
+          1797093061797179900
+        ],
+        "lil": [
+          2142275,
+          1797093060765820600
+        ],
+        "loe": [
+          1579161,
+          1797093063961475200
+        ],
+        "loi": [
+          2206686,
+          1797093061232820500
+        ],
+        "lor": [
+          1398527,
+          1797093061904269300
+        ],
+        "loz": [
+          646257,
+          1797093068269065500
+        ],
+        "lyo": [
+          1416204,
+          1797093060621562800
+        ],
+        "maf": [
+          3509088,
+          1797093066038537500
+        ],
+        "mar": [
+          1621475,
+          1797093060967256500
+        ],
+        "mie": [
+          1991048,
+          1797093061348096000
+        ],
+        "mob": [
+          1976678,
+          1797093063033771400
+        ],
+        "mol": [
+          1611176,
+          1797093063542888200
+        ],
+        "mrt": [
+          2959528,
+          1797093066219125300
+        ],
+        "nic": [
+          828404,
+          1797093068181204600
+        ],
+        "ois": [
+          1479642,
+          1797093063666159500
+        ],
+        "par": [
+          4259138,
+          1797093060406305200
+        ],
+        "pas": [
+          1932579,
+          1797093061636910300
+        ],
+        "pum": [
+          4356202,
+          1797093065428229300
+        ],
+        "pyi": [
+          2342980,
+          1797093066818725200
+        ],
+        "pys": [
+          2980121,
+          1797093067117476200
+        ],
+        "sbk": [
+          2737353,
+          1797093067832361600
+        ],
+        "sei": [
+          1769150,
+          1797093062172531900
+        ],
+        "soe": [
+          1853104,
+          1797093064272111700
+        ],
+        "som": [
+          1337079,
+          1797093063767006400
+        ],
+        "tan": [
+          4407801,
+          1797093066681356300
+        ],
+        "tou": [
+          1804398,
+          1797093060522578800
+        ],
+        "vau": [
+          1019105,
+          1797093063416394800
+        ],
+        "ved": [
+          1896384,
+          1797093061486172200
+        ],
+        "vee": [
+          2538176,
+          1797093067651508500
+        ],
+        "vxx": [
+          2789809,
+          1797093064445624900
+        ],
+        "yne": [
+          2248952,
+          1797093068083807600
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 2.6294,
+          "model": 2.757506433984378,
+          "source": "France EMP 2019, local and long-distance trips by distance class (SDES, 'Les pratiques de mobilite des Francais varient selon la densite des territoires', 29 August 2024, figure 1 and complementary table 1)",
+          "year": "2018-2019, labelled 2019",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.2808245227047996,
+          "model": 0.21417094857758287,
+          "source": "France EMP 2019, local and long-distance trips by distance class (SDES, 'Les pratiques de mobilite des Francais varient selon la densite des territoires', 29 August 2024, figure 1 and complementary table 1)",
+          "year": "2018-2019, labelled 2019",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 3.0715777628774656,
+          "model": 4.302591140456618,
+          "source": "INSEE MOBPRO, employed people by commune of usual workplace",
+          "year": 2022,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 55124.5392564395,
+        "gdp_year": "2025",
+        "dense": 0.40810565039102703,
+        "cars": 569.0,
+        "cars_year": 2019
+      },
+      "ranges": {},
+      "off": [
+        "between"
+      ]
+    },
+    {
+      "country": "IT",
+      "name": "Italy",
+      "state": "candidate",
+      "held": false,
+      "label": "no cut",
+      "reach": 9,
+      "chosen": true,
+      "measured": "2026-12-13T02:13:43+00:00",
+      "packs": {
+        "aez": [
+          1940662,
+          1797114375859855000
+        ],
+        "agg": [
+          975789,
+          1797114376557326900
+        ],
+        "alx": [
+          1283946,
+          1797114376282777300
+        ],
+        "ano": [
+          1089159,
+          1797114375764471100
+        ],
+        "avl": [
+          1178089,
+          1797114376093180500
+        ],
+        "bai": [
+          743544,
+          1797114373293955700
+        ],
+        "bbp": [
+          1768579,
+          1797114374343152300
+        ],
+        "bea": [
+          943144,
+          1797114372658880000
+        ],
+        "bnt": [
+          1672080,
+          1797114375678195900
+        ],
+        "boz": [
+          928350,
+          1797114374043567000
+        ],
+        "bre": [
+          1245871,
+          1797114373003444900
+        ],
+        "caw": [
+          1073294,
+          1797114376377310100
+        ],
+        "cbc": [
+          1249351,
+          1797114376208457700
+        ],
+        "cgr": [
+          1170123,
+          1797114376513702500
+        ],
+        "cmx": [
+          839322,
+          1797114375507431400
+        ],
+        "cos": [
+          957017,
+          1797114373444799900
+        ],
+        "cun": [
+          1206573,
+          1797114373131236700
+        ],
+        "fog": [
+          894346,
+          1797114373483410400
+        ],
+        "frn": [
+          1266283,
+          1797114374136393700
+        ],
+        "gno": [
+          1226999,
+          1797114374218183200
+        ],
+        "lec": [
+          661171,
+          1797114373390164000
+        ],
+        "ltn": [
+          1433501,
+          1797114375156014300
+        ],
+        "lxx": [
+          741371,
+          1797114376326929200
+        ],
+        "mav": [
+          785033,
+          1797114373195361400
+        ],
+        "mct": [
+          1093790,
+          1797114376150822400
+        ],
+        "mes": [
+          618347,
+          1797114373546559400
+        ],
+        "mil": [
+          2203257,
+          1797114372477187500
+        ],
+        "mod": [
+          885252,
+          1797114373866548000
+        ],
+        "nap": [
+          1380115,
+          1797114372868538800
+        ],
+        "nvr": [
+          1101518,
+          1797114375993375700
+        ],
+        "pae": [
+          772246,
+          1797114373514994400
+        ],
+        "pav": [
+          888996,
+          1797114373064551300
+        ],
+        "pdo": [
+          1674526,
+          1797114374682585800
+        ],
+        "pgi": [
+          2230725,
+          1797114374540585200
+        ],
+        "pma": [
+          1892972,
+          1797114375067674100
+        ],
+        "psc": [
+          1788730,
+          1797114375360878700
+        ],
+        "psx": [
+          949527,
+          1797114375916516300
+        ],
+        "reg": [
+          753307,
+          1797114373930238900
+        ],
+        "rgg": [
+          1482843,
+          1797114375234968900
+        ],
+        "rom": [
+          1669620,
+          1797114372771669300
+        ],
+        "rvn": [
+          1343117,
+          1797114374932086900
+        ],
+        "scu": [
+          803658,
+          1797114376593439400
+        ],
+        "sle": [
+          1015163,
+          1797114373351068900
+        ],
+        "son": [
+          318222,
+          1797114373219933600
+        ],
+        "ssi": [
+          2159754,
+          1797114376458542700
+        ],
+        "tno": [
+          945970,
+          1797114375578388000
+        ],
+        "tra": [
+          479455,
+          1797114373566595600
+        ],
+        "trn": [
+          829480,
+          1797114373986891700
+        ],
+        "trv": [
+          1549873,
+          1797114374831350600
+        ],
+        "tur": [
+          1453838,
+          1797114372576474400
+        ],
+        "udn": [
+          1560991,
+          1797114374431356200
+        ],
+        "vao": [
+          316677,
+          1797114373261387800
+        ],
+        "veb": [
+          340276,
+          1797114373246000200
+        ],
+        "ven": [
+          1025835,
+          1797114373792877200
+        ],
+        "ver": [
+          998073,
+          1797114373647833800
+        ],
+        "vic": [
+          966480,
+          1797114373728172000
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 1.933,
+          "model": 2.4437542130191856,
+          "source": "Italy ISFORT Audimob 2019 (17th report on Italians' mobility, 2020), trips by length class, all modes",
+          "year": "2019",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.2322814278323849,
+          "model": 0.19653430544293246,
+          "source": "Italy ISFORT Audimob 2019 (17th report on Italians' mobility, 2020), trips by length class, all modes",
+          "year": "2019",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 1.9177769032442362,
+          "model": 3.85470875742833,
+          "source": "ISTAT Matrice del pendolarismo, daily work trips between communes (L)",
+          "year": 2011,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 53606.0789571011,
+        "gdp_year": "2025",
+        "dense": 0.4937933446039367,
+        "cars": 663.0,
+        "cars_year": 2019
+      },
+      "ranges": {},
+      "off": [
+        "between"
+      ]
+    },
+    {
+      "country": "DE",
+      "name": "Germany",
+      "state": "candidate",
+      "held": false,
+      "label": "no cut",
+      "reach": 12,
+      "chosen": true,
+      "measured": "2026-12-13T02:14:27+00:00",
+      "packs": {
+        "asb": [
+          1137541,
+          1797116883124066300
+        ],
+        "aui": [
+          1692613,
+          1797116879477446800
+        ],
+        "auu": [
+          693531,
+          1797116882950013600
+        ],
+        "bdz": [
+          1879554,
+          1797116880297258600
+        ],
+        "ber": [
+          3365287,
+          1797116875555226400
+        ],
+        "bic": [
+          821331,
+          1797116881542588200
+        ],
+        "bif": [
+          1312862,
+          1797116879184563200
+        ],
+        "bkn": [
+          623890,
+          1797116880134180500
+        ],
+        "bmb": [
+          1746969,
+          1797116881860262000
+        ],
+        "bmx": [
+          1393947,
+          1797116879375476000
+        ],
+        "bun": [
+          1306249,
+          1797116879272930900
+        ],
+        "but": [
+          1528361,
+          1797116878467412600
+        ],
+        "clp": [
+          1096644,
+          1797116880007306400
+        ],
+        "col": [
+          1788455,
+          1797116876083510300
+        ],
+        "dad": [
+          1010530,
+          1797116882629222400
+        ],
+        "dor": [
+          2895868,
+          1797116875762128000
+        ],
+        "drd": [
+          1657352,
+          1797116877798383400
+        ],
+        "dus": [
+          799262,
+          1797116883199012600
+        ],
+        "ems": [
+          1110831,
+          1797116876905000100
+        ],
+        "ere": [
+          1252622,
+          1797116878161529700
+        ],
+        "eru": [
+          1952927,
+          1797116881053020700
+        ],
+        "fra": [
+          2005827,
+          1797116875923267400
+        ],
+        "frr": [
+          1195606,
+          1797116881375670500
+        ],
+        "fud": [
+          1574113,
+          1797116882755433900
+        ],
+        "gex": [
+          1501992,
+          1797116881165799300
+        ],
+        "gix": [
+          1152060,
+          1797116882532230400
+        ],
+        "gtt": [
+          726849,
+          1797116880069561900
+        ],
+        "guh": [
+          1358533,
+          1797116879596310400
+        ],
+        "ham": [
+          1835543,
+          1797116876195559200
+        ],
+        "han": [
+          771082,
+          1797116876259259100
+        ],
+        "heo": [
+          1615731,
+          1797116882114226100
+        ],
+        "hid": [
+          1067417,
+          1797116879820618800
+        ],
+        "hle": [
+          1598644,
+          1797116878035091800
+        ],
+        "hrz": [
+          1058107,
+          1797116878891366200
+        ],
+        "ing": [
+          802092,
+          1797116877034463100
+        ],
+        "kle": [
+          590610,
+          1797116877387174300
+        ],
+        "klh": [
+          657200,
+          1797116882276012000
+        ],
+        "kss": [
+          679097,
+          1797116882808140600
+        ],
+        "lig": [
+          1127373,
+          1797116877897706100
+        ],
+        "lne": [
+          1509225,
+          1797116879919121000
+        ],
+        "luk": [
+          574914,
+          1797116878930967700
+        ],
+        "lut": [
+          1667341,
+          1797116878591706200
+        ],
+        "mah": [
+          1220281,
+          1797116876820525600
+        ],
+        "mcn": [
+          2148120,
+          1797116878729798400
+        ],
+        "mde": [
+          2326372,
+          1797116878339146600
+        ],
+        "mun": [
+          1411428,
+          1797116876374678900
+        ],
+        "myn": [
+          1002384,
+          1797116880391017300
+        ],
+        "nex": [
+          1025009,
+          1797116883035220800
+        ],
+        "nur": [
+          966005,
+          1797116876568267900
+        ],
+        "oba": [
+          1239233,
+          1797116882891806300
+        ],
+        "obr": [
+          517199,
+          1797116876969711500
+        ],
+        "oru": [
+          1552155,
+          1797116881288966600
+        ],
+        "osk": [
+          877638,
+          1797116877519069000
+        ],
+        "pab": [
+          752683,
+          1797116877451349100
+        ],
+        "pss": [
+          2382557,
+          1797116880811794800
+        ],
+        "reb": [
+          2674011,
+          1797116877666544200
+        ],
+        "rge": [
+          2499750,
+          1797116880649608900
+        ],
+        "rse": [
+          2008258,
+          1797116882000364000
+        ],
+        "rst": [
+          1136494,
+          1797116882218034200
+        ],
+        "rut": [
+          1084141,
+          1797116881473408300
+        ],
+        "rve": [
+          800376,
+          1797116881611725900
+        ],
+        "sbr": [
+          895659,
+          1797116882340195600
+        ],
+        "sdx": [
+          1842306,
+          1797116879735831400
+        ],
+        "ssx": [
+          1608848,
+          1797116881750610700
+        ],
+        "stc": [
+          1268564,
+          1797116880924527300
+        ],
+        "stn": [
+          1710561,
+          1797116879079565500
+        ],
+        "stu": [
+          1375962,
+          1797116876490495900
+        ],
+        "trb": [
+          1149819,
+          1797116877278586600
+        ],
+        "vix": [
+          502288,
+          1797116877333025200
+        ],
+        "vop": [
+          1438242,
+          1797116878814441200
+        ],
+        "wei": [
+          1019812,
+          1797116877120750400
+        ],
+        "wer": [
+          885252,
+          1797116880484414800
+        ],
+        "wur": [
+          1456468,
+          1797116882431873400
+        ],
+        "zwi": [
+          790179,
+          1797116877188363300
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": 3.134,
+          "model": 2.8677077969872196,
+          "source": "Germany MiD 2017 (Mobilitaet in Deutschland), table volume, Tabelle A W1 rows Wegelaenge, all legs, all modes",
+          "year": "2017 edition, fieldwork 2016-2017",
+          "lower_bound": false
+        },
+        "far": {
+          "real": 0.2185386088066369,
+          "model": 0.21942468592992712,
+          "source": "Germany MiD 2017 (Mobilitaet in Deutschland), table volume, Tabelle A W1 rows Wegelaenge, all legs, all modes",
+          "year": "2017 edition, fieldwork 2016-2017",
+          "lower_bound": false
+        },
+        "between": {
+          "real": 7.072032339871397,
+          "model": 7.206301404479019,
+          "source": "BA Pendlerverflechtungen nach Kreisen, employees subject to social insurance, 30 June",
+          "year": 2023,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 62823.7736648822,
+        "gdp_year": "2025",
+        "dense": 0.4478956192099973,
+        "cars": 574.0,
+        "cars_year": 2019
+      },
+      "ranges": {},
+      "off": []
+    },
+    {
+      "country": "CH",
+      "name": "Switzerland",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:06:31+00:00",
+      "packs": {
+        "aag": [
+          882246,
+          1797320347974523100
+        ],
+        "brx": [
+          1898305,
+          1797320344549066100
+        ],
+        "gee": [
+          188757,
+          1797320346814906600
+        ],
+        "luz": [
+          851895,
+          1797320345893705000
+        ],
+        "stg": [
+          1559151,
+          1797320425608675700
+        ],
+        "tci": [
+          509026,
+          1797320428130453300
+        ],
+        "tgu": [
+          507163,
+          1797320429285458200
+        ],
+        "vai": [
+          714050,
+          1797320427102155400
+        ],
+        "vux": [
+          1375907,
+          1797320422788695700
+        ],
+        "zur": [
+          1151981,
+          1797320383407258800
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.6829277522655657,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19773028713147567,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 5.769795415290209,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 85732.1097535232,
+        "gdp_year": "2025",
+        "dense": 0.4223999767531186,
+        "cars": 545.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.6829277522655657,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19773028713147567,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 5.769795415290209,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "LU",
+      "name": "Luxembourg",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:06:33+00:00",
+      "packs": {
+        "lum": [
+          628826,
+          1797320373407144500
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.5821336613104173,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19921848866237063,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.0,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 127420.601625165,
+        "gdp_year": "2025",
+        "dense": 0.37208953297314945,
+        "cars": 681.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5821336613104173,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19921848866237063,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.0,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "PL",
+      "name": "Poland",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:07:01+00:00",
+      "packs": {
+        "bik": [
+          759164,
+          1797320352393104800
+        ],
+        "bio": [
+          2943352,
+          1797320502891149800
+        ],
+        "byg": [
+          1523890,
+          1797286272475417500
+        ],
+        "chk": [
+          1635825,
+          1797320350642140900
+        ],
+        "cze": [
+          757917,
+          1797320354972860300
+        ],
+        "elb": [
+          1405582,
+          1797320410269546400
+        ],
+        "gda": [
+          1182259,
+          1797320341896242100
+        ],
+        "gru": [
+          1065379,
+          1797286275803143800
+        ],
+        "ink": [
+          1896487,
+          1797286274486484500
+        ],
+        "jee": [
+          1598118,
+          1797286022442715400
+        ],
+        "kat": [
+          1731935,
+          1797320523975489000
+        ],
+        "kic": [
+          2496975,
+          1797320416034785700
+        ],
+        "kli": [
+          1312280,
+          1797286007861699800
+        ],
+        "kox": [
+          1625285,
+          1797286010392062100
+        ],
+        "kra": [
+          1424959,
+          1797320398103502300
+        ],
+        "ksk": [
+          899352,
+          1797320509511320600
+        ],
+        "lbl": [
+          2036795,
+          1797286268494546900
+        ],
+        "lod": [
+          811803,
+          1797286099956693100
+        ],
+        "lsy": [
+          1291444,
+          1797286281936221500
+        ],
+        "msw": [
+          1386947,
+          1797286248124710300
+        ],
+        "nwo": [
+          2237673,
+          1797320498010049500
+        ],
+        "olz": [
+          2720588,
+          1797320413431530100
+        ],
+        "opl": [
+          1648101,
+          1797320342689002000
+        ],
+        "osr": [
+          3066274,
+          1797320506063147900
+        ],
+        "osw": [
+          805112,
+          1797320499083402600
+        ],
+        "pil": [
+          1126605,
+          1797286284029834700
+        ],
+        "pio": [
+          1325025,
+          1797320390574818400
+        ],
+        "poz": [
+          1375384,
+          1797286092841834900
+        ],
+        "pws": [
+          1301732,
+          1797320511365832900
+        ],
+        "rad": [
+          1307751,
+          1797286050443453900
+        ],
+        "ryb": [
+          553145,
+          1797320353450689100
+        ],
+        "rzs": [
+          1650347,
+          1797320508158039700
+        ],
+        "sdl": [
+          1279850,
+          1797286262031041700
+        ],
+        "sed": [
+          1306934,
+          1797286260301707500
+        ],
+        "skw": [
+          1771580,
+          1797286258424685800
+        ],
+        "ssk": [
+          833231,
+          1797320431589564000
+        ],
+        "stz": [
+          1629358,
+          1797286277790356000
+        ],
+        "sze": [
+          1431088,
+          1797320353355916400
+        ],
+        "szi": [
+          2262358,
+          1797320356130655500
+        ],
+        "tro": [
+          307780,
+          1797286078877613800
+        ],
+        "trz": [
+          1111558,
+          1797320378702514100
+        ],
+        "wab": [
+          863231,
+          1797320364550851000
+        ],
+        "war": [
+          1948224,
+          1797286049061297800
+        ],
+        "zio": [
+          2061516,
+          1797286087225919600
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.572888764057361,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19273018725717606,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 4.430814448450443,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 46924.5887897477,
+        "gdp_year": "2025",
+        "dense": 0.3947240016014439,
+        "cars": 541.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.572888764057361,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19273018725717606,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 4.430814448450443,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "RO",
+      "name": "Romania",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:07:18+00:00",
+      "packs": {
+        "ags": [
+          983020,
+          1797320467860175300
+        ],
+        "bcx": [
+          1699364,
+          1797286206523566300
+        ],
+        "bih": [
+          1066826,
+          1797320362637302300
+        ],
+        "bov": [
+          900764,
+          1797286217470571900
+        ],
+        "buc": [
+          653586,
+          1797320516144145200
+        ],
+        "buz": [
+          1403098,
+          1797320466060997800
+        ],
+        "clj": [
+          1642641,
+          1797320459157043400
+        ],
+        "cls": [
+          1051738,
+          1797320366959518300
+        ],
+        "cns": [
+          887383,
+          1797320360261246600
+        ],
+        "doj": [
+          1561379,
+          1797320453930104400
+        ],
+        "glt": [
+          1178814,
+          1797320463950357400
+        ],
+        "iai": [
+          1748868,
+          1797286190040991900
+        ],
+        "mbg": [
+          1423518,
+          1797286213160490800
+        ],
+        "mmr": [
+          1874314,
+          1797320456719461300
+        ],
+        "prv": [
+          1577257,
+          1797320448134131200
+        ],
+        "sbx": [
+          2064136,
+          1797320451229038600
+        ],
+        "suv": [
+          1907409,
+          1797286114492775200
+        ],
+        "tce": [
+          819536,
+          1797320519003450400
+        ],
+        "tem": [
+          1137687,
+          1797320365025651200
+        ],
+        "tmi": [
+          2254441,
+          1797320445573604400
+        ],
+        "vlc": [
+          2153136,
+          1797320461905989600
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.3979479123697875,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.18956673101536664,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 2.3153534364632864,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 40845.9843440113,
+        "gdp_year": "2025",
+        "dense": 0.3842925137498186,
+        "cars": 357.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.3979479123697875,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.18956673101536664,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 2.3153534364632864,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "GR",
+      "name": "Greece",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:07:28+00:00",
+      "packs": {
+        "aci": [
+          980504,
+          1797286262007009800
+        ],
+        "ath": [
+          1211624,
+          1797286275962600700
+        ],
+        "chl": [
+          472757,
+          1797320351293098400
+        ],
+        "evo": [
+          2907697,
+          1797286264734380900
+        ],
+        "evs": [
+          1336457,
+          1797320435820019900
+        ],
+        "grv": [
+          1385761,
+          1797320519083590300
+        ],
+        "irl": [
+          1204712,
+          1797286277745517900
+        ],
+        "ker": [
+          661846,
+          1797286047502061700
+        ],
+        "klm": [
+          1114445,
+          1797286280756670400
+        ],
+        "lam": [
+          1991540,
+          1797286255827250800
+        ],
+        "les": [
+          847545,
+          1797320430938134000
+        ],
+        "lri": [
+          2861558,
+          1797320516890323200
+        ],
+        "sbm": [
+          1373094,
+          1797320433785701900
+        ],
+        "the": [
+          712021,
+          1797320357779020300
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.5071978243907105,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16220647375999211,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.4218013324553775,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 38218.721628616,
+        "gdp_year": "2025",
+        "dense": 0.5466312800957662,
+        "cars": null,
+        "cars_year": null
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5071978243907105,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16220647375999211,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.4218013324553775,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "SE",
+      "name": "Sweden",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:07:49+00:00",
+      "packs": {
+        "das": [
+          7826444,
+          1797320463568399000
+        ],
+        "got": [
+          498558,
+          1797320477281802200
+        ],
+        "jok": [
+          3322339,
+          1797320410348845900
+        ],
+        "kae": [
+          1960288,
+          1797320476178890300
+        ],
+        "osg": [
+          5661865,
+          1797320511858472300
+        ],
+        "skn": [
+          2748160,
+          1797320506680424300
+        ],
+        "sto": [
+          2561305,
+          1797320498025847100
+        ],
+        "upp": [
+          1526774,
+          1797320482329160400
+        ],
+        "vab": [
+          6987045,
+          1797320473573652200
+        ],
+        "vag": [
+          6184620,
+          1797320503791850100
+        ],
+        "vrm": [
+          2906740,
+          1797286339482542800
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.533684239393209,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16524574363045694,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.7836954356193792,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 63362.4612808079,
+        "gdp_year": "2025",
+        "dense": 0.4047991516925914,
+        "cars": 473.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5740251189479935,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.1667970413403367,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.6043599619626902,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": false,
+      "held": true,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": [
+        "between"
+      ]
+    },
+    {
+      "country": "NO",
+      "name": "Norway",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:07:59+00:00",
+      "packs": {
+        "age": [
+          2555912,
+          1797320450672407400
+        ],
+        "inn": [
+          3083192,
+          1797286298928473300
+        ],
+        "meo": [
+          1405062,
+          1797286315344146700
+        ],
+        "nod": [
+          5610533,
+          1797320528341146100
+        ],
+        "osl": [
+          3751521,
+          1797286302597046600
+        ],
+        "stf": [
+          1026253,
+          1797320536921696800
+        ],
+        "svg": [
+          1924993,
+          1797286233407862200
+        ],
+        "tlk": [
+          1762966,
+          1797320535811115200
+        ],
+        "trd": [
+          2339760,
+          1797286033255168300
+        ],
+        "vea": [
+          3940133,
+          1797286227521061600
+        ],
+        "vef": [
+          664417,
+          1797320456426406200
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.5895565625129393,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16427411961795046,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.113000869141246,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 95173.4308224367,
+        "gdp_year": "2025",
+        "dense": 0.34088200261348783,
+        "cars": 522.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.6522296511060928,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16446527153261495,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.7314725102764874,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": false,
+      "held": true,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": [
+        "between"
+      ]
+    },
+    {
+      "country": "CZ",
+      "name": "Czechia",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:08:07+00:00",
+      "packs": {
+        "jic": [
+          1734174,
+          1797320371718309400
+        ],
+        "jio": [
+          1334548,
+          1797320431303602100
+        ],
+        "kjv": [
+          1238067,
+          1797320433377814700
+        ],
+        "krv": [
+          2483997,
+          1797320418708167500
+        ],
+        "mok": [
+          1185712,
+          1797320369172242900
+        ],
+        "olo": [
+          964324,
+          1797320373632196200
+        ],
+        "plz": [
+          1199291,
+          1797320375505622400
+        ],
+        "pra": [
+          403061,
+          1797320513183061300
+        ],
+        "str": [
+          2415719,
+          1797320367594096100
+        ],
+        "use": [
+          1569118,
+          1797320340066212200
+        ],
+        "zli": [
+          830506,
+          1797320376994099800
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.5433677030026023,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19703451842317657,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 4.29516693523362,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 49292.4878713208,
+        "gdp_year": "2025",
+        "dense": 0.35606822249834025,
+        "cars": 554.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5433677030026023,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19703451842317657,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 4.29516693523362,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "HR",
+      "name": "Croatia",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:08:14+00:00",
+      "packs": {
+        "gdz": [
+          892577,
+          1797320437600014200
+        ],
+        "krz": [
+          495902,
+          1797320488089191700
+        ],
+        "ose": [
+          2506244,
+          1797320441109608200
+        ],
+        "pri": [
+          1114912,
+          1797320392757923800
+        ],
+        "spi": [
+          2342104,
+          1797320527705300500
+        ],
+        "vaz": [
+          1098697,
+          1797320442838316200
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.453410645817069,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16798987790173658,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.3297953121830386,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 44172.0442284906,
+        "gdp_year": "2025",
+        "dense": 0.3405097028307536,
+        "cars": 439.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.453410645817069,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16798987790173658,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.3297953121830386,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "BE",
+      "name": "Belgium",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:08:19+00:00",
+      "packs": {
+        "ant": [
+          1085307,
+          1797320369859236600
+        ],
+        "bge": [
+          613720,
+          1797320411189868100
+        ],
+        "bru": [
+          1310774,
+          1797320368719667600
+        ],
+        "crr": [
+          1118209,
+          1797320406278308700
+        ],
+        "get": [
+          987479,
+          1797320365097151000
+        ],
+        "hss": [
+          815084,
+          1797320366446956500
+        ],
+        "ktj": [
+          989009,
+          1797320407651608300
+        ],
+        "leu": [
+          563585,
+          1797320367404252900
+        ],
+        "lie": [
+          1394564,
+          1797320371846811300
+        ],
+        "nmu": [
+          1744181,
+          1797320410173874600
+        ],
+        "tuh": [
+          624776,
+          1797320368378497700
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.6064000984952007,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.20455784427022614,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 5.608798932489769,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 63488.4217622523,
+        "gdp_year": "2025",
+        "dense": 0.39713093654016884,
+        "cars": 510.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.6064000984952007,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.20455784427022614,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 5.608798932489769,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "AT",
+      "name": "Austria",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:08:29+00:00",
+      "packs": {
+        "grx": [
+          2965888,
+          1797320362637302300
+        ],
+        "ins": [
+          1924392,
+          1797320436985912500
+        ],
+        "kla": [
+          1749540,
+          1797320358607997300
+        ],
+        "liw": [
+          2867138,
+          1797320398056508000
+        ],
+        "moi": [
+          2397617,
+          1797320400981394300
+        ],
+        "nrd": [
+          777220,
+          1797320402857831300
+        ],
+        "saz": [
+          1252964,
+          1797320350480040900
+        ],
+        "vie": [
+          1319645,
+          1797320366847880800
+        ],
+        "wev": [
+          342993,
+          1797320403946420300
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.6282811232338603,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.18499668505689648,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 2.345812052415946,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 63970.4008534859,
+        "gdp_year": "2025",
+        "dense": 0.37626652657498144,
+        "cars": 566.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.6282811232338603,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.18499668505689648,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 2.345812052415946,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "DK",
+      "name": "Denmark",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:08:34+00:00",
+      "packs": {
+        "cop": [
+          1392707,
+          1797320379454683700
+        ],
+        "fyn": [
+          1022662,
+          1797320417355076500
+        ],
+        "noj": [
+          1679664,
+          1797320395170230600
+        ],
+        "sty": [
+          2909702,
+          1797320400305418500
+        ],
+        "syj": [
+          1878681,
+          1797320415975633700
+        ],
+        "vet": [
+          1734522,
+          1797320397504033000
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.689387218893065,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.18229164126783198,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.6499635176704373,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 72723.2747867992,
+        "gdp_year": "2025",
+        "dense": 0.3803665473854517,
+        "cars": 455.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.689387218893065,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.18229164126783198,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.6499635176704373,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "FI",
+      "name": "Finland",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:08:57+00:00",
+      "packs": {
+        "aan": [
+          760938,
+          1797320432303859100
+        ],
+        "ete": [
+          2030025,
+          1797320493684017400
+        ],
+        "hel": [
+          2525811,
+          1797320389353482100
+        ],
+        "ksu": [
+          4421172,
+          1797320491504257600
+        ],
+        "lpp": [
+          3839306,
+          1797320499741175000
+        ],
+        "phj": [
+          1712982,
+          1797320428700321400
+        ],
+        "phs": [
+          9963633,
+          1797320487857486900
+        ],
+        "pim": [
+          4658277,
+          1797320422693291600
+        ],
+        "pir": [
+          4242715,
+          1797320419138825500
+        ],
+        "poj": [
+          2953987,
+          1797320422168839200
+        ],
+        "vam": [
+          2712319,
+          1797320425891951500
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.4604407804205115,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.1577517382698767,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.8533238562466009,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 55735.2174921326,
+        "gdp_year": "2025",
+        "dense": 0.3045563912970028,
+        "cars": 642.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5846387877256296,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16593601863923124,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.058916628922031,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": false,
+      "held": true,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": [
+        "between"
+      ]
+    },
+    {
+      "country": "IE",
+      "name": "Ireland",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:09:04+00:00",
+      "packs": {
+        "bod": [
+          1915179,
+          1797320340255487600
+        ],
+        "dub": [
+          543458,
+          1797320392980530400
+        ],
+        "mdl": [
+          1340775,
+          1797320400000566000
+        ],
+        "mdw": [
+          3441155,
+          1797320513302419100
+        ],
+        "mis": [
+          1745401,
+          1797320391518718300
+        ],
+        "soh": [
+          2392270,
+          1797320394916616000
+        ],
+        "wex": [
+          3309389,
+          1797320398056508000
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.6625248658597447,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19903847926203938,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 3.91138873703473,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 131338.444745041,
+        "gdp_year": "2025",
+        "dense": 0.3756421840782201,
+        "cars": 450.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.6625248658597447,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19903847926203938,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 3.91138873703473,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "HU",
+      "name": "Hungary",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:09:13+00:00",
+      "packs": {
+        "bck": [
+          2642655,
+          1797320398352787000
+        ],
+        "bny": [
+          1952742,
+          1797320406150657000
+        ],
+        "boo": [
+          1061773,
+          1797320392678190500
+        ],
+        "bud": [
+          1696294,
+          1797320360577912400
+        ],
+        "fee": [
+          1777215,
+          1797320400881019100
+        ],
+        "gyr": [
+          1768127,
+          1797320403295710700
+        ],
+        "hee": [
+          918974,
+          1797320407788005700
+        ],
+        "hju": [
+          891486,
+          1797320444778952100
+        ],
+        "jay": [
+          834971,
+          1797320446502188600
+        ],
+        "sza": [
+          1013469,
+          1797320394732686500
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.5363447679829734,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19530708365591257,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 3.3615134450620747,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 41160.6419140983,
+        "gdp_year": "2025",
+        "dense": 0.3777967273191442,
+        "cars": 393.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5363447679829734,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19530708365591257,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 3.3615134450620747,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "SK",
+      "name": "Slovak Republic",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:09:19+00:00",
+      "packs": {
+        "bay": [
+          1229752,
+          1797320388545222800
+        ],
+        "brj": [
+          1230288,
+          1797320479594223600
+        ],
+        "kok": [
+          961844,
+          1797320382788199500
+        ],
+        "nir": [
+          1086024,
+          1797320386406875800
+        ],
+        "pre": [
+          1118005,
+          1797320380848594600
+        ],
+        "trc": [
+          825374,
+          1797320358189369500
+        ],
+        "zil": [
+          980271,
+          1797320384436960300
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.405202658418895,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.20264718455799774,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 3.1420208779919294,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 40689.8179557427,
+        "gdp_year": "2025",
+        "dense": 0.3167793734991718,
+        "cars": 439.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.405202658418895,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.20264718455799774,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 3.1420208779919294,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "SI",
+      "name": "Slovenia",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:09:23+00:00",
+      "packs": {
+        "osd": [
+          1398081,
+          1797320348189140600
+        ],
+        "pok": [
+          2539560,
+          1797320346112942100
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.5206402436607225,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19074411171350772,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.3999958859587782,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 49091.0184405902,
+        "gdp_year": "2025",
+        "dense": 0.2643060260030867,
+        "cars": 556.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5206402436607225,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19074411171350772,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.3999958859587782,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "BG",
+      "name": "Bulgaria",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:09:31+00:00",
+      "packs": {
+        "bla": [
+          933303,
+          1797320413285112500
+        ],
+        "bux": [
+          1936827,
+          1797320382300318200
+        ],
+        "pln": [
+          1687223,
+          1797320390800856500
+        ],
+        "plv": [
+          2513012,
+          1797320379116465500
+        ],
+        "sfi": [
+          800864,
+          1797320415264132100
+        ],
+        "sof": [
+          678048,
+          1797320391290689000
+        ],
+        "vek": [
+          1560289,
+          1797320387785079400
+        ],
+        "vrx": [
+          1493621,
+          1797320384944604100
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.4087326224855516,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.18107174814456828,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 2.171781030715276,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 35325.5317883474,
+        "gdp_year": "2025",
+        "dense": 0.42551757271370544,
+        "cars": 431.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.4087326224855516,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.18107174814456828,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 2.171781030715276,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "LT",
+      "name": "Lithuania",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:09:38+00:00",
+      "packs": {
+        "kip": [
+          4113293,
+          1797320478978211300
+        ],
+        "kno": [
+          2643204,
+          1797320482773864900
+        ],
+        "ute": [
+          1149996,
+          1797320515160887800
+        ],
+        "vil": [
+          1768114,
+          1797320406293265500
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.5932803822788446,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.15661008749994623,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.1694338408856213,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 48839.5436452948,
+        "gdp_year": "2025",
+        "dense": 0.3622514762380417,
+        "cars": 533.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5932803822788446,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.15661008749994623,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.1694338408856213,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "LV",
+      "name": "Latvia",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:09:44+00:00",
+      "packs": {
+        "kuz": [
+          1803781,
+          1797320513556891300
+        ],
+        "ria": [
+          2293877,
+          1797320413598856700
+        ],
+        "vim": [
+          4067484,
+          1797320511191507100
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.5296270676725867,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.15765667340324133,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.591955866607253,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 38800.5425281872,
+        "gdp_year": "2025",
+        "dense": 0.37539898919636955,
+        "cars": 381.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5296270676725867,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.15765667340324133,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.591955866607253,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "EE",
+      "name": "Estonia",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:09:50+00:00",
+      "packs": {
+        "kid": [
+          370565,
+          1797320403327682700
+        ],
+        "lox": [
+          2828583,
+          1797320503601161800
+        ],
+        "lst": [
+          1257590,
+          1797320506029486700
+        ],
+        "pos": [
+          750721,
+          1797320402154523900
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.553656489880993,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.13525294703621898,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.0733800009502472,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 41604.3226612806,
+        "gdp_year": "2025",
+        "dense": 0.45171835603237176,
+        "cars": 598.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.6403778209697335,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.13832111222141727,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.0116444301656213,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": false,
+      "held": true,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": [
+        "between"
+      ]
+    },
+    {
+      "country": "ES",
+      "name": "Spain",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:10:34+00:00",
+      "packs": {
+        "acr": [
+          3034049,
+          1797320521193143600
+        ],
+        "alb": [
+          1442557,
+          1797286014096781100
+        ],
+        "alc": [
+          1470596,
+          1797286117506281800
+        ],
+        "alr": [
+          1222349,
+          1797286130486630900
+        ],
+        "asr": [
+          1491434,
+          1797320518320655400
+        ],
+        "avi": [
+          2332215,
+          1797320498962515500
+        ],
+        "baj": [
+          2498006,
+          1797320339034498000
+        ],
+        "bar": [
+          1835543,
+          1797320460539575600
+        ],
+        "biz": [
+          556881,
+          1797320420535663800
+        ],
+        "bro": [
+          2223929,
+          1797320414735183200
+        ],
+        "cad": [
+          1247882,
+          1797320411078389200
+        ],
+        "cat": [
+          957441,
+          1797286119314444500
+        ],
+        "cax": [
+          804906,
+          1797320340459365600
+        ],
+        "cbh": [
+          2525875,
+          1797286281653827600
+        ],
+        "cce": [
+          1987526,
+          1797320505286530100
+        ],
+        "ceu": [
+          48251,
+          1797286052586990200
+        ],
+        "cod": [
+          1731416,
+          1797320413844636400
+        ],
+        "eiv": [
+          242111,
+          1796024325804421000
+        ],
+        "gip": [
+          491078,
+          1797320326922871000
+        ],
+        "gir": [
+          1026217,
+          1797320330739948000
+        ],
+        "gra": [
+          654852,
+          1797286310887128500
+        ],
+        "grn": [
+          1541296,
+          1797286125431671300
+        ],
+        "gul": [
+          1116121,
+          1797286016587149200
+        ],
+        "hes": [
+          1486633,
+          1797320507999232600
+        ],
+        "hue": [
+          1290413,
+          1797320416011221500
+        ],
+        "jae": [
+          1406950,
+          1797286133524953100
+        ],
+        "laz": [
+          198152,
+          1797286033379683900
+        ],
+        "len": [
+          1330281,
+          1797320344959380400
+        ],
+        "lle": [
+          1486747,
+          1797320332919627900
+        ],
+        "mad": [
+          1915184,
+          1797286238936024000
+        ],
+        "mal": [
+          1328615,
+          1797286110288785600
+        ],
+        "mea": [
+          46568,
+          1797286115615845500
+        ],
+        "mll": [
+          1003682,
+          1796024325795697900
+        ],
+        "mur": [
+          1923692,
+          1797286313484609000
+        ],
+        "nav": [
+          1288532,
+          1797320335249955200
+        ],
+        "pci": [
+          681487,
+          1797320502484538400
+        ],
+        "pne": [
+          2029054,
+          1797320482562979500
+        ],
+        "sev": [
+          2097524,
+          1797320405378741100
+        ],
+        "sla": [
+          1308114,
+          1797320347164078200
+        ],
+        "tee": [
+          706592,
+          1796024326138391900
+        ],
+        "tle": [
+          3399736,
+          1797320479568794500
+        ],
+        "trr": [
+          1160904,
+          1797320329078127300
+        ],
+        "vaa": [
+          912724,
+          1797320342281670100
+        ],
+        "val": [
+          1804115,
+          1797286074553952400
+        ],
+        "zar": [
+          1945277,
+          1797320419404350100
+        ],
+        "zax": [
+          933690,
+          1797320500664221900
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.485744849777154,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16365101218324257,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.4882084256704957,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 49318.105559037,
+        "gdp_year": "2025",
+        "dense": 0.6071796947220575,
+        "cars": 546.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.485744849777154,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16365101218324257,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 1.4882084256704957,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "PT",
+      "name": "Portugal",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": true,
+      "measured": "2026-12-15T08:10:42+00:00",
+      "packs": {
+        "aen": [
+          2522456,
+          1797320510841467100
+        ],
+        "ala": [
+          843874,
+          1797320349771880500
+        ],
+        "atj": [
+          1304604,
+          1797320512732348600
+        ],
+        "cvd": [
+          1638385,
+          1797320437297096300
+        ],
+        "lis": [
+          1067465,
+          1797320517996558800
+        ],
+        "oet": [
+          1845954,
+          1797320439411050300
+        ],
+        "pot": [
+          894261,
+          1797320519495025500
+        ],
+        "ret": [
+          412482,
+          1796024327852262400
+        ],
+        "reu": [
+          199490,
+          1796024327846411000
+        ],
+        "rgi": [
+          3284875,
+          1797320435411292200
+        ],
+        "tme": [
+          1221102,
+          1797320441029933100
+        ],
+        "trs": [
+          588111,
+          1797320513922383300
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.5371941026114735,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19171587456107708,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 3.4636535190298883,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 42576.8139673545,
+        "gdp_year": "2025",
+        "dense": 0.43489842486615027,
+        "cars": 525.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.5371941026114735,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.19171587456107708,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 3.4636535190298883,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": true,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ],
+        "between": [
+          1.9,
+          11.1
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "CY",
+      "name": "Cyprus",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": false,
+      "measured": "2026-12-13T15:36:30+00:00",
+      "packs": {
+        "kyp": [
+          1186468,
+          1796735963869294600
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.795455360536878,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16056933803145385,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.0,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 54103.26171875,
+        "gdp_year": "2025",
+        "dense": 0.5215302300592258,
+        "cars": 634.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.795455360536878,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.16056933803145385,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.0,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": false,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ]
+      },
+      "off": []
+    },
+    {
+      "country": "MT",
+      "name": "Malta",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": false,
+      "measured": "2026-12-13T15:36:33+00:00",
+      "packs": {
+        "mlt": [
+          184328,
+          1796024331461090400
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.863786267041773,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.0766691818674419,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.0,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 63655.5160659665,
+        "gdp_year": "2025",
+        "dense": 0.7887869565358397,
+        "cars": 597.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.863786267041773,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.0766691818674419,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.0,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": false,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ]
+      },
+      "off": [
+        "far"
+      ]
+    },
+    {
+      "country": "IS",
+      "name": "Iceland",
+      "state": "live",
+      "label": "",
+      "reach": 10,
+      "chosen": false,
+      "measured": "2026-12-13T15:36:36+00:00",
+      "packs": {
+        "hou": [
+          200350,
+          1796024331454888500
+        ]
+      },
+      "live": {
+        "trips": {
+          "real": null,
+          "model": 2.8921754755775777,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.034134864139822134,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.0,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "traits": {
+        "gdp": 68064.6854551866,
+        "gdp_year": "2025",
+        "dense": 0.769533993717988,
+        "cars": 615.0,
+        "cars_year": 2019
+      },
+      "accepted": {
+        "trips": {
+          "real": null,
+          "model": 2.8921754755775777,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "far": {
+          "real": null,
+          "model": 0.034134864139822134,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        },
+        "between": {
+          "real": null,
+          "model": 0.0,
+          "source": null,
+          "year": null,
+          "lower_bound": false
+        }
+      },
+      "accepted_chosen": false,
+      "held": false,
+      "ranges": {
+        "trips": [
+          1.93,
+          3.13
+        ],
+        "far": [
+          0.22,
+          0.28
+        ]
+      },
+      "off": [
+        "far"
+      ]
+    }
+  ]
+}

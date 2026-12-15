@@ -1,11 +1,47 @@
 //! Derived data and crossings.
 
 use super::*;
+use crate::track::compile::NodeTracks;
+
+/// Distance out from a node at which `derive_node` samples each port's lateral offset to rank ends on a side, m.
+pub(crate) const RANK_D: f64 = 200.0;
+
+impl Touch {
+    pub(crate) fn is_empty(&self) -> bool {
+        let Touch {
+            nodes, edges, stations, lines, schedules, weekend, backs, paths_changed, busways,
+            keeps, station_places, bus_routes, ports_before, spread_edges,
+        } = self;
+        nodes.is_empty() && edges.is_empty() && stations.is_empty() && lines.is_empty()
+            && schedules.is_empty() && weekend.is_empty() && backs.is_empty() && !paths_changed
+            && !busways && keeps.is_empty() && station_places.is_empty() && bus_routes.is_empty()
+            && ports_before.is_empty() && spread_edges.is_empty()
+    }
+}
 
 impl Network {
+    pub(crate) fn touch_lines(&mut self, lines: &[u32]) {
+        self.touch.lines.extend_from_slice(lines);
+    }
+
+    /// What a fitted shape's price reads along it: the spans over water, the terrain's, and (`on_roads`, track that
+    /// crosses roads at ground level) the roads it crosses (T-4542: also for Double up's price, `pair_price`).
+    pub(super) fn ground_along(&self, f: &geom::Fit, on_roads: bool) -> (Vec<[f64; 2]>, Vec<[f64; 3]>, Vec<[f64; 2]>) {
+        let mut wet = vec![];
+        cost::water_spans(f.len, |s| { let (x, y, _) = geom::pos_at(&f.pieces, s); (x, y) }, self.water_mask.as_ref(), &mut wet);
+        let mut ground = vec![];
+        let frame = self.frame;
+        cost::terrain_spans(f.len, |s| { let (x, y, _) = geom::pos_at(&f.pieces, s); frame.to_lonlat(x, y) }, &self.terrain, &mut ground);
+        let mut cross = vec![];
+        if on_roads && !roads::off_ground(&f.vert) {
+            roads::crossings(f.len, |s| { let (x, y, _) = geom::pos_at(&f.pieces, s); frame.to_lonlat(x, y) }, &self.roads, &mut cross);
+        }
+        (wet, ground, cross)
+    }
+
     pub fn take_touch(&mut self) -> Touch {
         let mut t = std::mem::take(&mut self.touch);
-        for v in [&mut t.nodes, &mut t.edges, &mut t.stations, &mut t.lines, &mut t.schedules, &mut t.weekend] {
+        for v in [&mut t.nodes, &mut t.edges, &mut t.stations, &mut t.lines, &mut t.schedules, &mut t.weekend, &mut t.backs, &mut t.spread_edges] {
             v.sort_unstable();
             v.dedup();
         }
@@ -14,10 +50,11 @@ impl Network {
 
     /// Mark everything touched (after a bulk load).
     pub fn touch_all(&mut self) {
+        self.track_changes = None;
         self.touch.nodes = (0..self.node_count() as u32).filter(|&n| self.node_ok(n)).collect();
         self.touch.edges = (0..self.edge_count() as u32).filter(|&e| self.edge_ok(e)).collect();
         self.touch.lines = (0..self.line_count() as u32).filter(|&l| self.line_ok(l)).collect();
-        self.touch.stations = self.touch.nodes.iter().copied().filter(|&n| self.node_platform[n as usize] > 0).collect();
+        self.touch.stations = self.touch.nodes.iter().copied().filter(|&n| self.platform_len(n) > 0).collect();
         self.touch.paths_changed = true;
     }
 
@@ -26,6 +63,16 @@ impl Network {
     /// Rebuild what the touched inputs feed: edge geometry and grid, node ports, crossings, the
     /// edge-to-lines index and broken flags. `t` is the touch record (from `take_touch`).
     pub fn derive(&mut self, t: &Touch) -> Derived {
+        self.derive_with(t, true)
+    }
+
+    /// `derive` for temporary trials, sketches, and rollbacks: skips the global `any_one_way` scan in `back_watch`
+    /// while still updating `line_broken` for lines whose forward or kept return path touches `edges`.
+    pub fn derive_trial(&mut self, t: &Touch) -> Derived {
+        self.derive_with(t, false)
+    }
+
+    fn derive_with(&mut self, t: &Touch, check_back_watch: bool) -> Derived {
         let mut d = Derived::default();
         let mut edges = t.edges.clone();
         for &n in &t.nodes {
@@ -37,13 +84,25 @@ impl Network {
         }
         edges.sort_unstable();
         edges.dedup();
+        // Keep the cached flat spread index across edits/trials that touch no station, spread edge, or spread piece.
+        let drop_spread = !t.stations.is_empty()
+            || !t.spread_edges.is_empty()
+            || t.nodes.iter().any(|&n| !self.node_ok(n))
+            || self.spread_index.get_mut().as_ref().is_some_and(|s| edges.iter().any(|e| s.pieces.contains(e)));
+        if drop_spread {
+            *self.spread_index.get_mut() = None;
+        }
         let mut fresh = vec![];
+        // T-4249: the re-fitted edges whose shape or time came out otherwise
+        let mut refit = vec![];
         for &e in &edges {
             let i = e as usize;
             let old = self.edge_pieces[i];
+            let mut was = None;
             if old.len > 0 {
                 let p = self.pieces.get(old).to_vec();
                 self.grid.remove(e, &p);
+                was = Some((p, self.verts.get(self.edge_vert[i]).to_vec(), self.edge_len[i], self.edge_time[i]));
             }
             if !self.edge_alive[i] {
                 self.pieces.free(old);
@@ -62,44 +121,78 @@ impl Network {
                 continue;
             }
             let f = self.fit_edge(e, &self.edge_vertices(e));
-            let mut wet = vec![];
-            cost::water_spans(f.len, |s| { let (x, y, _) = geom::pos_at(&f.pieces, s); (x, y) }, self.water_mask.as_ref(), &mut wet);
-            let mut ground = vec![];
-            let frame = self.frame;
-            cost::terrain_spans(f.len, |s| { let (x, y, _) = geom::pos_at(&f.pieces, s); frame.to_lonlat(x, y) }, &self.terrain, &mut ground);
-            let mut cross = vec![];
-            if !self.edge_crossover[i] && self.edge_kind[i].spec().road_crossings && !roads::off_ground(&f.vert) {
-                roads::crossings(f.len, |s| { let (x, y, _) = geom::pos_at(&f.pieces, s); frame.to_lonlat(x, y) }, &self.roads, &mut cross);
-            }
+            let (wet, ground, cross) = self.ground_along(&f, self.edge_kind[i].spec().road_crossings);
             self.edge_len[i] = f.len;
             self.edge_cost[i] = self.edge_price(i, &f.vert, &wet, &ground, &cross);
             self.edge_terrain[i] = self.terrain_spans.replace(self.edge_terrain[i], &ground);
             self.edge_roads[i] = self.road_spans.replace(self.edge_roads[i], &cross);
-            let cap = self.v_cap(e);
+            let cap = self.v_cap_on(e, &f.vert);
             self.edge_time[i] = geom::run_time(&f.pieces, &f.vert, self.edge_ramp[i] == 0, cap).max(1e-3);
+            if was.is_none_or(|(p, v, len, time)| p != f.pieces || v != f.vert || len != f.len || time != self.edge_time[i]) {
+                refit.push(e);
+            }
             self.edge_pieces[i] = self.pieces.replace(old, &f.pieces);
             self.edge_vert[i] = self.verts.replace(self.edge_vert[i], &f.vert);
             self.edge_water[i] = self.water.replace(self.edge_water[i], &wet);
             self.grid.insert(e, &f.pieces);
             fresh.push(e);
         }
-        // Nodes: the touched ones and every node at a re-derived edge's ends.
+        // T-4035: the touched stations' cuts from their records; a piece cut anew is derived again with no new
+        // geometry (only its parts)
+        let recut = self.recut(&t.stations);
+        // Nodes: the touched ones and every node at a re-derived edge's ends, and the anchors on it.
         let mut nodes = t.nodes.clone();
         for &e in &fresh {
             nodes.push(self.edge_a[e as usize]);
             nodes.push(self.edge_b[e as usize]);
+            nodes.extend(self.stops_cut_on(e));
+        }
+        for &e in &recut {
+            nodes.extend(self.stops_cut_on(e));
         }
         nodes.sort_unstable();
         nodes.dedup();
+        // T-4249: each node's ends as lines read them before this derive
+        let mut seen: std::collections::HashMap<u32, (Vec<EndSeen>, usize)> = Default::default();
+        let mut see = |net: &Self, n: u32| {
+            if net.node_ok(n) && !seen.contains_key(&n) {
+                let (p, built) = t.ports_before.get(&n).copied().unwrap_or_else(|| (net.node_ports[n as usize], net.built_ports(n)));
+                seen.insert(n, (ends_seen(&p, net.node_compiled(n)), built));
+            }
+        };
+        for &n in &nodes {
+            see(self, n);
+        }
         for &n in &nodes {
             if self.node_ok(n) {
                 self.derive_node(n);
             }
         }
-        // T-3137: single track's ways, then the moves they allow
+        // T-3137: single track's ways, then the compile: the touched pieces' tracks and their nodes' moves
         let mut seeds = nodes.clone();
         seeds.extend_from_slice(&t.stations);
-        d.ways = self.derive_ways(&edges, &seeds);
+        // (a piece whose anchors changed too: its run may have gained or lost a station)
+        let mut runs = edges.clone();
+        runs.extend(recut.iter().filter(|e| edges.binary_search(e).is_err()));
+        d.ways = self.derive_ways(&runs, &seeds);
+        let mut pieces = edges.clone();
+        pieces.extend_from_slice(&d.ways);
+        pieces.sort_unstable();
+        pieces.dedup();
+        // Line-only sketches leave the whole network's stub turns unchanged. Clear them before
+        // compile_piece can free TrackIds so nothing in the compile window reads dead ids (I0).
+        let recompile_stubs = !nodes.is_empty() || !pieces.is_empty() || !recut.is_empty() || !t.stations.is_empty();
+        if recompile_stubs {
+            self.stubs = Default::default();
+        }
+        for &e in &pieces {
+            self.compile_piece(e);
+            self.derive_parts(e);
+        }
+        for &e in recut.iter().filter(|e| pieces.binary_search(e).is_err()) {
+            self.derive_parts(e);
+        }
+        d.recut_only = recut.iter().copied().filter(|e| pieces.binary_search(e).is_err()).collect();
         for &e in &d.ways {
             nodes.push(self.edge_a[e as usize]);
             nodes.push(self.edge_b[e as usize]);
@@ -107,22 +200,96 @@ impl Network {
         nodes.sort_unstable();
         nodes.dedup();
         for &n in &nodes {
-            if self.node_ok(n) {
-                self.derive_moves(n);
+            see(self, n);
+        }
+        for &n in &nodes {
+            if (n as usize) < self.node_count() {
+                self.compile_node(n);
             }
         }
-        // Crossings of touched edges.
+        // T-3974: a drawn crossover's speed reads its nodes' sides and its tracks' places (`s_cap`), worked out just above
+        let mut linked: Vec<u32> = nodes
+            .iter()
+            .filter(|&&n| self.node_ok(n))
+            .flat_map(|&n| self.node_ports[n as usize].ends().iter().map(|&c| c >> 1))
+            .filter(|&e| matches!(self.edge_recs[e as usize].recs(), [r] if r.join.iter().all(|j| j.is_link())))
+            .collect();
+        linked.sort_unstable();
+        linked.dedup();
+        for e in linked {
+            let i = e as usize;
+            let time = geom::run_time(self.edge_pieces(e), self.edge_vert(e), self.edge_ramp[i] == 0, self.v_cap(e)).max(1e-3);
+            if time != self.edge_time[i] {
+                self.edge_time[i] = time;
+                refit.push(e);
+            }
+        }
+        if recompile_stubs {
+            self.compile_stub_turns();
+        }
+        // (an anchor's piece is recut when it is touched: its parts and the moves at its cuts are new)
+        let mut moved: Vec<u32> = t.edges.iter().chain(&refit).chain(&d.ways).chain(&recut).copied().collect();
+        for (&n, (before, built)) in &seen {
+            if !self.node_ok(n) {
+                continue;
+            }
+            let after = ends_seen(&self.node_ports[n as usize], self.node_compiled(n));
+            // a stop reads how many ends its node has (`build_line`), and a station touched every one
+            let whole = before.len() != after.len() || *built != self.built_ports(n) || t.stations.binary_search(&n).is_ok();
+            for a in &after {
+                if whole || !before.iter().any(|b| same_end(b, a, before, &after)) {
+                    moved.push(a.0 >> 1);
+                }
+            }
+        }
+        moved.sort_unstable();
+        moved.dedup();
+        d.moved = moved;
+        // Spreads and linked ends can move rails without changing their centre lines.
+        let mut spread_nodes = vec![];
+        for &e in &t.spread_edges {
+            if self.edge_ok(e) {
+                fresh.push(e);
+                spread_nodes.extend([self.edge_a[e as usize], self.edge_b[e as usize]]);
+            }
+        }
+        fresh.sort_unstable();
+        fresh.dedup();
+        let mut followers = vec![];
+        for &n in nodes.iter().chain(&spread_nodes) {
+            if self.node_ok(n) {
+                for &c in self.node_ports[n as usize].ends() {
+                    let e = c >> 1;
+                    if fresh.binary_search(&e).is_err()
+                        && self.linked_rail_source(c).is_some_and(|(o, _)| fresh.binary_search(&(o >> 1)).is_ok())
+                    {
+                        followers.push(e);
+                    }
+                }
+            }
+        }
+        if !followers.is_empty() {
+            fresh.extend_from_slice(&followers);
+            fresh.sort_unstable();
+            fresh.dedup();
+        }
+        // A recut piece whose rails were pushed or followed is not recut-only.
+        d.recut_only.retain(|e| fresh.binary_search(e).is_err());
         let before = self.crossings.len();
-        let is_touched = |e: u32| edges.binary_search(&e).is_ok();
         let mut kept = Vec::with_capacity(before);
         for c in std::mem::take(&mut self.crossings) {
+            let is_touched = |e: u32| fresh.binary_search(&e).is_ok() || !self.edge_ok(e);
             if is_touched(c.e1) || is_touched(c.e2) {
+                if let Some(ids) = &mut self.track_changes {
+                    ids.extend([c.e1, c.e2]);
+                }
                 d.crossings.push([c.x, c.y, self.crossing_trams(c.e1, c.e2) as f64]);
             } else {
                 kept.push(c);
             }
         }
         self.crossings = kept;
+        let first_new = self.crossings.len();
         for &e in &fresh {
             let near = self.grid.near(self.edge_pieces(e));
             for f in near {
@@ -133,15 +300,20 @@ impl Network {
                 self.find_crossings(e, f, &mut d.crossings);
             }
         }
+        if let Some(ids) = &mut self.track_changes {
+            ids.extend(self.crossings[first_new..].iter().flat_map(|c| [c.e1, c.e2]));
+        }
         self.crossings.sort_by(|a, b| (a.e1, a.e2).cmp(&(b.e1, b.e2)).then(a.s1.total_cmp(&b.s1)));
-        if t.paths_changed || edges.iter().any(|&e| !self.edge_alive[e as usize]) {
+        if t.paths_changed || edges.iter().any(|&e| !self.edge_alive[e as usize] && !self.lines_on_edge(e).is_empty()) {
             self.rebuild_edge_lines();
         }
         edges.extend_from_slice(&d.ways);
+        edges.extend_from_slice(&recut);
         edges.sort_unstable();
         edges.dedup();
         // Broken flags of lines through touched edges and of touched lines.
         let mut lines: Vec<u32> = t.lines.clone();
+        lines.extend_from_slice(&t.backs);
         for &e in &edges {
             lines.extend_from_slice(self.lines_on_edge(e));
         }
@@ -152,15 +324,73 @@ impl Network {
                 }
             }
         }
-        lines.extend(self.back_lines());
+        if check_back_watch {
+            lines.extend(self.back_watch(&edges));
+        } else {
+            lines.extend(self.back_over(&edges));
+        }
         lines.sort_unstable();
         lines.dedup();
+        // T-5729: an older save below BALLOON_LEVEL has no LBL1 block; fill line_kind once from lap_kind before check_line.
+        if std::mem::take(&mut self.balloons_old) {
+            for l in 0..self.line_count() as u32 {
+                if self.line_ok(l)
+                    && self.line_bus[l as usize].is_none()
+                    && self.line_ferry[l as usize].is_none()
+                    && stops_closed(self.line_stops(l))
+                {
+                    self.line_kind[l as usize] = self.lap_kind(self.line_stops(l), self.line_path(l));
+                }
+            }
+        }
+        self.refresh_line_views();
         for l in lines {
             if self.line_ok(l) {
                 self.line_broken[l as usize] = self.check_line(l).is_err();
             }
         }
         self.maybe_compact();
+        // T-5170: pieces whose stored station spreads changed (and linked followers, T-6480) need lines on them rebuilt.
+        if !t.spread_edges.is_empty() || !followers.is_empty() {
+            d.moved.extend_from_slice(&t.spread_edges);
+            d.moved.extend_from_slice(&followers);
+            d.moved.sort_unstable();
+            d.moved.dedup();
+        }
+        // T-6480: every piece whose rail or lead ramp may have moved: `edges` + `fresh`, plus every piece at the end
+        // nodes of non-recut-only pieces (a plain recut moves no rail or lead).
+        let mut rails: Vec<u32> = edges.iter().chain(&fresh).copied().collect();
+        let mut rail_nodes: Vec<u32> = rails
+            .iter()
+            .filter(|&&e| (e as usize) < self.edge_count() && d.recut_only.binary_search(&e).is_err())
+            .flat_map(|&e| [self.edge_a[e as usize], self.edge_b[e as usize]])
+            .collect();
+        rail_nodes.sort_unstable();
+        rail_nodes.dedup();
+        for n in rail_nodes {
+            if self.node_ok(n) {
+                for &c in self.node_ports[n as usize].ends() {
+                    rails.push(c >> 1);
+                }
+            }
+        }
+        rails.sort_unstable();
+        rails.dedup();
+        if let Some(mut ids) = self.track_changes.take() {
+            ids.extend(&rails);
+            // A station at an otherwise unchanged joint can stop platform continuation.
+            for &n in t.nodes.iter().chain(&t.stations) {
+                if let Some(ports) = self.node_ports.get(n as usize) {
+                    ids.extend(ports.ends().iter().map(|c| c >> 1));
+                }
+            }
+            // Construction changes the built flag on every push, even when its geometry stays put.
+            for &n in &t.stations {
+                ids.extend(self.stored_spread(n).iter().map(|p| p.piece));
+            }
+            self.track_changes = Some(ids);
+        }
+        d.rails = rails;
         d.edges = edges;
         d.nodes = nodes;
         d
@@ -170,38 +400,39 @@ impl Network {
         let i = n as usize;
         let ports = self.node_ports[i];
         if ports.n == 0 {
-            // T-3378: a BRT station's platform lies along its road
-            self.node_heading[i] = self.node_road[i].unwrap_or(0.0);
-            self.node_moves[i] = Moves::default();
+            // T-3378: a BRT station's platform lies along its road; T-4035: an anchor's along its piece a to b
+            self.node_heading[i] = match self.anchor_of(n).filter(|a| self.edge_ok(a.0)) {
+                Some((e, mid)) => geom::pos_at(self.edge_pieces(e), mid.clamp(0.0, self.edge_len[e as usize])).2,
+                None => self.station_road(i as u32).unwrap_or(0.0),
+            };
             return;
         }
         let (nx, ny) = (self.node_x[i], self.node_y[i]);
-        // Outward heading of each end; the lowest end defines the node's heading (its side B).
-        let mut out_th = [0.0f64; MAX_PORTS];
-        let mut lat = [0.0f64; MAX_PORTS];
+        let mut out = [None; MAX_PORTS];
         for (k, &c) in ports.ends().iter().enumerate() {
-            let (e, which) = (c >> 1, c & 1);
-            let pcs = self.edge_pieces(e);
-            if pcs.is_empty() {
-                continue;
-            }
-            out_th[k] = if which == 0 { geom::pos_at(pcs, 0.0).2 } else { geom::pos_at(pcs, self.edge_len[e as usize]).2 + PI };
+            out[k] = self.end_bearing(c);
         }
-        let h = out_th[0];
+        let mut h = node_axis(out.iter().flatten().copied());
+        if let Some(d) = self.home_end_heading(n) {
+            if (h - d).cos() < 0.0 {
+                h = geom::wrap(h + PI);
+            }
+        }
         self.node_heading[i] = h;
+        let mut lat = [0.0f64; MAX_PORTS];
         let (hc, hs) = (h.cos(), h.sin());
         let mut p = ports;
         for (k, &c) in ports.ends().iter().enumerate() {
             let (e, which) = (c >> 1, c & 1);
             let pcs = self.edge_pieces(e);
             let len = self.edge_len[e as usize];
-            p.side[k] = if (out_th[k] - h).cos() > 0.0 { 1 } else { 0 };
+            p.side[k] = end_side(out[k].unwrap_or(0.0), h);
             if pcs.is_empty() {
                 continue;
             }
-            let d = len.min(200.0);
+            let d = len.min(RANK_D);
             let (px, py, _) = if which == 0 { geom::pos_at(pcs, d) } else { geom::pos_at(pcs, len - d) };
-            lat[k] = hc * (py - ny) - hs * (px - nx);
+            lat[k] = hc * (py - ny) - hs * frame::wrap_dx(px - nx);
         }
         for side in 0..2u8 {
             let mut idx: Vec<usize> = (0..ports.n as usize).filter(|&k| p.side[k] == side).collect();
@@ -213,13 +444,59 @@ impl Network {
         self.node_ports[i] = p;
     }
 
+    /// Heading of `n`'s home piece at its `Where::End` if live and fitted.
+    fn home_end_heading(&self, n: u32) -> Option<f64> {
+        let (e, w @ Where::End(_)) = self.home_of(n)? else { return None };
+        if !self.edge_ok(e) {
+            return None;
+        }
+        let pcs = self.edge_pieces(e);
+        if pcs.is_empty() {
+            return None;
+        }
+        Some(geom::pos_at(pcs, w.s(self.edge_len[e as usize])).2)
+    }
+
+    /// The bearing leaving its node along node-side end `c` (`edge << 1 | end`), None while its piece has no shape.
+    pub(crate) fn end_bearing(&self, c: u32) -> Option<f64> {
+        let (e, which) = (c >> 1, c & 1);
+        let pcs = self.edge_pieces(e);
+        if pcs.is_empty() {
+            return None;
+        }
+        Some(if which == 0 { geom::pos_at(pcs, 0.0).2 } else { geom::pos_at(pcs, self.edge_len[e as usize]).2 + PI })
+    }
+
+    /// T-5121 / T-5261: true when `(e, f)` is a crossover or tail-merge single against one of its host pieces,
+    /// or two such singles sharing a host piece, so centreline overlaps between them are skipped.
+    fn crossover_pair_exempt(&self, e: u32, f: u32) -> bool {
+        let ce = self.host_run(e);
+        if ce.as_ref().is_some_and(|r| r.chain.iter().any(|&(x, _)| x == f)) {
+            return true;
+        }
+        let cf = self.host_run(f);
+        if cf.as_ref().is_some_and(|r| r.chain.iter().any(|&(x, _)| x == e)) {
+            return true;
+        }
+        match (ce, cf) {
+            (Some(re), Some(rf)) => re.chain.iter().any(|&(x, _)| rf.chain.iter().any(|&(y, _)| x == y)),
+            _ => false,
+        }
+    }
+
     pub(super) fn find_crossings(&mut self, e: u32, f: u32, changed: &mut Vec<[f64; 3]>) {
+        // The matching axis and exact mark position must be independent of which side was edited.
+        let (e, f) = (e.min(f), e.max(f));
         let (ie, i_f) = (e as usize, f as usize);
         if self.edge_sep[ie] && self.edge_sep[i_f] {
             return;
         }
+        if e != f && self.crossover_pair_exempt(e, f) {
+            return;
+        }
         let mut hits = vec![];
-        cross::intersect_alignments(self.edge_pieces(e), self.edge_pieces(f), e == f, &mut hits);
+        let moved = cross::same_copy(self.edge_pieces(e), self.edge_pieces(f));
+        cross::intersect_alignments(self.edge_pieces(e), moved.as_deref().unwrap_or(self.edge_pieces(f)), e == f, &mut hits);
         if hits.is_empty() {
             return;
         }
@@ -227,17 +504,19 @@ impl Network {
             .into_iter()
             .filter(|&n| e != f && (n == self.edge_a[i_f] || n == self.edge_b[i_f]))
             .collect();
-        for (s1, s2, overlap) in hits {
-            let (x, y, _) = geom::pos_at(self.edge_pieces(e), s1);
-            if shared.iter().any(|&n| (self.node_x[n as usize] - x).hypot(self.node_y[n as usize] - y) < SHARED_NODE_CLEAR * self.k_at(y)) {
-                continue;
+        let (v1, v2) = (self.edge_vert(e), self.edge_vert(f));
+        let eligible = |s1, s2, x: f64, y: f64| {
+            if shared.iter().any(|&n| frame::wrap_dx(self.node_x[n as usize] - x).hypot(self.node_y[n as usize] - y) < SHARED_NODE_CLEAR * self.k_at(y)) {
+                return None;
             }
-            let (v1, v2) = (self.edge_vert(e), self.edge_vert(f));
             let (z1, z2) = (geom::height_at(v1, s1), geom::height_at(v2, s2));
             let dz = (z1 - z2).abs();
-            if dz >= LEVEL_H - 1e-6 {
-                continue;
-            }
+            (dz < LEVEL_H - 1e-6).then_some((z1, dz))
+        };
+        let mut candidates = vec![];
+        for (s1, s2, overlap) in hits {
+            let (x, y, _) = geom::pos_at(self.edge_pieces(e), s1);
+            let Some((z1, dz)) = eligible(s1, s2, x, y) else { continue };
             let kind = if overlap {
                 CrossKind::Overlap
             } else if dz < 1e-6 && !geom::on_ramp(v1, s1 - 1.0, s1 + 1.0) && !geom::on_ramp(v2, s2 - 1.0, s2 + 1.0) {
@@ -245,9 +524,24 @@ impl Network {
             } else {
                 CrossKind::Bad
             };
-            let (e1, s1, e2, s2) = if e <= f { (e, s1, f, s2) } else { (f, s2, e, s1) };
-            self.crossings.push(Crossing { e1, s1, e2, s2, x, y, kind });
-            changed.push([x, y, self.crossing_trams(e1, e2) as f64]);
+            let x = if self.frame.scaled() { frame::canon_x(x) } else { x };
+            candidates.push((Crossing { e1: e, s1, e2: f, s2, x, y, kind }, false));
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        // Several rails can confirm the same crossing, but one rail hit cannot confirm two.
+        for (s, t, _, x, y) in self.rail_hits(e, f) {
+            if eligible(s, t, x, y).is_some() {
+                let distance = |c: &Crossing| (c.s1 - s).abs();
+                candidates.iter_mut().min_by(|a, b| distance(&a.0).total_cmp(&distance(&b.0))).unwrap().1 = true;
+            }
+        }
+        for (c, confirmed) in candidates {
+            if confirmed {
+                changed.push([c.x, c.y, self.crossing_trams(e, f) as f64]);
+                self.crossings.push(c);
+            }
         }
     }
 
@@ -311,4 +605,70 @@ impl Network {
     }
 
     // ---------------------------------------------------------------- validity
+}
+
+/// A move or turn from a track end, as the piece end code and track id it leaves on.
+type MoveSeen = (u32, u32);
+
+/// One track end at a piece end: its track id, whether trains arrive and leave on it, its place across the node, and
+/// its moves and turns.
+type TrackSeen = (u32, bool, bool, f32, Vec<MoveSeen>, Vec<MoveSeen>);
+
+/// T-4249: what a line through a node reads of one piece end there (the compile's `NodeTracks`): its end code, side
+/// and rank, and its track ends.
+type EndSeen = (u32, u8, u8, Vec<TrackSeen>);
+
+/// `p` the ports `nt` was compiled with.
+fn ends_seen(p: &Ports, nt: &NodeTracks) -> Vec<EndSeen> {
+    let to = |list: &[(u8, u8)], a: usize| -> Vec<MoveSeen> {
+        list.iter().filter(|m| m.0 as usize == a).filter_map(|m| nt.ends.get(m.1 as usize)).filter(|y| (y.port as usize) < p.n as usize).map(|y| (p.end[y.port as usize], y.track.0)).collect()
+    };
+    (0..p.n as usize)
+        .map(|j| {
+            let tracks = nt.ends.iter().enumerate().filter(|(_, x)| x.port as usize == j).map(|(a, x)| (x.track.0, x.arrive, x.leave, x.pos, to(&nt.moves, a), to(&nt.turns, a))).collect();
+            (p.end[j], p.side[j], p.rank[j], tracks)
+        })
+        .collect()
+}
+
+/// The same end before and after, its moves compared over the ends there both times: an end added or removed is
+/// track set (`Touch::edges`), and moves into it are no line's yet.
+fn same_end(b: &EndSeen, a: &EndSeen, before: &[EndSeen], after: &[EndSeen]) -> bool {
+    let kept = |c: u32| before.iter().any(|x| x.0 == c) && after.iter().any(|x| x.0 == c);
+    let both = |v: &[MoveSeen]| v.iter().filter(|m| kept(m.0)).copied().collect::<Vec<MoveSeen>>();
+    let same_track = |x: &TrackSeen, y: &TrackSeen| (x.0, x.1, x.2, x.3) == (y.0, y.1, y.2, y.3) && both(&x.4) == both(&y.4) && both(&x.5) == both(&y.5);
+    b.0 == a.0 && (b.1, b.2) == (a.1, a.2) && b.3.len() == a.3.len() && b.3.iter().zip(&a.3).all(|(x, y)| same_track(x, y))
+}
+
+/// T-5600: a node's axis, from where all its track ends run and nothing else, so renumbering its pieces cannot turn it:
+/// the mean line of their bearings (doubled angles averaged, then halved), pointed the way `one_for_travel` calls along.
+/// Ends with no common line (at right angles) take the most east-west line among their own, by bearing too.
+fn node_axis(bearings: impl Iterator<Item = f64> + Clone) -> f64 {
+    let along = |th: f64| if one_for_travel(th) == 1 { th } else { th + PI };
+    let (sx, sy) = bearings.clone().fold((0.0, 0.0), |(x, y), th| (x + (2.0 * th).cos(), y + (2.0 * th).sin()));
+    if sx.hypot(sy) > 1e-9 {
+        return along(0.5 * sy.atan2(sx));
+    }
+    bearings.map(along).max_by(|a, b| a.cos().total_cmp(&b.cos()).then(a.sin().total_cmp(&b.sin()))).unwrap_or(0.0)
+}
+
+/// The side of a node with axis `h` that an end leaving it along `th` is on: 1 along the axis, else 0.
+pub(crate) fn end_side(th: f64, h: f64) -> u8 {
+    if (th - h).cos() > 0.0 { 1 } else { 0 }
+}
+
+#[cfg(test)]
+mod axis_tests {
+    use super::*;
+
+    /// T-5600 (F1): two ends kinked 3 degrees across due north, at 89 and 272 degrees, give one axis whichever comes
+    /// first (the lowest end's bearing pointed east gave 89 one way round and 272 the other), and each end its side.
+    #[test]
+    fn a_node_axis_is_the_same_in_any_order_of_its_ends() {
+        let ends = [89f64.to_radians(), 272f64.to_radians()];
+        let (h, g) = (node_axis(ends.iter().copied()), node_axis(ends.iter().rev().copied()));
+        assert!((h - g).sin().abs() < 1e-12 && (h - g).cos() > 0.0, "{h} {g}");
+        assert_eq!(ends.map(|th| end_side(th, h)), ends.map(|th| end_side(th, g)));
+        assert_ne!(end_side(ends[0], h), end_side(ends[1], h), "one end each side");
+    }
 }

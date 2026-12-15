@@ -1,0 +1,327 @@
+"""Tests for brief.py's line-limit warning (T-5552), gates line (T-5701) and what it collects by task id (T-5845).
+
+Run from the maps root:
+    venv\Scripts\python.exe -m unittest trainworld/tools/test_brief.py
+"""
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import brief  # noqa: E402
+import tasks  # noqa: E402
+import testroot  # noqa: E402
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+ROOT = os.path.dirname(HERE)
+
+
+class GateLine(unittest.TestCase):
+    def test_changes_are_the_gates_own(self):
+        with open(os.path.join(ROOT, "checks", "gates.mjs"), encoding="utf-8") as f:
+            listed = re.search(r"export const CHANGES = \[(.*?)\];", f.read()).group(1)
+        self.assertEqual(brief.CHANGES, tuple(re.findall(r"\w+", listed)))
+
+    def line(self, kind, change=None):
+        return brief.gate_line(argparse.Namespace(change=change), kind)
+
+    def test_names_the_change_when_known(self):
+        self.assertTrue(self.line("Tooling").endswith("gates.mjs --change tooling"))
+        self.assertTrue(self.line("App logic", "feature").endswith("--change feature"))
+        self.assertIn("--change <kind> <kind> is what the work is: fix,", self.line("App logic"))
+
+
+class FiledUnderTheId(unittest.TestCase):
+    """Everything filed about a task reaches the brief by its id (T-5845)."""
+
+    def setUp(self):
+        self.root = testroot.make(self)
+        self.art = self.root.parent / "artifacts" / "trainworld"
+        self.write("TASKS.md", "# Tasks\n\n- T-100 [P1] {L:checks} {after:T-90} The task\n  - Context: see notes/T-80-plan.md\n"
+                               "- T-1000 [P1] Another\n")
+
+    def write(self, rel, body, base=None):
+        p = (base or self.root) / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+        return p
+
+    def brief(self, kind="tooling", her_words=None):
+        a = argparse.Namespace(task="T-100", kind=kind, model="m", tree="t100", port=6100, ids="none", decisions=None,
+                               her_words=her_words, invariant=False, todo=None, change=None)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            out = brief.build(a, str(self.root))
+        return out, err.getvalue()
+
+    def test_goal_sentence_in_brief(self):
+        self.write("GOALS.md", "## Track\n5. Stay put.\n")
+        self.write("TASKS.md", "- T-100 [P1] {L:checks} {goal:T5} The task\n  - Context: Her words.\n")
+        out, _ = self.brief()
+        self.assertIn("Serves goal T5: Stay put.", out)
+        self.assertIn("what of T5 is still untrue", out)
+
+    def test_nothing_filed_nothing_added(self):
+        out, err = self.brief()
+        for absent in ("Plan:", "Other plans", "Earlier findings", "repeat ask", "Her words", "Edit time"):
+            self.assertNotIn(absent, out)
+        self.assertEqual(err, "")
+        a = argparse.Namespace(task="T-100", tree="t100", model="m", out=None)
+        launch, _, notes = brief.launch_lines(str(self.root), a)
+        self.assertIn("--files '<files>' --trivial \"<why>\"", launch)
+        self.assertIn('no plan with a "Production files" heading', notes[0])
+
+    def test_vite_line_only_for_claude_builders(self):
+        for model, expect in (("opus", True), ("sonnet", True), ("gpt-6.3-astra", False), ("gemini-4-neon-medium", False)):
+            a = argparse.Namespace(task="T-100", kind="tooling", model=model, tree="t100", port=6100, ids="none",
+                                   decisions=None, her_words=None, invariant=False, todo=None, change=None)
+            out = brief.build(a, str(self.root))
+            if expect:
+                self.assertIn("Vite port 6100: node trainworld/checks/dev-nowatch.mjs 6100.", out, model)
+                self.assertIn("Stop your Vite", out, model)
+            else:
+                self.assertNotIn("dev-nowatch.mjs", out, model)
+                self.assertNotIn("Stop your Vite", out, model)
+
+    def test_plan_approved_only_with_a_passing_check(self):
+        self.write("notes/T-100-plan.md", "plan")
+        self.assertNotIn("--trivial", brief.launch_lines(str(self.root), argparse.Namespace(task="T-100", tree="t100", model="m", out=None))[0])
+        out, err = self.brief()
+        self.assertIn("Plan: trainworld/notes/T-100-plan.md is a draft plan", out)
+        self.assertIn("T-100's plan has no passing check", err)
+        self.write("notes/T-100-check.md", "VERDICT: simpler exists: one file\n")
+        self.assertIn("draft plan", self.brief()[0])
+        self.write("notes/T-100-check.md", "# Check\nVERDICT: simplest\nedit time ok\n")
+        out, err = self.brief()
+        self.assertIn("Plan: trainworld/notes/T-100-plan.md is approved and newer than the task text.", out)
+        self.assertIn("take the route that keeps the settled parts", out)
+        self.assertIn("Fix every gap its check lists (trainworld/notes/T-100-check.md)", out)
+        self.assertEqual(err, "")
+
+    def test_names_plans_the_entry_mentions_and_its_after_tasks(self):
+        self.write("notes/T-80-plan.md", "plan")
+        self.write("notes/T-90-plan.md", "plan")
+        self.write("notes/T-90-check.md", "VERDICT: simplest")
+        out, err = self.brief()
+        self.assertIn("Other plans this task shares or follows (read what touches it): trainworld/notes/T-80-plan.md (draft plan), "
+                      "trainworld/notes/T-90-plan.md (approved).", out)
+        self.assertIn("T-80's plan has no passing check", err)
+        self.assertNotIn("T-90's plan", err)
+
+    def test_earlier_findings_newest_first_capped_with_their_verdicts(self):
+        for i in range(7):
+            p = self.write(f"review/t100-diag-{i}.md", f"# diag\nVERDICT: FAIL {i}\n", self.art)
+            os.utime(p, (1000 + i, 1000 + i))
+        os.utime(self.write("gemini/t100-review-2026.md", "no verdict here", self.art), (2000, 2000))
+        self.write("gemini/t100-notes.md", "not a review", self.art)
+        os.utime(self.write("claude-reviews/T-100-2026.md", "**VERDICT: PASS**", self.art), (3000, 3000))
+        self.write("review/t1000-other.md", "VERDICT: other task", self.art)
+        out = self.brief()[0]
+        listed = re.findall(r"^- .*$", out, re.M)
+        self.assertEqual(len(listed), brief.FILED_CAP)
+        self.assertIn("claude-reviews/T-100-2026.md: **VERDICT: PASS**", listed[0])
+        self.assertTrue(listed[1].endswith("gemini/t100-review-2026.md"))
+        self.assertTrue(listed[2].endswith("review/t100-diag-6.md: VERDICT: FAIL 6"))
+        self.assertNotIn("t1000", out)
+        self.assertNotIn("t100-notes", out)
+
+    def test_pastes_the_repeats_entry_naming_the_task(self):
+        self.write("notes/repeats.md", "# Repeat asks\n\nThe next brief carries the whole entry.\n\n## Other\n- Open: T-1000.\n\n"
+                                       "## Gaps in drawn lines\n- Her words: gaps.\n- Open: `T-100` [P1].\n")
+        out = self.brief()[0]
+        self.assertIn("start by saying why the last fix didn't reach her", out)
+        self.assertIn("## Gaps in drawn lines\n- Her words: gaps.\n- Open: `T-100` [P1].\n", out)
+        self.assertNotIn("## Other", out)
+
+    def test_her_words_naming_the_task_capped(self):
+        words = "".join(f"- ~16:{i:02}: \"word {i}\" -> T-100\n" for i in range(7))
+        self.write("notes/handoff.md", "# Handoff\n\n## Next\n1. T-100 running.\n\n## Her words (12-08)\n" + words
+                   + "- ~15:00: \"about T-1000\"\n")
+        out = self.brief()[0]
+        self.assertIn("Her words on T-100 (trainworld/notes/handoff.md, newest first):\n- ~16:00: \"word 0\"\n", out)
+        self.assertIn("word 4", out)
+        self.assertNotIn("word 5", out)
+        self.assertNotIn("-> T-100", out)
+        self.assertNotIn("T-100 running", out)
+        self.assertNotIn("T-1000", out)
+        # --her-words replaces the handoff.md scrape
+        out_flag = self.brief(her_words=["exact quote"])[0]
+        self.assertIn("Her words on T-100: exact quote\n", out_flag)
+        self.assertNotIn("word 0", out_flag)
+
+        # multi-" -> " line stays intact (not mangled)
+        self.write("notes/handoff.md", "# Handoff\n\n## Her words (12-09)\n- ~16:00: \"yes\" -> T-100 -> notes/T-100-check.md\n")
+        self.assertIn("- ~16:00: \"yes\" -> T-100 -> notes/T-100-check.md", self.brief()[0])
+
+    def test_opens_with_purpose_and_has_simpler_and_settled_fate_lines(self):
+        self.write("LINES.md", "# Lines\n\n- checks | Tool checks | Desc.\n")
+        self.write("CLAUDE.md", "| Kind of change | In your tree |\n|---|---|\n| Trip figures, sim | Rust tests |\n")
+        self.write("TASKS.md", "# Tasks\n\n- T-100 [P1] {L:checks} {after:T-90} The task\n"
+                               "  - Context: why this matters\n"
+                               "  - Goal: what is true when done\n"
+                               "- T-101 [P2] {L:checks} {after:T-100} Next step\n")
+        out = self.brief()[0]
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("Task T-100: The task."))
+        self.assertEqual(lines[1], "Context: why this matters")
+        self.assertEqual(lines[2], "Goal: what is true when done")
+        self.assertEqual(lines[3], "Part of: line checks (Tool checks); waited on by T-101.")
+        self.assertTrue(lines[4].startswith("Kind: Tooling."))
+        self.assertIn("a settled part or goal item didn't land, it is `Fate: left`", out)
+        self.assertIn("'Simpler than the plan: no'", out)
+        # Named-test strictness in Code written first stays unchanged
+        sim_out = self.brief(kind="sim")[0]
+        self.assertIn("A test your plan names keeps the expected results the plan gives it", sim_out)
+
+    def test_edit_time_line_reads_the_plan_checks_question(self):
+        line = brief.edit_time_line(ROOT, brief.KINDS["edit"])
+        self.assertEqual(len(line), 1)
+        self.assertIn("a whole-world scan inside a loop over stops, pairs or lines; a cache or cheap gate skipped", line[0])
+        self.assertEqual(brief.edit_time_line(ROOT, brief.KINDS["ui"]), [])
+        self.assertEqual([len(brief.edit_time_line(ROOT, brief.KINDS[k])) for k in ("sim", "logic")], [1, 1])
+
+
+class LineLimitWarning(unittest.TestCase):
+    def test_names_only_files_over_the_limit(self):
+        w = brief.line_limit_warning(ROOT, ["fix sim/src/diagram.rs and tools/brief.py"])
+        self.assertEqual(len(w), 1)
+        self.assertTrue(w[0].startswith("sim/src/diagram.rs is "))
+        self.assertIn("over the 2,000-line limit", w[0])
+
+    def test_nothing_mentioned_no_warning(self):
+        self.assertEqual(brief.line_limit_warning(ROOT, ["no paths here", ""]), [])
+
+
+class CommittedPlan(unittest.TestCase):
+    """Both brief.py and tasks.py launch refuse an untracked or modified plan/check file (T-5908)."""
+
+    def setUp(self):
+        self.root = testroot.make(self)
+        self.maps = self.root.parent
+        self.git("init", "-q", "-b", "master")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        (self.maps / ".gitignore").write_text("/artifacts/trainworld/\n", encoding="utf-8")
+        (self.root / "TASKS.md").write_text(
+            "# Tasks\n\n- T-100 [P1] {L:checks} The task\n  - Context: see notes/T-80-plan.md\n"
+            "- T-200 [P1] {L:checks} Shared artifact plan\n  - Context: Plan: artifacts/trainworld/review/shared.md.\n",
+            encoding="utf-8",
+        )
+        (self.root / "notes" / "board-live.json").write_text(json.dumps({"agents": [], "upnext": []}), encoding="utf-8")
+        self.git("add", ".gitignore", "trainworld/TASKS.md")
+        self.git("commit", "-q", "-m", "base")
+        self.r = tasks.Root(str(self.root))
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.maps), *args], check=True, capture_output=True, creationflags=NO_WINDOW)
+
+    def write(self, rel, body, base=None):
+        p = (base or self.root) / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+        return p
+
+    def build_brief(self, tid="T-100"):
+        a = argparse.Namespace(task=tid, kind="tooling", model="m", tree="t100", port=6100, ids="none", decisions=None,
+                               invariant=False, todo=None, change=None)
+        with contextlib.redirect_stderr(io.StringIO()):
+            return brief.build(a, str(self.root))
+
+    def launch(self, tid="T-100", tree="t100"):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch.object(tasks, "overlap_refusal", return_value=""):
+            code = tasks.cmd_launch(self.r, SimpleNamespace(
+                names=[tree], task=tid, tree=tree, model=None, diagnosis=None))
+        return code, buf.getvalue()
+
+    def test_refuses_untracked_and_modified_plan_or_check(self):
+        self.write("notes/T-100-plan.md", "plan\n")
+        self.write("notes/T-100-check.md", "VERDICT: simplest\n")
+        # both untracked
+        with self.assertRaises(SystemExit) as cm:
+            self.build_brief()
+        self.assertIn("commit ", str(cm.exception))
+        self.assertIn("trainworld/notes/T-100-plan.md", str(cm.exception))
+        code, out = self.launch()
+        self.assertEqual(code, 2)
+        self.assertIn("commit ", out)
+        self.assertIn("trainworld/notes/T-100-plan.md", out)
+
+        # plan committed, check still untracked
+        self.git("add", "trainworld/notes/T-100-plan.md")
+        self.git("commit", "-q", "-m", "plan")
+        with self.assertRaises(SystemExit) as cm:
+            self.build_brief()
+        self.assertIn("commit trainworld/notes/T-100-check.md first", str(cm.exception))
+        code, out = self.launch()
+        self.assertEqual(code, 2)
+        self.assertIn("commit trainworld/notes/T-100-check.md first", out)
+
+        # both committed: brief and launch both pass
+        self.git("add", "trainworld/notes/T-100-check.md")
+        self.git("commit", "-q", "-m", "check")
+        self.assertIn("Plan: trainworld/notes/T-100-plan.md is approved", self.build_brief())
+        code, out = self.launch()
+        self.assertEqual(code, 0, out)
+        tasks.release(self.r, {"t100"}, match_tree=False)
+
+        # unstaged edit to plan: refused
+        self.write("notes/T-100-plan.md", "plan v2\n")
+        with self.assertRaises(SystemExit) as cm:
+            self.build_brief()
+        self.assertIn("commit trainworld/notes/T-100-plan.md first", str(cm.exception))
+        code, out = self.launch()
+        self.assertEqual(code, 2)
+        self.assertIn("commit trainworld/notes/T-100-plan.md first", out)
+
+        # staged but not committed edit to plan: still refused
+        self.git("add", "trainworld/notes/T-100-plan.md")
+        with self.assertRaises(SystemExit) as cm:
+            self.build_brief()
+        self.assertIn("commit trainworld/notes/T-100-plan.md first", str(cm.exception))
+        self.assertEqual(self.launch()[0], 2)
+
+        # committed again, but shared plan is untracked: brief refuses
+        self.git("commit", "-q", "-m", "plan v2")
+        self.write("notes/T-80-plan.md", "shared\n")
+        with self.assertRaises(SystemExit) as cm:
+            self.build_brief()
+        self.assertIn("commit trainworld/notes/T-80-plan.md first", str(cm.exception))
+
+    def test_launch_lines_are_complete_from_the_plans_production_files(self):
+        self.write("sim/src/a.rs", "type Alias = u8;\nfn one() {}\nfn two() {}\n")
+        self.git("add", "trainworld/sim")
+        self.git("commit", "-q", "-m", "code")
+        self.write("notes/T-100-plan.md", "# Plan\n\n## Production files (for --files)\nPlus wasm/a_tests.rs.\n```\n"
+                                          "trainworld/sim/src/a.rs#Alias#one#missing,trainworld/sim/src/new.rs#fresh\n"
+                                          "app/src/i18n/en.json\ntrainworld/docs/x.md, trainworld/changelog/next.json\n```\n"
+                                          "`sim/src/a.rs` is also T-9's.\n\n## Estimate\n`sim/src/other.rs#far`\n")
+        for folder in ("app", "docs", "changelog"):
+            (self.root / folder).mkdir()
+        a = argparse.Namespace(task="T-100", tree="t100", model="gemini-4-neon-medium", out="b.md")
+        launch, start, notes = brief.launch_lines(str(self.root), a)
+        self.assertTrue(launch.endswith("tasks.py launch t100 --task T-100 --tree t100 --model gemini-4-neon-medium --files "
+                                        "'trainworld/sim/src/a.rs#Alias#one,trainworld/sim/src/new.rs#*,trainworld/app/src/i18n/en.json'"), launch)
+        self.assertTrue(start.endswith(f'gemini_agent.py start t100 --brief "{os.path.abspath("b.md")}" --task T-100 --tree t100 '
+                                       "--new-tree --model gemini-4-neon-medium"), start)
+        self.assertEqual(notes, ["left out of --files, not in master's file: trainworld/sim/src/a.rs#missing",
+                                 "left out of --files, not a path from trainworld/: wasm/a_tests.rs"])
+
+    def test_gitignored_artifact_plan_allowed(self):
+        self.write("artifacts/trainworld/review/shared.md", "plan\nVERDICT: simplest\n", base=self.maps)
+        code, out = self.launch(tid="T-200", tree="t200")
+        self.assertEqual(code, 0, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

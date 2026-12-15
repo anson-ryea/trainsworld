@@ -3,9 +3,8 @@
 import { useEffect, useState } from "preact/hooks";
 import { clock } from "../../game/clock";
 import { t as tr, tNumber } from "../../i18n";
-import { tipMutedLine } from "../tip";
 import { mobileDevice } from "../../workers/deviceMemory";
-import { lineDemand } from "../../game/demand";
+import { stationDemand } from "../../game/demand";
 import { area, count, distance, duration, levelLabel, money, roughDistance } from "../../game/format";
 import { groundDist, groundScale } from "../../game/coords";
 import { outlineArea } from "../../game/buildings";
@@ -17,33 +16,43 @@ import type { BuildingInput, LineInput, StationInput } from "../../game/types";
 import { complexOf, inComplexView, openAlone } from "../../game/complexView";
 import { complexNow, waitToward, type ComplexNow } from "../../game/complexLive";
 import { LINK_MAX_M } from "../../game/complexes";
-import { linking, linksAmong, unlink } from "../../game/links";
-import { selection, TRAM_PLATFORM } from "../../game/ui";
+import { cancelLink, joining, linking, linksAmong, startJoin, stationNodes, unlink } from "../../game/links";
+import { shiftAt } from "../../game/localTime";
+import { copyStationLayout } from "../../game/stationLayout";
+import { display, selection, TRAM_PLATFORM } from "../../game/ui";
 import { TRAM_STOP_UPKEEP } from "../../game/trackKinds";
 import { vehicleOf } from "../../game/vehicle";
-import { edit, linesAt, say, stationNames, stationsById, world } from "../../game/world";
+import { edit, linesAt, say, stationNames, stationsById, stopLabel, world } from "../../game/world";
+import { platformRefusal } from "../../game/issues";
 import { live } from "../../map/live";
 import { removeThing } from "../../game/remove";
-import { shownStation } from "../../map/stationAhead";
+import { heldPlatformVersion, refreshBlueprintQuote } from "../../game/quotes";
+import { heldStationBox, shownStation } from "../../map/stationAhead";
 import { CAR_M, nextLeavingAt, platformsAt, stepPlatform } from "../../game/boarding";
 import { carsText } from "./schedule";
-import { today, useToday, type LineToday } from "../../game/today";
+import { lineBoardingsAt, today, useToday, type LineToday } from "../../game/today";
+import { stationLineOrder } from "../stationLines";
+import { sortByLine, sortLines } from "../../game/placeLineOrder";
 import { moneyState } from "../../game/money";
 import { nodeUpkeepOf } from "../../game/regionMoney";
 import { Actions, Built, Chip, Icon, Row, Stepper } from "../widgets";
 import { nextSuggestion } from "../../map/stationNames";
 import { NameEdit } from "./NameEdit";
-import { RENAME_KEY } from "../toolKeys";
+import { StationConnections } from "./BusConnections";
+import { pickTool, RENAME_KEY } from "../toolKeys";
 import { complexTitle } from "../../game/complexLead";
 import { locateStation } from "../locate";
 import { ComplexMap } from "./ComplexMap";
 import { ClosestStations } from "./ClosestStations";
 import { PurposeSplit } from "./PurposeSplit";
 import { StationUpgrades, TerminalButton } from "./StationUpgrades";
-import { PlatformTracks } from "../ToolBar";
-import { StationSides } from "./StationSides";
+import { PlatformPicture, pictureHeld, pictureStations, usePicture, type Picture } from "./PlatformPicture";
+import { scheduleShown } from "./SchedulePanel";
+import { DeparturesToday, timetableNodes } from "./StationTimetable";
 import { FareZoneRow } from "../FareZoneParts";
 import { fareAreas } from "../../game/fareZonePaint";
+import { movePlanRootForNodes } from "../../map/movePlan";
+import { MovePlanActions } from "./MovePlanActions";
 
 /** Open station `m` on its own, in station view, from its complex (T-246, T-249). */
 function openStation(m: string) {
@@ -70,39 +79,40 @@ interface ComplexRow {
 /** Bullets a station's row shows before the "+" (as the line view's stop rows do). */
 const ROW_CHIPS = 3;
 
-function complexRows(members: string[], lines: LineInput[], byId: Map<string, StationInput>, now: ComplexNow | null, today: Map<string, LineToday>): ComplexRow[] {
+function complexRows(members: string[], lines: LineInput[], byId: Map<string, StationInput>, now: ComplexNow | null, today: Map<string, LineToday>, sortLines: (ls: readonly LineInput[]) => LineInput[]): ComplexRow[] {
   const rows: ComplexRow[] = [];
   for (const m of members) {
     const station = byId.get(m);
     if (!station) continue;
-    const byName = new Map<string, { l: LineInput; n: number }>();
-    let boardings = 0, todayB: number | null = null;
+    const byName = new Map<string, LineInput>(), seen = new Set<string>();
+    const boardings = stationDemand(m)?.boardings ?? 0;
+    let todayB: number | null = null;
     for (const l of lines) {
-      const t = today.get(l.id);
-      l.stops.forEach((st, k) => {
-        if (st !== m) return;
-        const n = lineDemand(l.id)?.boardings[k] ?? 0;
-        boardings += n;
-        if (t) todayB = (todayB ?? 0) + (t.stops[k] ?? 0);
-        const have = byName.get(l.name);
-        byName.set(l.name, { l: have?.l ?? l, n: (have?.n ?? 0) + n });
-      });
+      if (!l.stops.includes(m)) continue;
+      const p = l;
+      if (!byName.has(p.name)) byName.set(p.name, p);
+      if (seen.has(p.id)) continue;
+      seen.add(p.id);
+      const t = today.get(p.id);
+      if (t) todayB = (todayB ?? 0) + lineBoardingsAt(p, t, m);
     }
-    const own = [...byName.values()].sort((a, b) => b.n - a.n);
-    const first = own[0] && world.peek()?.lineStats[own[0].l.id];
+    const own = sortLines([...byName.values()]);
+    const first = own[0] && world.peek()?.lineStats[own[0].id];
     const vehicle = first ? vehicleOf(first) : "train";
     const qs = (now?.queues ?? []).filter((q) => q.station === m);
     const waiting = now && now.platforms.size && own.length ? qs.reduce((a, q) => a + q.waiting, 0) : null;
     const p = now?.platforms.get(m);
     const full = qs.some((q) => q.leftBehind) || (!!p && Math.max(p.side[0], p.side[1]) >= p.room);
     rows.push({
-      station, lines: own.map((x) => x.l), built: station.built, waiting, full, boardings, today: todayB,
+      station, lines: own, built: station.built, waiting, full, boardings, today: todayB,
       waitTip: waiting === null ? tr("stationInspector.noTrain", { vehicle })
         : [...waitToward(qs).map((w) => (w.to ? tr("complexMap.waitToward", { count: count(w.count), name: w.to }) : tr("complexMap.waitOpen", { count: count(w.count) }))), ...(full ? [tr("stationInspector.leftBehind", { vehicle })] : [])].join("\n"),
     });
   }
   rows.sort((a, b) => b.boardings - a.boardings || a.station.name.localeCompare(b.station.name));
-  return rows;
+  // T-5703: the Lines column reads as the complex's lines, so a picked order moves the stations by their first
+  if (display.value.placeLineOrder === "default") return rows;
+  return [...sortByLine(rows.filter((r) => r.lines.length), (r) => r.lines[0], (r) => r.boardings), ...rows.filter((r) => !r.lines.length)];
 }
 
 /** The complex now (game/complexLive.ts): worked out again every 10 game seconds or so (at most
@@ -133,18 +143,20 @@ function useComplexNow(members: string[]): ComplexNow | null {
 
 /** A station complex as one (T-146): its stations, the lines serving any of them and the
  * boardings at all of them. */
-function ComplexSummary({ id, members }: { id: string; members: string[] }) {
+function ComplexSummary({ id, members, title, shift }: { id: string; members: string[]; title: string; shift: number }) {
   const w = world.value;
   if (!w) return null;
   const inside = new Set(members);
   const lines = w.save.lines.filter((l) => l.stops.some((st) => inside.has(st)));
   const byId = stationsById(w);
+  const shown = lines;
   const now = useComplexNow(members);
   return (
     <>
       <ComplexStations id={id} members={members} lines={lines} byId={byId} now={now} />
       <ComplexMap id={id} members={members} stations={byId} lines={lines} now={now} onOpen={openStation} />
-      {lines.length > 0 && <BoardingsToday lines={lines} at={(l) => l.stops.flatMap((st, k) => (inside.has(st) ? [k] : []))} />}
+      {shown.length > 0 && <BoardingsToday lines={shown} stations={members} />}
+      {shown.length > 0 && <DeparturesToday nodes={timetableNodes(w, id, true)} stationName={title} shift={shift} />}
     </>
   );
 }
@@ -154,7 +166,9 @@ function ComplexSummary({ id, members }: { id: string; members: string[] }) {
  * the station's terminal button. A click on the row opens the station alone; a chip selects its line. Its
  * own component, re-rendered as today's counts move. */
 function ComplexStations({ id, members, lines, byId, now }: { id: string; members: string[]; lines: LineInput[]; byId: Map<string, StationInput>; now: ComplexNow | null }) {
-  const rows = complexRows(members, lines, byId, now, today.value);
+  const w = world.value, tod = today.value;
+  const order = w ? stationLineOrder(w) : null;
+  const rows = complexRows(members, lines, byId, now, tod, (ls) => order ? order.sortLines(ls, (l) => tod.get(l.id)?.riders ?? 0) : [...ls]);
   return (
     <ul class="rows pick complex-stations">
       <li class="cols muted small">
@@ -181,17 +195,21 @@ function ComplexStations({ id, members, lines, byId, now }: { id: string; member
 }
 
 /** A station's or complex's boardings in the past 24 hours (T-446), with the purpose
- * shares; `at`: the stops of each line counted. Its own component, re-rendered as counts move. */
-export function BoardingsToday({ lines, at }: { lines: LineInput[]; at: (l: LineInput) => number[] }) {
+ * shares; `stations`: station ids counted (T-3335, handles quad shares at other stations), or `at`: the
+ * stops of each line counted. Its own component, re-rendered as counts move. */
+export function BoardingsToday({ lines, at, stations }: { lines: LineInput[]; at?: (l: LineInput) => number[]; stations?: string[] }) {
   const t = today.value;
   const known = lines.some((l) => t.has(l.id));
-  const total = lines.reduce((a, l) => a + at(l).reduce((b, k) => b + (t.get(l.id)?.stops[k] ?? 0), 0), 0);
+  const total = stations
+    ? lines.reduce((a, l) => a + stations.reduce((b, s) => b + lineBoardingsAt(l, t.get(l.id), s), 0), 0)
+    : lines.reduce((a, l) => a + (at ? at(l) : []).reduce((b, k) => b + (t.get(l.id)?.stops[k] ?? 0), 0), 0);
+  const scope = stations ? [{ stations }] : lines.map((l) => ({ line: l.id, at: at?.(l) }));
   return (
       <ul class="rows pick">
         <Row label={tr("stationInspector.boardingsToday")} bold>
           {known ? count(total) : ""}
         </Row>
-        <PurposeSplit scope={lines.map((l) => ({ line: l.id, at: at(l) }))} unit={tr("stationInspector.boardingsUnit")} />
+        <PurposeSplit scope={scope} unit={tr("stationInspector.boardingsUnit")} />
       </ul>
   );
 }
@@ -201,13 +219,39 @@ export function StationInspector({ id }: { id: string }) {
   const [cycling, setCycling] = useState(false);
   useToday(); // T-446: boardings in the past 24 hours, kept fresh while the panel is open
   const s0 = w && stationsById(w).get(id);
-  if (!w || !s0) return null;
+  const asked = usePicture(s0 && !s0.port && !s0.brt ? s0.num : null);
   // T-4146: its figures as edited, before the world holds them
-  const s = shownStation(s0);
+  const s = s0 ? shownStation(s0) : null;
+  // (the answer kept from the station shown before is not this one's)
+  const pic = asked && s && !s.port && !s.brt && asked.groups.some((g) => g.station === s.num) ? asked : null;
+  // T-3964: a joined station's lines stop at any of its stop nodes
+  const nodes = s0 ? stationNodes(id) : [];
+  const hasFacePlan = !!(pic && pictureHeld(pic, nodes));
+  // T-5159: sync held platform-face edits with Build tab's Construct blueprints button and map preview boxes
+  useEffect(() => {
+    if (!w || !s || !pic) return;
+    if (s.built && hasFacePlan) {
+      heldPlatformVersion.value = w.version;
+      refreshBlueprintQuote();
+    } else if (heldPlatformVersion.peek() === w.version) {
+      heldPlatformVersion.value = -1;
+    }
+    const o = live.overlay;
+    if (!o) return;
+    for (const g of pic.groups) {
+      if (g.station < 0) continue;
+      const held = s.built && g.rows.some((r) => r.held);
+      o.renderer.setHeldStation(g.station, held ? heldStationBox(o.renderer.net, g.station, pic.right, g.rows[0]?.edges ?? 0, g.rows.length) : null);
+    }
+    o.invalidate();
+  }, [pic, s?.built, hasFacePlan, w?.version]);
+  if (!w || !s0 || !s) return null;
   // a station complex (T-146): the switch shows only when there is more than this station
   const members = complexOf(id);
   const asComplex = members.length > 1 && inComplexView(id);
-  const lines = linesAt(id);
+  // T-3964: a complex that is this station and its twin on quad's other pair shows their picture too
+  const twins = asComplex && !!pic && members.every((m) => pictureStations(pic).includes(m));
+  const lines = nodes.length > 1 ? [...new Set(nodes.flatMap((m) => linesAt(m)))] : linesAt(id);
   // T-4146: the platform drawn and shown at its new length at the click (map/stationAhead.ts); what it costs comes off with the worker's word
   const props = (platform: number, name = s.name) => edit({ op: "stationProps", node: s.num, platform, name }).then((a) => a.ok);
   // T-3759: the complex view names the complex (its unbound stations keep theirs); a station on its own
@@ -230,9 +274,43 @@ export function StationInspector({ id }: { id: string }) {
     }
   };
   const construct = async () => {
-    const a = await edit({ op: "construct", edges: [], stations: [s.num] });
-    if (a.ok) say(tr("stationInspector.constructed", { name: (world.peek() && stationNames(world.peek()!).get(s.id)) || s.name, price: money(a.charge * 1e6) }));
+    const a = await edit({ op: "construct", edges: [], stations: [s.num] }, false, false, "click");
+    if (a.ok) {
+      for (const n of nodeNums) live.overlay?.renderer.setHeldStation(n, null);
+      live.overlay?.invalidate();
+      refreshBlueprintQuote();
+      say(tr("stationInspector.constructed", { name: (world.peek() && stationNames(world.peek()!).get(s.id)) || s.name, price: money(a.charge * 1e6) }));
+    }
   };
+  const byId = stationsById(w);
+  const legacyTargets = asComplex ? members.map((m) => byId.get(m)).filter((x): x is StationInput => !!x?.legacy) : (s.legacy ? [s] : []);
+  const upgradeLegacy = async () => {
+    let anyOk = false;
+    let lastIssues: string[] = [];
+    for (const target of legacyTargets) {
+      const cur = world.peek();
+      if (cur && !stationsById(cur).get(target.id)?.legacy) {
+        anyOk = true;
+        continue;
+      }
+      const a = await edit({ op: "upgradeLegacyStation", node: target.num }, true);
+      if (a.ok) anyOk = true;
+      else if (a.issues.length) lastIssues = a.issues;
+    }
+    if (anyOk) {
+      refreshBlueprintQuote();
+      say(tr("stationInspector.legacyUpdated"));
+    } else if (lastIssues.length) {
+      say(platformRefusal(lastIssues), true);
+    }
+  };
+  // T-3780: timetable button shown whenever at least one running line stops here (or in the complex)
+  const scopeIds = new Set((asComplex ? members : [id]).flatMap((m) => stationNodes(m)));
+  const hasRunning = w.save.lines.some((l) => l.stops.some((stId) => scopeIds.has(stId)) && w.lineStats[l.id]?.status === "running");
+  const shift = shiftAt(s.lng, s.lat);
+  // T-4864: pending geometry move touching this station (or any of its stop nodes)
+  const nodeNums = nodes.map((m) => byId.get(m)?.num).filter((n): n is number => n !== undefined);
+  const movePlan = !asComplex && s.built ? movePlanRootForNodes(w.movePlan, nodeNums) : null;
   // constructed: asks first above the bottom bar (T-096)
   const remove = (e: MouseEvent) => void removeThing({ kind: "station", node: s.num }, e.shiftKey);
   return (
@@ -250,10 +328,16 @@ export function StationInspector({ id }: { id: string }) {
           <button class="btn icon" data-tip={tr("stationInspector.nextName")} aria-label={tr("stationInspector.nextName")} onClick={() => void cycle()}>
             <Icon.cycle />
           </button>
-          <button class="btn icon" data-tip={tr("lineTitle.show")} aria-label={tr("lineTitle.show")} onClick={() => locateStation(s.lng, s.lat)}>
-            <Icon.locate />
-          </button>
         </NameEdit>
+        {hasRunning && (
+          <button class="btn icon" data-tip={tr("stationTimetable.open")} aria-label={tr("stationTimetable.open")}
+            onClick={() => (scheduleShown.value = { kind: "station", station: id, complex: asComplex })}>
+            <Icon.timetable />
+          </button>
+        )}
+        <button class="btn icon" data-tip={tr("lineTitle.show")} aria-label={tr("lineTitle.show")} onClick={() => locateStation(s.lng, s.lat)}>
+          <Icon.locate />
+        </button>
       </div>
       {/* a click on a station always shows its complex; a station opened on its own from the
           complex's list goes back to it from here */}
@@ -272,21 +356,27 @@ export function StationInspector({ id }: { id: string }) {
       )}
       {asComplex && <div class="sub muted">{tr("stationInspector.complexOfN", { count: members.length })}</div>}
       {linking.value === id && <p class="muted">{tr(mobileDevice() ? "stationInspector.linkingTouch" : "stationInspector.linking", { distance: roughDistance(LINK_MAX_M) })}</p>}
+      {/* T-4829, T-4864: blueprint station, held platform edges, or pending geometry move */}
       {!asComplex && !s.built && <Actions><button class="btn text" onClick={construct}>{tr(s.port ? "stationInspector.constructPort" : "stationInspector.constructStation")}</button></Actions>}
-      {/* T-3419: a port takes the waiting room only; in a complex view its upgrades are the complex's */}
-      {(!s.port || !asComplex) && <div class="h">{tr("stationUpgrades.group")}</div>}
-      {(!s.port || !asComplex) && <StationUpgrades s={s} members={asComplex ? members : undefined} />}
+      {!asComplex && s.built && movePlan && <MovePlanActions root={movePlan.root} />}
+      {!asComplex && s.built && !movePlan && hasFacePlan && <Actions><button class="btn text" onClick={construct}>{tr(s.port ? "stationInspector.constructPort" : "stationInspector.constructStation")}</button></Actions>}
+      {legacyTargets.length > 0 && <Actions><button class="btn text" onClick={() => void upgradeLegacy()}>{tr("stationInspector.updateLegacy")}</button></Actions>}
+      <div class="h">{tr("stationUpgrades.group")}</div>
+      <StationUpgrades s={s} members={asComplex ? members : undefined} />
       {/* T-3740: only while the fares have a fare area */}
       {asComplex && fareAreas().length > 0 && <ul class="rows"><FareZoneRow members={members.flatMap((m) => stationsById(w).get(m) ?? [])} /></ul>}
+      {twins && <div class="h">{tr("stationInspector.platformPicture")}</div>}
+      {twins && <PlatformPicture s={s} p={pic!} />}
       {asComplex ? (
-        <ComplexSummary id={id} members={members} />
+        <ComplexSummary id={id} members={members} title={title} shift={shift} />
       ) : (
-        <StationDetails s={s} lines={lines} props={props} />
+        <StationDetails s={s} lines={lines} props={props} pic={pic} />
       )}
       <ClosestStations lng={s.lng} lat={s.lat} exclude={new Set(members)} own={s.name} />
       <StationLinks id={id} members={asComplex ? members : [id]} />
+      {world.value && <StationConnections w={world.value} members={asComplex ? members : [id]} />}
       {!s.port && !s.brt && <StationBuilding id={id} members={members} />}
-      {!asComplex && <Actions><button class="btn text danger" data-tip={tipMutedLine(tr("common.shiftSkip"))} onClick={remove}>{tr(s.port ? "stationInspector.removePort" : "stationInspector.removeStation")}</button></Actions>}
+      {!asComplex && <Actions><button class="btn text danger" data-tip-muted={tr("common.shiftSkip")} onClick={remove}>{tr(s.port ? "stationInspector.removePort" : "stationInspector.removeStation")}</button></Actions>}
     </>
   );
 }
@@ -301,8 +391,8 @@ function StationLinks({ id, members }: { id: string; members: string[] }) {
   const byId = stationsById(w);
   const end = (x: string) => (
     <>
-      <span>{byId.get(x)?.name ?? ""}</span>
-      <span class="bullets">{linesAt(x).map((l) => <Chip line={l} size="sm" />)}</span>
+      <span>{stopLabel(w, x)}</span>
+      <span class="bullets">{sortLines(linesAt(x)).map((l) => <Chip line={l} size="sm" />)}</span>
     </>
   );
   const length = (a: string, b: string) => {
@@ -364,7 +454,7 @@ function BuildingSection({ b, from }: { b: BuildingInput; from: string | null })
       </ul>
       <Actions>
         <button class="btn text" onClick={() => live.tools?.building.begin(b.corners, b.id, from)}>{tr("stationInspector.editOutline")}</button>
-        <button class="btn text danger" data-tip={tipMutedLine(tr("common.shiftSkip"))} onClick={(e) => void removeThing({ kind: "building", id: b.id }, e.shiftKey)}>{tr("stationInspector.removeBuilding")}</button>
+        <button class="btn text danger" data-tip-muted={tr("common.shiftSkip")} onClick={(e) => void removeThing({ kind: "building", id: b.id }, e.shiftKey)}>{tr("stationInspector.removeBuilding")}</button>
       </Actions>
     </>
   );
@@ -385,17 +475,17 @@ function roomOf(corners: number[], k: number, members: StationInput[]): number {
 }
 
 /** The station view's own rows and actions. */
-function StationDetails({ s, lines, props }: {
+function StationDetails({ s, lines, props, pic }: {
   s: StationInput; lines: LineInput[];
   props: (platform: number) => Promise<boolean>;
+  pic: Picture | null;
 }) {
   // T-446: each line's boardings here in the past 24 hours (re-rendered as they move: a small part of the panel)
   const t = today.value;
-  // a line may stop here twice (T-797: on both sides of a reversal): both visits count
-  const visits = (l: LineInput) => l.stops.flatMap((x, k) => (x === s.id ? [k] : []));
-  const here = lines.map((l) => [l, visits(l).reduce((n, k) => n + (t.get(l.id)?.stops[k] ?? 0), 0)] as const);
+  // a line may stop here twice (T-797: on both sides of a reversal) or via a quad share (T-3335): all visits count
+  const nodes = stationNodes(s.id);
+  const here = sortByLine(lines.map((l) => [l, nodes.reduce((n, m) => n + lineBoardingsAt(l, t.get(l.id), m), 0)] as const), (x) => x[0], (x) => x[1]);
   const m = moneyState.value;
-  const doubleHere = !!world.value?.edges.some((e) => (e.a === s.num || e.b === s.num) && e.tracks === 2);
   return (
     <>
       <Built built={s.built} />
@@ -408,15 +498,15 @@ function StationDetails({ s, lines, props }: {
             return props(to);
           }} />
         </li>}
-        {/* T-3332: on double track the platform on the left track, both or the right track; on single track
-            a stop with or without a passing loop */}
-        {!s.port && !s.brt && <li>
-          <span class="grow">{tr("stationInspector.platformTracks")}</span>
-          {doubleHere
-            ? <StationSides s={s} />
-            : <PlatformTracks one={!!s.one} oneTip={tr("stationInspector.noLoop")} bothTip={tr("stationInspector.loop")}
-                onPick={(one) => void edit({ op: "stationTracks", node: s.num, one })} />}
-        </li>}
+      </ul>
+      {pic && <PlatformPicture s={s} p={pic} />}
+      {/* T-3964: the next station clicked within the change walk takes this one's station */}
+      {pic && <Actions>
+        <button class={"btn text" + (joining(linking.value) && linking.value.join === s.id ? " on" : "")} onClick={() => (joining(linking.peek()) ? cancelLink() : startJoin(s.id))}>{tr("stationInspector.joinStation")}</button>
+        {/* T-3982: the station tool takes this station's platforms and length */}
+        <button class="btn text" data-tip={tr("stationInspector.copyLayoutTip")} onClick={() => void copyStationLayout(s).then((ok) => ok && pickTool("station"))}>{tr("stationInspector.copyLayout")}</button>
+      </Actions>}
+      <ul class="rows">
         <FareZoneRow members={[s]} />
         {s.built && m && (
           <Row label={tr("trackInspector.upkeep")}>
@@ -442,7 +532,8 @@ function StationDetails({ s, lines, props }: {
           </li>
         ))}
       </ul>
-      {lines.length > 0 && <BoardingsToday lines={lines} at={visits} />}
+      {lines.length > 0 && <BoardingsToday lines={lines} stations={nodes} />}
+      {lines.length > 0 && world.value && <DeparturesToday nodes={timetableNodes(world.value, s.id, false)} stationName={s.name} shift={shiftAt(s.lng, s.lat)} />}
       <Waiting node={s.num} lines={lines} />
     </>
   );
@@ -467,7 +558,7 @@ export function Waiting({ node, lines }: { node: number; lines: LineInput[] }) {
   }, [next, epoch, speed, running, held]);
   if (!w || !r?.board) return null;
   const byId = new Map(lines.map((l) => [l.id, l]));
-  const rows = platformsAt(r.board, node, clock.now() - r.tripsEpoch).filter((p) => byId.has(p.line));
+  const rows = sortByLine(platformsAt(r.board, node, clock.now() - r.tripsEpoch).filter((p) => byId.has(p.line)), (p) => byId.get(p.line)!);
   if (!rows.length) return null;
   const name = stationNames(w);
   return (

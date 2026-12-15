@@ -1,5 +1,5 @@
 // T-2018: an express behind a local never halts between stations unless the train in front of it
-// is standing too. A new game with Anita's test track (8 km of straight double track, a station
+// is standing too, or, short of a line end's one platform, going into or leaving it (T-3231). A new game with Anita's test track (8 km of straight double track, a station
 // every km, a local at all of them and its copy at the ends only), the clock at its fastest for a
 // few game hours. Every frame, each express is placed as drawn (the guard's lag included) and so is
 // the nearest local ahead of it on its run; a frame where an express has not moved since the last
@@ -8,7 +8,7 @@
 //   node trainworld/checks/t2018-trail.mjs [url] [locals] [expresses] [hours]
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, launchChrome, collectErrors } from './lib.mjs';
 
 const OUT = join(ARTIFACTS, 't2018');
 await mkdir(OUT, { recursive: true });
@@ -27,15 +27,15 @@ try {
   const page = await chrome.ctx.newPage();
   await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ shade: 'light', v: 2 })); } catch {} });
   collectErrors(page, errors);
-  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`);
+  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.client, undefined, { timeout: 180000 });
   const built = await page.evaluate(async ([PTS, LOCALS, EXPRESSES]) => {
     const tw = window.tw, c = tw.client;
     const pause = (ms) => new Promise((d) => setTimeout(d, ms));
     const xy = PTS.map(([lng, lat]) => { const p = tw.lngLatToPack(lng, lat); return [p.x, p.y]; });
     const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p[0], n.y - p[1]); if (d < bd) { bd = d; best = n.id; } } return best; };
-    await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: -1 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: -1 }, pis: [], single: false });
-    for (let k = 2; k < xy.length; k++) { await pause(250); await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: -1 }, pis: [], single: false }); }
+    await c.edit({ op: 'route', from: { kind: 'free', x: xy[0][0], y: xy[0][1], level: -1 }, to: { kind: 'free', x: xy[1][0], y: xy[1][1], level: -1 }, pis: [], tracks: 2 });
+    for (let k = 2; k < xy.length; k++) { await pause(250); await c.edit({ op: 'route', from: { kind: 'node', node: near(xy[k - 1]) }, to: { kind: 'free', x: xy[k][0], y: xy[k][1], level: -1 }, pis: [], tracks: 2 }); }
     await pause(400);
     for (const p of xy) { await c.edit({ op: 'addStation', at: { kind: 'node', node: near(p) }, platform: 200, name: '' }); await pause(150); }
     await c.edit({ op: 'constructAll' });
@@ -126,7 +126,13 @@ try {
       // (a local that has finished its run stands at the platform ahead as its next trip, the
       // other run, not yet moved from that run's start)
       const turning = f[k][1].some((y) => y[1] === built.local && y[2] !== x[2] && Math.abs(y[3] - (stopsOf(y[4])[0] ?? 0)) < 1 && f[k - 1][1].some((z) => z[0] === y[0] && z[3] === y[3]));
-      if ((ahead && ap && ahead[3] - ap[3] <= 0.5) || (!ahead && turning)) behindStanding++;
+      // (at the end's one platform the express waits short of the crossover while the local goes in,
+      // stands, and leaves until it is off the platform: its back past the platform, 200 m, the
+      // train 160 m long; T-2986, T-3231)
+      const nearEnd = (stopsOf(x[4])[1] ?? Infinity) - x[3] < 500;
+      const goingIn = nearEnd && ahead && (stopsOf(ahead[4])[1] ?? Infinity) - ahead[3] < 400;
+      const leaving = nearEnd && f[k][1].some((y) => y[1] === built.local && y[2] !== x[2] && y[3] - (stopsOf(y[4])[0] ?? 0) < 300);
+      if ((ahead && ap && ahead[3] - ap[3] <= 0.5) || goingIn || (!ahead && (turning || leaving))) behindStanding++;
       else { halts++; if (halted.length < 10) halted.push({ t: f[k][0], s: x[3], ahead: ahead ? [ahead[3], ap ? ap[3] : null] : null }); }
     }
   }

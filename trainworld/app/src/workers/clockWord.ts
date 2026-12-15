@@ -2,6 +2,7 @@
 // draw and show of the edit until the first network (or rows) after it (game/pending.ts, notes/T-4145.md). Each kind
 // of edit has its part in a file of its own; this file runs them and merges their parts.
 
+import { LINE_PATH_AHEAD } from "../map/lineAhead";
 import type { TrackApi } from "../wasm/track/sim";
 import type { Applied } from "./clockEdits";
 import type { posted } from "./clockPost";
@@ -13,7 +14,7 @@ import * as pieces from "./clockWordPieces";
 export type Posted = typeof posted;
 type Kind = { word: (api: TrackApi, op: EditOp, answer: Applied, posted: Posted, before?: unknown) => Partial<EditWord> | undefined; before?: (api: TrackApi, op: EditOp, posted: Posted) => unknown };
 /** (a kind file's optional `<name>Before` is read by name, so a stream adds one without touching this file) */
-const kind = (m: Record<string, unknown>, name: string): Kind => ({ word: m[name] as Kind["word"], before: m[name + "Before"] as Kind["before"] });
+const kind = (m: Record<string, unknown>, name: string): Kind => ({ word: m[name] as Kind["word"], before: m[name + "Before"] as Kind["before"] }); // i18n-ignore: code id
 /** built on first use: clockWordLines imports this file, so in a built bundle `lines` is not ready while this file loads */
 let kinds: Kind[] | undefined;
 const KINDS = (): Kind[] => (kinds ??= [
@@ -24,7 +25,7 @@ const KINDS = (): Kind[] => (kinds ??= [
 ]);
 
 /** T-4114: the ops that can change which edges a line's strokes draw */
-const LINE_PATH_OPS = new Set<EditOp["op"]>(["toggleStop", "insertStop", "oneWayStop", "setStops", "dropStop", "endLineAt", "stopPassed", "orderStops", "sortStops", "turnEnd", "openLoop", "removeLine"]);
+const LINE_PATH_OPS = new Set<EditOp["op"]>(["toggleStop", "toggleStops", "insertStop", "oneWayStop", "lineVia", "dropVia", "moveVia", "platformStop", "dropExactStop", "addExactStopAfter", "setStops", "dropStop", "endLineAt", "stopPassed", "turnEnd", "openLoop", "dropCrossover", "removeLine"]);
 
 /** the edges a rail line's strokes draw: its plan's path and its return run's */
 export function lineEdges(api: TrackApi, line: number): Uint32Array {
@@ -41,7 +42,9 @@ function pathBefore(api: TrackApi, op: EditOp): number | undefined {
 }
 function pathWord(api: TrackApi, op: EditOp, _answer: Applied, _posted: Posted, before?: unknown): Partial<EditWord> | undefined {
   if (typeof before !== "number") return undefined;
-  return { lines: [{ line: before, edges: op.op === "removeLine" ? null : lineEdges(api, before) }] };
+  if (op.op === "removeLine") return { lines: [{ line: before, edges: null }] };
+  if (!LINE_PATH_AHEAD) return undefined;
+  return { lines: [{ line: before, edges: lineEdges(api, before) }] };
 }
 
 /** Each kind's read before the edit is applied, to hand to `wordAfter`. */

@@ -16,18 +16,26 @@ or lon/lat boxes (France's and the Netherlands' Caribbean parts) for split ones;
 parts farther than KEEP_KM from every one of the realm's zones left out (France's overseas
 departments), rings simplified to TOL_M with borders between realms simplified once
 (zone_outlines' shared runs), and a label point, the point deepest inside the largest part.
-Run by world_run.py's join after the market step (which sets `country`); seconds.
+Run after the market step sets country. Only the land before zone placement is kept between joins.
 """
+import hashlib
 import json
 import math
 import sys
 import time
 from pathlib import Path
 
+# a script run as `python -I` has no script folder on sys.path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import geom  # noqa: E402
+from geom import overlay, unite  # noqa: E402
+import kept  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 LIST = ROOT / "app/src/game/realms.json"
 REG = ROOT / "app/src/game/registry.json"
 OUT = ROOT / "data/packs/realms.geojson"
+LAND = ROOT / "data/work/shape_cache/realm_land.pkl"
 NE = ROOT / "data/raw/world_field/ne_10m_admin_0_countries.zip"
 GB = ROOT / "data/raw/worldplan/geoboundaries"
 US_STATES = ROOT / "data/raw/cb_2020_us_state_500k.zip"
@@ -64,8 +72,8 @@ def matches(name, unit):
     return n == u or n.startswith(u + " ") or n.startswith(u + "-")
 
 
-def load_list(path=LIST):
-    realms = json.loads(Path(path).read_text(encoding="utf-8"))["realms"]
+def load_list(data):
+    realms = json.loads(data)["realms"]
     ids, owner = set(), {}
     for r in realms:
         if r["id"] in ids:
@@ -87,14 +95,13 @@ def load_list(path=LIST):
 def countries_ne(codes):
     """{alpha-2: shapely geometry} from Natural Earth admin 0, parts of one code dissolved."""
     import pyogrio
-    from shapely.ops import unary_union
     df = pyogrio.read_dataframe(f"zip://{NE}!ne_10m_admin_0_countries.shp", columns=["ISO_A2_EH", "ADM0_A3"])
     df["cc"] = [NE_FIX.get(a3, a2) for a2, a3 in zip(df["ISO_A2_EH"], df["ADM0_A3"])]
     out = {}
     for cc in codes:
         g = df[df["cc"] == cc].geometry
         if len(g):
-            out[cc] = unary_union(list(g)).buffer(0)
+            out[cc] = unite(list(g)).buffer(0)
         else:
             log(f"  warning: {cc} not in Natural Earth admin 0; no land for it")
     return out
@@ -114,7 +121,6 @@ def units_of(cc):
 def split_land(realms, split, land):
     """{realm id: geometry} for the realms of split countries: their units cut to the country's
     Natural Earth land; land no unit covers goes to the nearest of that country's realms."""
-    from shapely.ops import unary_union
     out = {}
     for cc in sorted(split):
         if cc not in land:
@@ -142,16 +148,16 @@ def split_land(realms, split, land):
             parts[rest[0]["id"]] = left
         else:
             for i in left:  # a unit mostly outside the country's land (Hong Kong, Taiwan) is another country's
-                if units[i][1].intersection(land[cc]).area > 0.5 * units[i][1].area:
+                if overlay(units[i][1], "intersection", land[cc]).area > 0.5 * units[i][1].area:
                     log(f"  warning: {cc} unit {units[i][0]} is in no realm; its land goes to the nearest")
         country = land[cc]
-        got = {rid: unary_union([units[i][1] for i in ix]).intersection(country) for rid, ix in parts.items()}
+        got = {rid: overlay(unite([units[i][1] for i in ix]), "intersection", country) for rid, ix in parts.items()}
         # land the units miss (slivers along the coast and borders), each piece to the realm of the
         # nearest unit part
         import shapely
         owner_of = [rid for rid, ix in parts.items() for i in ix for _ in getattr(units[i][1], "geoms", [units[i][1]])]
         tree = shapely.STRtree([p for ix in parts.values() for i in ix for p in getattr(units[i][1], "geoms", [units[i][1]])])
-        orphan = country.difference(unary_union(list(got.values())))
+        orphan = overlay(country, "difference", unite(list(got.values())))
         extra = {}
         pieces = [p for p in getattr(orphan, "geoms", [orphan]) if not p.is_empty and p.geom_type == "Polygon"]
         if pieces:
@@ -159,9 +165,9 @@ def split_land(realms, split, land):
             for a, b in zip(near[0], near[1]):
                 extra.setdefault(owner_of[b], []).append(pieces[a])
         for rid, ps in extra.items():
-            got[rid] = unary_union([got[rid]] + ps)
+            got[rid] = unite([got[rid]] + ps)
         for rid, g in got.items():
-            out[rid] = out[rid].union(g) if rid in out else g
+            out[rid] = overlay(out[rid], "union", g) if rid in out else g
     return out
 
 
@@ -233,7 +239,7 @@ def simplified(raw, tol):
             poly = Polygon([(x / zo.G - 180, y / zo.G - 90) for x, y in ring]).buffer(0)
             if poly.is_empty:
                 continue
-            geom = poly if geom is None else geom.symmetric_difference(poly)
+            geom = poly if geom is None else overlay(geom, "symmetric_difference", poly)
         if geom is not None and not geom.is_empty:
             out[rid] = geom
     return out
@@ -257,10 +263,14 @@ def feature(rid, g, zones):
             "geometry": {"type": "MultiPolygon", "coordinates": coords}}
 
 
-def build(reg_path=REG, out=OUT, dry=False, tol=TOL_M):
+def realm_land(data, realms, owner, split, dry):
+    files = [(cc, kept.file_stamp(UNITS[cc][0])) for cc in sorted(split) if not isinstance(UNITS[cc], list)]
+    stamp = (hashlib.sha256(data).digest(), kept.file_stamp(NE), files, kept.code_version(__file__, geom.__file__))
+    raw = kept.load_stamped(LAND, stamp, "land")
+    if raw is not None:
+        log("  kept realm land")
+        return raw
     t0 = time.time()
-    realms, owner, split = load_list()
-    reg = json.loads(Path(reg_path).read_text(encoding="utf-8"))
     land = countries_ne(sorted(set(owner) | split))
     log(f"  countries read, {time.time() - t0:.0f} s")
     raw = split_land(realms, split, land)
@@ -268,23 +278,33 @@ def build(reg_path=REG, out=OUT, dry=False, tol=TOL_M):
     for r in realms:
         whole = [land[cc] for cc in r.get("countries", []) if cc in land]
         if whole:
-            from shapely.ops import unary_union
-            g = unary_union(whole + ([raw[r["id"]]] if r["id"] in raw else []))
+            g = unite(whole + ([raw[r["id"]]] if r["id"] in raw else []))
             raw[r["id"]] = g
+    if not dry:
+        kept.dump(LAND, {"stamp": stamp, "land": raw})
+    return raw
+
+
+def build(reg_path=REG, out=OUT, dry=False, tol=TOL_M):
+    t0 = time.time()
+    data = LIST.read_bytes()
+    realms, owner, split = load_list(data)
+    reg = json.loads(Path(reg_path).read_text(encoding="utf-8"))
+    raw = realm_land(data, realms, owner, split, dry)
     zr = zone_realms(reg, realms, owner, split, raw)
     count = {}
     for rid in zr.values():
         if rid:
             count[rid] = count.get(rid, 0) + 1
     # each realm holding a zone, its parts near its zones only
-    kept = {}
+    nearby = {}
     for rid, n in count.items():
         if rid not in raw:
             log(f"  warning: realm {rid} has {n} zones and no land; the map always shows them")
             continue
-        kept[rid] = near_parts(raw[rid], [c["center"] for c in reg["cities"] if zr[c["id"]] == rid])
+        nearby[rid] = near_parts(raw[rid], [c["center"] for c in reg["cities"] if zr[c["id"]] == rid])
     log(f"  zones placed, {time.time() - t0:.0f} s")
-    shapes = simplified(kept, tol)
+    shapes = simplified(nearby, tol)
     order = [r["id"] for r in realms if r["id"] in shapes]
     doc = {"type": "FeatureCollection", "tol": tol, "features": [feature(rid, shapes[rid], count[rid]) for rid in order]}
     text = json.dumps(doc, separators=(",", ":"))

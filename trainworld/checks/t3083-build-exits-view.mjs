@@ -4,7 +4,7 @@
 // (Edit stops on a line, a city view under a build tool, Select with a line open).
 // From the maps root, on a Vite of your own:
 //   node trainworld/checks/t3083-build-exits-view.mjs [dev url]
-import { collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, collectErrors, launchChrome } from './lib.mjs';
 
 const BASE = process.argv.slice(2).find((a) => /^https?:/.test(a)) ?? 'http://localhost:6173/';
 let fail = 0;
@@ -18,7 +18,7 @@ await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSO
 collectErrors(page, errors);
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
   const built = await page.evaluate(async (c) => {
     const tw = window.tw, cl = tw.client, o = tw.lngLatToPack(c[0], c[1]);
@@ -28,7 +28,7 @@ try {
     const free = (p) => ({ kind: 'free', x: p.x, y: p.y, level: -1 });
     const at = (n) => ({ kind: 'node', node: n });
     const A = P(-1500, 0), B = P(1500, 0);
-    await cl.edit({ op: 'route', from: free(A), to: free(B), pis: [], single: false });
+    await cl.edit({ op: 'route', from: free(A), to: free(B), pis: [], tracks: 2 });
     await pause(400);
     const nA = near(A), nB = near(B);
     for (const n of [nA, nB]) { await cl.edit({ op: 'addStation', at: at(n), platform: 160, name: '' }); await pause(200); }

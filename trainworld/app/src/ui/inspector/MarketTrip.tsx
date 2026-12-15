@@ -4,20 +4,17 @@
 // train's routes are the market's own through the period's strategies; the walks or drives to the
 // stations are known only as felt minutes, averaged over the area.
 
-import { activeCity, CITIES, cityById } from "../../game/cities";
-import { faresIn } from "../../game/fareDefault";
+import { activeCity, cityById } from "../../game/cities";
 import { count, distance, distUnit, exact, moneyWhole, perDistance, roughDistance, smallMoney, speed, unitWeight, usingUsd } from "../../game/format";
 import {
   AIR_FARE_USD, AIR_FIXED_MIN, AIR_KMH, AIR_NO_DIRECT_MIN, AIR_TERMINAL_MIN, AIR_USD_PER_KM, AIR_WAIT_MIN, CAR_KMH, CAR_SHARED_BY, carPartsOf, corridorOf,
   crossingsOf, DRIVE_FIXED_MIN, driveOf, loadMarketRows, marketRow, marketRowsReady, pairCarUsd, ROAD_DETOUR, travelWeight, type CarCost, type Crossing, type Drive, type FlightCost,
 } from "../../game/marketRule";
-import { fareScale } from "../../game/income";
-import { moneyState } from "../../game/money";
 import { modeColours } from "../../game/palette";
 import { PERIODS } from "../../game/periods";
-import { intercityDemand, intercityPlaceName } from "../../game/demand";
-import { pairFigures as pairOf, type PairTrips } from "../../game/corridorFigures";
-import { baseFareOf, peopleOf, plannedFirstWait, routeTerms, tripPeriod, wholePeople, type MarketEnd, type MarketPeriod, type MarketShown, type TripRoute } from "../../game/trip";
+import { LONG_LEGS } from "../../game/purposes";
+import { intercityPlaceName } from "../../game/demand";
+import { baseFareOf, marketKinds, peopleOf, plannedFirstWait, routeTerms, tripPeriod, wholePeople, type MarketEnd, type MarketPeriod, type MarketShown, type TripRoute } from "../../game/trip";
 import { shownDayPhrase } from "../../game/ui";
 import { linesById, stationNames, world } from "../../game/world";
 import { lowerWord, t as tr, tRich, tSeries } from "../../i18n";
@@ -25,7 +22,7 @@ import { shownPeriod } from "../../map/tripView";
 import { SegBar } from "../widgets";
 import { transitParts, tripTransit } from "../../game/transitModes";
 import { legRows, PeriodRows, routeRow, StationLink } from "./RouteParts";
-import { equation, minNum1, minRound, minText, modeName, num1, pct1, pctShare, rideTip, roundTo, termLabel, usd, type ModeId, type Term } from "./tripText";
+import { equation, minNum1, minRound, minText, modeName, num1, pct1, pctShare, rideTip, roundTo, termLabel, usd, type ModeId, type Term } from "../../game/tripText";
 
 // T-2798: cents in dollars, as ever; another currency says the price
 const perKm = (usdPerKm: number) => usingUsd()
@@ -62,16 +59,15 @@ function carEquation(c: CarCost): string {
   return `${equation(terms, c.total)}\n${tr("marketTrip.dollarWeight", unitText(c.w))}`;
 }
 
-/** The train's effective time as an equation (T-3404): the main route's terms in the order of the rows, with
- * the walks as the felt minutes the market knows them by, adding up to the route's own sum. T-3822: the
- * model's figure is the mean over every trip between the two ends, by trips, not riders, on zone pairs that
- * each pool their own stations and routes, so no term takes the route to it; a line says what it is. */
-function trainEquation(t: MarketPeriod, r: TripRoute, sc: number, w: number): string {
+/** The main route's effective time as terms (T-3404), in the order of the rows, with the walks as the felt
+ * minutes the market knows them by. T-3936: their sum is the route's own figure; the model's (`railPerceived`)
+ * is the mean over every trip between the two ends, by trips, not riders, on zone pairs that each pool their own
+ * stations and routes (T-3822), so no term takes the route to it. */
+function trainTerms(t: MarketPeriod, r: TripRoute, w: number): Term[] {
   const felt = { ...t, pairs: t.pairs.map((p) => ({ ...p, accessMin: p.accessPerceived, egressMin: p.egressPerceived })) };
-  const terms: Term[] = routeTerms(felt, r).filter((x) => x.perceived !== 0 || x.unit === "usd").map((x) => {
-    // T-3622: the fare in the money the rider pays (the Fare row's), not in the curve's dollars. T-3627: at the
-    // travellers' weight, as the choice weighs it and the car and plane rows show it, not the route search's
-    if (x.id === "fare") return { label: termLabel(x.id), real: usd(x.real * sc), weight: w, perceived: x.real * sc * w, usd: true }; // i18n-ignore: term id
+  return routeTerms(felt, r).filter((x) => x.perceived !== 0 || x.unit === "usd").map((x) => {
+    // T-3627, T-6525: `x.real` is already in dollars charged; weigh at the travellers' value of time
+    if (x.id === "fare") return { label: termLabel(x.id), real: usd(x.real), weight: w, perceived: x.real * w, usd: true }; // i18n-ignore: term id
     return {
       label: termLabel(x.id, x.vehicle),
       real: x.unit === "usd" ? usd(x.real) : x.real > 0 ? num1(x.real) : "",
@@ -80,7 +76,6 @@ function trainEquation(t: MarketPeriod, r: TripRoute, sc: number, w: number): st
       ...(x.unit === "usd" ? { usd: true } : {}),
     };
   });
-  return `${equation(terms)}\n${tr("marketTrip.routeOwn")}`;
 }
 
 /** By car: the drive, its running costs, parking, any crossing, and the effective time. `parts`
@@ -94,7 +89,7 @@ function CarRows({ total, parts, where }: { total: number; parts: CarCost | null
           <li data-tip={c.routed
             ? tr("marketTrip.driveRouted", { road: distance(1000 * c.roadKm) })
             : tr("marketTrip.driveRule", { road: distance(1000 * c.roadKm), speed: speed(CAR_KMH), detour: ROAD_DETOUR, fixed: DRIVE_FIXED_MIN })}>
-            <span class="grow">{tr("tripText.drive")}</span>
+            <span class="grow">{tr("tripText.driveRoad", { road: roughDistance(1000 * c.roadKm) })}</span>
             <span class="val">{minText(c.driveMin)}</span>
           </li>
           <li data-tip={tr("marketTrip.runningTip", { rate: perKm(c.cu), people: CAR_SHARED_BY })}>
@@ -169,13 +164,6 @@ function PlaneRows({ f: f0, km, w }: { f: FlightCost; km: number; w: number }) {
   );
 }
 
-/** Two places' longer trips a day both ways as the solve split them (game/corridorFigures.ts); null
- * with none, and while their rows are asked (T-2136: shown as they land). */
-function pairFigures(a: number, b: number): PairTrips | null {
-  const c = intercityDemand.value?.corridors;
-  return c ? pairOf(c, a, b) ?? null : null;
-}
-
 /** The bar and rows of a market panel's modes: `parts` are mode, share and colour. `of` finishes each hover. */
 function ModeRows({ parts, of }: { parts: [ModeId, number, string][]; of: string }) {
   const modeOf = (m: ModeId, v: number) => tr("tripText.modeOf", { mode: modeName(m), share: pctShare(v), of });
@@ -192,22 +180,6 @@ function ModeRows({ parts, of }: { parts: [ModeId, number, string][]; of: string
         ))}
       </ul>
     </div>
-  );
-}
-
-/** T-1148: the two places' trips by mode, under the selection's own. */
-function PairModes({ pair, near, far, day }: { pair: { trips: number; rail: number; air: number; car: number }; near: number; far: number; day: string }) {
-  const n = peopleOf(pair.trips);
-  const model = [pair.rail / pair.trips, pair.air / pair.trips, pair.car / pair.trips];
-  const whole = wholePeople(model, n).map((p) => p / n);
-  const ends = { a: intercityPlaceName(near), b: intercityPlaceName(far), day };
-  const c = modeColours();
-  const parts = ([["train", whole[0], c.train], ["plane", whole[1], c.other], ["car", whole[2], c.drive]] as [ModeId, number, string][]).filter(([m, v]) => m === "train" || v > 0);
-  return (
-    <>
-      <div class="h">{tr("marketTrip.betweenPlaces")}<span class="right muted small" data-tip={tr("marketTrip.pairTip", { amount: exact(pair.trips), ...ends })}>{tr("marketTrip.tripsCount", { amount: count(pair.trips) })}</span></div>
-      <ModeRows parts={parts} of={tr("marketTrip.pairOf", { amount: count(pair.trips), ...ends })} />
-    </>
   );
 }
 
@@ -351,9 +323,9 @@ function OtherRoutes({ t, shown, riders }: { t: MarketPeriod; shown: number[]; r
 }
 
 /** The train's share of a period's trips, in whole trips. */
-function trainShare(x: MarketPeriod, ways: number): number {
+function trainShare(x: MarketPeriod): number {
   const r0 = x.trips > 0 ? x.rail / x.trips : 0;
-  return roundTo([r0, 1 - r0], Math.round(ways * x.trips) || null)[0];
+  return roundTo([r0, 1 - r0], Math.round(LONG_LEGS * x.trips) || null)[0];
 }
 
 /** T-3632: why a period has no train between the two ends, in words. */
@@ -371,17 +343,14 @@ export function MarketTrip({ m }: { m: MarketShown }) {
   const t = t0 && { ...t0, routes: t0.routes.map(plannedFirstWait) };
   const day = shownDayPhrase.value;
   const period = PERIODS[q].name;
-  // T-1148: between two places both ways, as the city view's corridors count them; from a selection
-  // one way, as its bubbles count them (the model's figures are each way)
-  const ways = m.near ? 2 : 1;
-  const sum = (k: "trips" | "rail" | "air" | "car") => ways * m.periods.reduce((s, p) => s + (p?.[k] ?? 0), 0);
+  const sum = (k: "trips" | "rail" | "air" | "car") => LONG_LEGS * m.periods.reduce((s, p) => s + (p?.[k] ?? 0), 0);
   const all = sum("trips");
-  // T-1229: the everyday outings across a zone line are legs a day both ways already
+  const kinds0 = marketKinds(m.periods);
   const sumE = (k: "legs" | "rail" | "walk") => m.periods.reduce((s, p) => s + (p?.everyday[k] ?? 0), 0);
-  const [eLegs, eRail, eWalk] = [sumE("legs"), sumE("rail"), sumE("walk")];
+  const [eLegs, eRail, eWalk] = [kinds0.everyday, sumE("rail"), sumE("walk")];
   // T-880: the commutes between the zones too, legs a day both ways, so the total is the bubble's
-  const cLegs = m.periods.reduce((s, p) => s + (p?.commute.legs ?? 0), 0), cRail = m.periods.reduce((s, p) => s + (p?.commute.rail ?? 0), 0);
-  const total = all + eLegs + cLegs;
+  const cLegs = kinds0.commute, cRail = m.periods.reduce((s, p) => s + (p?.commute.rail ?? 0), 0);
+  const total = kinds0.total;
   const others = eLegs >= 0.5 || cLegs >= 0.5;
   // T-1148: the rows give the car's parts and the plane
   marketRowsReady.value;
@@ -402,9 +371,7 @@ export function MarketTrip({ m }: { m: MarketShown }) {
   // the crossings when every far place shares them; the car's parts then follow from the sim's minutes
   const cross = marketRowsReady.value ? crossingSet(ends) : null;
   const startCountry = marketRow(m.end === "work" && one >= 0 ? one : ends.near)?.country;
-  const carParts = cross && Number.isFinite(t.carPerceived) ? carPartsOf(t.km, t.carPerceived, cross.crossings, cross.drive, travelWeight(startCountry), pairCarUsd(marketRow(ends.near), one >= 0 ? marketRow(one) : null)) : null;
-  // T-1148: from a selection or a 6 km area, the whole places' trips as the solve split them, beside it
-  const pair = one >= 0 && !(m.near && m.near.gid < 0) ? pairFigures(ends.near, one) : null;
+  const carParts = cross && Number.isFinite(t.carPerceived) ? carPartsOf(t.km, t.carPerceived, cross.crossings, cross.drive, travelWeight(startCountry), pairCarUsd(marketRow(ends.near), one >= 0 ? marketRow(one) : null), t.driveMin, t.roadKm) : null;
   const bare = m.unbuilt ?? [];
   // i18n-ignore: select option names
   const noKind = bare.length === 1 ? "one" : bare.length === 2 && one >= 0 ? "either" : "many";
@@ -412,7 +379,7 @@ export function MarketTrip({ m }: { m: MarketShown }) {
     kind: noKind, place: intercityPlaceName(bare[0]), count: bare.length - 1,
   });
   // the period's train riders in whole trips, for the route shares (none: the model's)
-  const riders = Math.round(ways * t.rail) || null;
+  const riders = Math.round(LONG_LEGS * t.rail) || null;
   const top = t.routes.slice(0, 5).map((r) => r.share);
   // the routes too small to list take a leftover rider last
   const routeShares = roundTo([...top, Math.max(0, 1 - top.reduce((s, x) => s + x, 0))], riders, top.length);
@@ -433,12 +400,7 @@ export function MarketTrip({ m }: { m: MarketShown }) {
     .map((p) => ({ ...p, tip: tr("tripText.modeOf", { mode: p.name, share: pctShare(p.share), of }) }));
   const main = t.routes[0];
   const tm = main ? stationTimes(main) : null;
-  // T-1277: the market prices the curve as set; a trip pays it times its starting country's scale
-  const start = m.end === "work" ? one : ends.near;
-  // T-3766: with fares by city, its starting city's
-  const startFares = moneyState.value?.fares;
-  const sc = fareScale(start >= 0 ? marketRow(start)?.country : undefined, startFares && faresIn(startFares, start >= 0 ? CITIES.find((c) => c.place === start)?.id : null).scales);
-  const fare = main ? (sc * (baseFareOf(t, main) + main.legs.reduce((s, l) => s + l.farePerceived, 0))) / t.minPerUsd : 0;
+  const fare = main ? (baseFareOf(t, main) + main.legs.reduce((s, l) => s + l.farePerceived, 0)) / t.minPerUsd : 0;
   const periodLow = lowerWord(period);
   // T-3374: the routes are the longer trips' while any ride, else every kind's (the sim's
   // `market_trip`); with commutes or outings beside them the period is the one with most trips of all
@@ -454,7 +416,8 @@ export function MarketTrip({ m }: { m: MarketShown }) {
   const cities = m.near && m.near.gid < 0 && (m.fars ?? [m.far]).every((f) => f.gid < 0);
   const tripsDay = tr("tripInspector.tripsDay", { trips, day });
   // i18n-ignore: term ids
-  const stationTerms = ([["wait", tm?.wait ?? 0], ["ride", tm?.ride ?? 0], ["walk between stations", tm?.xfer ?? 0]] as [string, number][]).filter(([, v]) => v > 0).map(([l, v]) => `${termLabel(l)} ${num1(v)}`).join(" + ");
+  const ownTerms = main ? trainTerms(t, main, travelWeight(startCountry)) : [];
+  const stationTerms = ([["wait", tm?.wait ?? 0], ["ride", tm?.ride ?? 0], ["walk between stations", tm?.xfer ?? 0]] as [string, number][]).filter(([, v]) => v > 0).map(([l, v]) => `${termLabel(l)} ${num1(v)}`).join(" + "); // i18n-ignore: term ids
   return (
     <>
       {closed ? known && (
@@ -464,10 +427,12 @@ export function MarketTrip({ m }: { m: MarketShown }) {
           {known ? tr("tripText.apartAfter", { head: tripsDay, distance: roughDistance(1000 * t.km) }) : tripsDay}
         </p>
       )}
+      {!closed && cLegs >= 0.5 && <CommuteModes legs={cLegs} rail={cRail} day={day} who={commuters} />}
+      {!closed && eLegs >= 0.5 && <EverydayModes legs={eLegs} rail={eRail} walk={eWalk} day={day} />}
       {!closed && others && all >= 0.5 && (
-        <div class="h">{tr("marketTrip.interCity")}<span class="right muted small" data-tip={longerTip}>{tr("marketTrip.tripsCount", { amount: count(all) })}</span></div>
+        <div class="h">{tr("marketTrip.interCity")}<span class="right muted small" data-tip={longerTip}>{tr("marketTrip.legsCount", { amount: count(all) })}</span></div>
       )}
-      {shares.length > 0 && (
+      {shares.length > 0 && (!others || all >= 0.5) && (
         <div class="trip-modes">
           <SegBar kind="trip-bar" label={tSeries(segs.map((p) => tr("tripText.modeShare", { mode: p.name, share: pctShare(p.share) })))} parts={segs} />
           <ul class="rows">
@@ -481,15 +446,12 @@ export function MarketTrip({ m }: { m: MarketShown }) {
           </ul>
         </div>
       )}
-      {pair && <PairModes pair={pair} near={ends.near} far={one} day={day} />}
-      {!closed && cLegs >= 0.5 && <CommuteModes legs={cLegs} rail={cRail} day={day} who={commuters} />}
-      {!closed && eLegs >= 0.5 && <EverydayModes legs={eLegs} rail={eRail} walk={eWalk} day={day} />}
       <div class="h">{tr("tripText.byTrain")}<span class="right muted small" data-tip={pooled ? tr("marketTrip.trainOthersTip", { period: periodLow, picked: tripPeriod.value !== null }) : repTip}>{pooled ? period : tr("marketTrip.interCityPeriod", { period: periodLow })}</span></div>
       {t.why || !main || !tm ? <p class="muted">{noStation || noRailText(t.why)}</p> : (
         <>
           <Legs t={t} r={main} />
           <ul class="rows">
-            <li data-tip={tr("tripText.baseFare", { fare: usd((sc * baseFareOf(t, main)) / t.minPerUsd), xfer: false, xferFare: "" })}>
+            <li data-tip={tr("tripText.baseFare", { fare: usd(baseFareOf(t, main) / t.minPerUsd), xfer: false, xferFare: "" })}>
               <span class="grow">{tr("tripText.fare")}</span>
               <span class="val">{usd(fare)}</span>
             </li>
@@ -503,9 +465,13 @@ export function MarketTrip({ m }: { m: MarketShown }) {
                 <span class="val w-num">{pctShare(t.served)}</span>
               </li>
             )}
+            <li data-tip={`${equation(ownTerms)}\n${tr("marketTrip.routeOwn")}`}>
+              <span class="grow">{tr("tripText.effectiveTime")}</span>
+              <span class="val">{minText(ownTerms.reduce((s, x) => s + x.perceived, 0))}</span>
+            </li>
             {Number.isFinite(t.railPerceived) && (
-              <li data-tip={trainEquation(t, main, sc, travelWeight(startCountry))}>
-                <span class="grow">{tr("tripText.effectiveTime")}</span>
+              <li data-tip={tr("marketTrip.averageTip")}>
+                <span class="grow">{tr("marketTrip.averageRow")}</span>
                 <span class="val">{minText(t.railPerceived)}</span>
               </li>
             )}
@@ -526,7 +492,7 @@ export function MarketTrip({ m }: { m: MarketShown }) {
         <>
           <div class="h">{tr("tripText.byCar")}</div>
           {Number.isFinite(t.carPerceived)
-            ? <CarRows total={t.carPerceived} parts={carParts} where={tr(closed || m.unbuilt ? "marketTrip.whereCenters" : "marketTrip.whereAveraged")} />
+            ? <CarRows total={t.carPerceived} parts={carParts} where={tr(closed || m.fromRows ? "marketTrip.whereCenters" : "marketTrip.whereAveraged")} />
             : <ul class="rows"><li><span class="grow muted">{tr("marketTrip.noRoad")}</span></li></ul>}
         </>
       )}
@@ -538,8 +504,8 @@ export function MarketTrip({ m }: { m: MarketShown }) {
       )}
       {!closed && inPlay && all >= 0.5 && (
         <PeriodRows
-          train={(i) => (m.periods[i] ? trainShare(m.periods[i]!, ways) : null)}
-          tip={(i) => { const x = m.periods[i]; return x ? tr("marketTrip.periodTip", { period: PERIODS[i].name, amount: exact(ways * x.trips), share: pctShare(trainShare(x, ways)) }) : PERIODS[i].name; }} />
+          train={(i) => (m.periods[i] ? trainShare(m.periods[i]!) : null)}
+          tip={(i) => { const x = m.periods[i]; return x ? tr("marketTrip.periodTip", { period: PERIODS[i].name, amount: exact(LONG_LEGS * x.trips), share: pctShare(trainShare(x)) }) : PERIODS[i].name; }} />
       )}
     </>
   );

@@ -15,10 +15,10 @@
 // regions.json (8800 serves it; the dev server proxies the path, vite.config.ts), else Cloudflare R2,
 // the way noritetsu's own page decides; the published page tries R2 first (T-941).
 //
-// Freight and abandoned rail (T-3464) are in a second archive per region, `<cc>_extra.pmtiles`, built by
-// pipeline/real_extra.py (`k` freight or abandoned). It is added only when Settings says All, only for
-// regions `extra.json` lists, and drawn under the region's passenger layer: freight thin, abandoned thinner
-// and dashed. `?realExtra=<url prefix>` reads the manifest and archives from there instead (tests).
+// Freight, abandoned and under-construction rail (T-3464, T-4853) are in a second archive per region, `<cc>_extra.pmtiles`,
+// built by pipeline/real_extra.py (`k` freight, abandoned or construction). It is added only when Settings says All,
+// only for regions `extra.json` lists, and drawn under the region's passenger layer: freight thin, abandoned thinner
+// and short-dashed, under construction long-dashed. `?realExtra=<url prefix>` reads the manifest and archives from there instead (tests).
 
 import * as maplibregl from "maplibre-gl";
 import { effect, signal } from "@preact/signals";
@@ -29,7 +29,8 @@ import { followedKinds } from "../game/realFollow";
 import { firstSymbolId } from "./basemap";
 import { styleUp } from "./styleReady";
 import { ringBox } from "../game/rings";
-import { regionsJson } from "./regionsJson";
+import { keepUnlessRejected } from "../workers/patientFetch";
+import { realExtraBase, realExtraManifest, regionsJson } from "./regionsJson";
 import { REAL_STATIONS_LAYER } from "./realStations";
 
 const OSM_ATTRIBUTION = '<a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a> (ODbL)';
@@ -54,9 +55,11 @@ const routable = (mode: "rail" | "tram") => ["in", ["get", "k"], ["literal", fol
 const PASSENGER_TRAM = ["any", PASSENGER, kind("tram")];
 
 const FREIGHT = ["==", ["get", "k"], "freight"];
-/** freight and abandoned are lesser than any passenger class: freight 0.45 of a main line, abandoned 0.35 and dashed */
-const extraWidth = ["interpolate", ["exponential", 1.4], ["zoom"], ...[0.6, 1, 1.5, 2.4, 4, 8].flatMap((v, i) => [WIDTH_ZOOM + [0, 4, 7, 10, 13, 16][i], ["case", FREIGHT, v * 0.45, v * 0.35]])];
-const extraColour = (c: ShadeColours) => ["case", FREIGHT, c.realFreight, c.realAbandoned];
+const ABANDONED = ["==", ["get", "k"], "abandoned"];
+const CONSTRUCTION = ["==", ["get", "k"], "construction"];
+/** freight, abandoned and under-construction lines: freight 0.45 solid, abandoned 0.35 short-dashed, construction 0.6 long-dashed */
+const extraWidth = ["interpolate", ["exponential", 1.4], ["zoom"], ...[0.6, 1, 1.5, 2.4, 4, 8].flatMap((v, i) => [WIDTH_ZOOM + [0, 4, 7, 10, 13, 16][i], ["case", FREIGHT, v * 0.45, CONSTRUCTION, v * 0.6, v * 0.35]])];
+const extraColour = (c: ShadeColours) => ["case", FREIGHT, c.realFreight, CONSTRUCTION, c.realConstruction, c.realAbandoned];
 const EXTRA = "tw-realx-";
 
 /** line width (px) by zoom; main and metro the same, other rail thinner */
@@ -108,45 +111,43 @@ export function startRealNetwork(map: maplibregl.Map) {
   const added = new Set<string>();
   let regions: Region[] | null = null;
   let base = "";
-  let index: Promise<void> | null = null;
+  const indexCache = new Map<number, Promise<void>>();
   let on = false;
   let painted: "light" | "dark" | null = null;
   let opacity = SHADES[mapShade.peek()].realOpacity;
   let filter: unknown = PASSENGER;
   let extraOn = false;
-  let extraList: Promise<Record<string, number>> | null = null;
   const extraAdded = new Set<string>();
 
   /** which regions exist and where, and which base serves them */
   const load = () =>
-    (index ??= (async () => {
+    keepUnlessRejected(indexCache, 0, async () => {
       const j = await regionsJson();
-      if (!j) return void console.warn("Real network: noritetsu's data is not reachable");
+      if (!j) {
+        console.warn("Real network: noritetsu's data is not reachable");
+        throw new Error("regions.json unreachable");
+      }
       base = j.base;
       regions = Object.entries(j.regions).map(([cc, r]) => ({ cc, parts: r.parts.map((ring) => ringBox(ring.flat())) }));
-    })());
+    }).catch(() => undefined);
 
   /** every region's layer ever added: a style restored after a lost context has them still (T-957), `added` starts over */
   const everAdded = new Set<string>();
   const layerIds = () => [...everAdded].map((cc) => ID + cc).filter((id) => map.getLayer(id));
 
-  const extraBase = () => new URLSearchParams(location.search).get("realExtra") ?? `${base}data/`;
-  /** the regions that have an extra archive; none when the manifest is missing, as before the rebuild */
-  const extraRegions = () =>
-    (extraList ??= fetch(`${extraBase()}extra.json`).then((r) => (r.ok ? r.json() : {}), () => ({})).catch(() => ({})));
-
+  const extraBase = () => realExtraBase(base);
   /** adds the extra layer of every region in view's set that has one, under that region's passenger layer */
   const ensureExtra = async () => {
     if (!extraOn || !regions) return;
-    const list = await extraRegions();
-    if (!extraOn || !styleUp(map)) return;
+    const list = await realExtraManifest(base).catch(() => null);
+    if (!list || !extraOn || !styleUp(map)) return;
     const colours = extraColour(SHADES[mapShade.peek()]);
     for (const cc of added) {
       if (!(cc in list) || extraAdded.has(cc) || !map.getLayer(ID + cc)) continue;
       extraAdded.add(cc);
       if (!map.getSource(EXTRA + cc)) map.addSource(EXTRA + cc, { type: "vector", url: `pmtiles://${extraBase()}${cc}_extra.pmtiles`, attribution: OSM_ATTRIBUTION });
-      // line-dasharray cannot vary by feature, so abandoned is its own layer
-      for (const [id, filt, dash] of [[EXTRA + cc, FREIGHT, [1]], [EXTRA + "a-" + cc, ["!", FREIGHT], [3, 2]]] as const)
+      // line-dasharray cannot vary by feature, so freight, abandoned and construction each get a layer
+      for (const [id, filt, dash] of [[EXTRA + cc, FREIGHT, [1]], [EXTRA + "a-" + cc, ABANDONED, [3, 2]], [EXTRA + "c-" + cc, CONSTRUCTION, [6, 3]]] as const)
         if (!map.getLayer(id))
           map.addLayer(
             {
@@ -158,7 +159,7 @@ export function startRealNetwork(map: maplibregl.Map) {
           );
     }
   };
-  const extraIds = () => [...extraAdded].flatMap((cc) => [EXTRA + cc, EXTRA + "a-" + cc]).filter((id) => map.getLayer(id));
+  const extraIds = () => [...extraAdded].flatMap((cc) => [EXTRA + cc, EXTRA + "a-" + cc, EXTRA + "c-" + cc]).filter((id) => map.getLayer(id));
 
   const setShade = () => {
     const s = mapShade.peek();

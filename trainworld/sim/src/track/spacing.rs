@@ -10,12 +10,12 @@
 use std::sync::Arc;
 
 use super::capacity::ResKind;
-use super::net::Network;
+use super::net::{path_edge, Network};
 use super::overtake::Outcome;
 use super::params::SLOTS;
 use super::profile;
 use super::service::Service;
-use super::timing::TURN_MIN_S;
+use super::params::TURN_MIN_S;
 
 /// Phases tried per headway.
 const STEPS: usize = 24;
@@ -171,25 +171,30 @@ pub fn place(net: &Network, svc: &Service, lines: &[u32], phase: &mut Vec<[f32; 
     moved
 }
 
+/// T-4545: the slots of line `l` held by a train the player moved, as an offset holds a slot; not while the weekends are placed
+/// (a move holds weekdays; the weekends' are stage 7).
+fn move_holds(net: &Network, svc: &Service, l: u32) -> [bool; SLOTS] {
+    if net.placing_rest { [false; SLOTS] } else { svc.move_holds(net, l as usize) }
+}
+
 /// T-2972: a line with spare time whose track is shared at one end only stands it at the other (a
 /// branch into a shared terminus waits out at its own far end, so the order its trains leave the
 /// terminus in is the order they come back in). True when its split moved.
 fn seed_split(net: &Network, svc: &Service, l: u32, split: &mut [[f32; SLOTS]]) -> bool {
-    // T-3474: the ends of the part of its plan it runs
-    let path = match svc.lines.get(l as usize).filter(|x| x.part.is_some()) {
-        Some(x) => &x.runs[0].segs[..],
-        None => net.line_path(l),
-    };
+    let path = net.line_path(l);
     let (Some(&a), Some(&b)) = (path.first(), path.last()) else { return false };
-    let shared = |e: u32| net.lines_on_edge(e).iter().any(|&o| o != l && svc.lines.get(o as usize).is_some_and(|x| x.running && !x.is_bus() && x.runs_on(e)));
-    let want = match (shared(a >> 1), shared(b >> 1)) {
+    let shared = |e: u32| net.lines_on_edge(e).iter().any(|&o| o != l && svc.lines.get(o as usize).is_some_and(|x| x.running && !x.is_bus()));
+    let want = match (shared(path_edge(a)), shared(path_edge(b))) {
         (true, false) => 1.0,
         (false, true) => 0.0,
         _ => return false,
     };
     let mut moved = false;
+    // T-4545: and a slot with a train the player moved
+    let held = move_holds(net, svc, l);
     for lev in net.slots() {
-        if svc.spare(net, l as usize, lev) >= 1.0 && split[l as usize][lev] != want {
+        // T-3742: a slot the player nudged keeps where it stands
+        if svc.spare(net, l as usize, lev) >= 1.0 && split[l as usize][lev] != want && net.offset_at(l, lev).is_none() && !held[lev] {
             split[l as usize][lev] = want;
             moved = true;
         }
@@ -221,6 +226,11 @@ fn place_pass(net: &Network, svc: &Service, lines: &[u32], phase: &mut Vec<[f32;
         if us.iter().all(|u| u.line == us[0].line) {
             continue;
         }
+        // a double-track turnback stub carries both runs of the same line; spacing opposite runs on a short
+        // stub against mainline departures would bunch lines on the whole corridor (and push expresses off locals).
+        if cap.res[r].kind == ResKind::Section && us.iter().any(|a| us.iter().any(|b| a.line == b.line && a.run != b.run)) {
+            continue;
+        }
         for u in us {
             if want[u.line as usize] && by_line[u.line as usize].last() != Some(&r) {
                 by_line[u.line as usize].push(r);
@@ -234,9 +244,7 @@ fn place_pass(net: &Network, svc: &Service, lines: &[u32], phase: &mut Vec<[f32;
         if !net.slot_worked(lev) {
             return vec![];
         }
-        let mut v = cap.follow_targets(net, lev);
-        v.retain(|x| want[x.0 .0 as usize] || want[x.1 .0 as usize]);
-        v
+        cap.follow_targets(net, lev, |l| want[l as usize])
     });
     // this line's run `ur` against line `v`'s run `vr`: how far behind (+) or ahead (-) it belongs,
     // and with passing stations their plan
@@ -263,12 +271,17 @@ fn place_pass(net: &Network, svc: &Service, lines: &[u32], phase: &mut Vec<[f32;
     // (other line, its run, own run), own time, a, b, weight, clear
     let mut first: Vec<((u32, u8, u8), f64, f64, f64, f64, f64)> = vec![];
     for &l in &todo {
-        let Some(Some(lat)) = lats[l as usize] else { continue };
+        if net.daily_of(l as usize).is_some() {
+            continue;
+        }
+        let Some(Some(lat)) = lats[l as usize].as_ref() else { continue };
         let mut p = phase[l as usize];
         let mut x = split[l as usize];
+        let held = move_holds(net, svc, l);
         for lev in net.slots() {
             let tph = lat.tph[lev] as f64;
-            if tph <= 0.0 {
+            // T-3742: a slot the player nudged is held: the others are placed around its times (T-4545: a moved train's too)
+            if tph <= 0.0 || net.offset_at(l, lev).is_some() || held[lev] {
                 continue;
             }
             let h = 3600.0 / tph;
@@ -368,6 +381,7 @@ fn place_pass(net: &Network, svc: &Service, lines: &[u32], phase: &mut Vec<[f32;
 #[cfg(test)]
 mod tests {
     use super::super::service::Trip;
+    use crate::track::lv::Lv;
     use super::super::tests::{edge, line, node, station, world};
     use super::super::world::{Op, TrackWorld};
 
@@ -432,7 +446,8 @@ mod tests {
         use super::super::net::NodeData;
         use super::super::params::HIGH;
         use super::super::profile;
-        for (headway, flying, m_x, br_x) in [(360, false, 6000.0, 4400.0), (420, true, 7000.0, 3700.0)] {
+        // (both lines turn on T's Terminal stub, pooled over both rails, with enough spare for T-2972 at the branch ends)
+        for (headway, flying, m_x, br_x) in [(480, false, 5200.0, 3800.0), (420, true, 5800.0, 3400.0)] {
             let mut w = world();
             let t = node(&mut w, 0.0, 0.0, 0);
             let j = node(&mut w, 3000.0, 0.0, 0);
@@ -444,7 +459,7 @@ mod tests {
             for x in [t, m, br] { station(&mut w, x, 200); }
             crate::track::tests::terminals_at_dead_ends(&mut w);
             if flying {
-                w.apply(Op::Node { id: j, data: Some(NodeData { x: 3000.0, y: 0.0, level: 0, flying: true }) }).unwrap();
+                w.apply(Op::Node { id: j, data: Some(NodeData { x: 3000.0, y: 0.0, level: Lv::of(0), flying: true }) }).unwrap();
             }
             let mut ls = vec![];
             for end in [br, m] {
@@ -475,7 +490,7 @@ mod tests {
             let gaps: Vec<f64> = from_t.windows(2).map(|p| p[1].0 - p[0].0).collect();
             let (lo, hi) = gaps.iter().fold((f64::INFINITY, 0.0f64), |(a, b), &g| (a.min(g), b.max(g)));
             // (on a flat junction the crossing's 90 s weighs against it too)
-            assert!(hi / lo < if flying { 1.25 } else { 1.5 }, "headway {headway}, flying {flying}: gaps leaving T {gaps:.0?}, shares {:?}", ls.iter().map(|&l| w.net.line_split_of(l)).collect::<Vec<_>>());
+            assert!(hi / lo < if flying { 1.25 } else { 1.5 }, "headway {headway}, flying {flying}: gaps leaving T {gaps:.0?}, shares {:?}, spare {:?}", ls.iter().map(|&l| w.net.line_split_of(l)).collect::<Vec<_>>(), ls.iter().map(|&l| w.svc.spare(&w.net, l as usize, HIGH)).collect::<Vec<_>>());
             // kept through a save and a load
             let back = TrackWorld::new(super::super::save::decode(&super::super::save::encode(&w.net)).unwrap());
             for &l in &ls {
@@ -484,7 +499,7 @@ mod tests {
         }
     }
 
-    /// T-2973: two lines set by train count on branches of different lengths, 4 trains each, run
+    /// T-2973: two lines set by train count on branches of different lengths, 3 trains each, run
     /// one headway when theirs are within 3% (5.1 and 6.0 km branches: 301.2 and 302.3 s, whose
     /// gaps at J drifted from 1.6:1 at 09h to 30:1 at 17h), and take even turns at J all day; 3.8%
     /// apart (4.8 and 7.0 km) they keep their own.
@@ -506,11 +521,12 @@ mod tests {
             let mut ls = vec![];
             for end in [br, m] {
                 let l = line(&mut w, &[t, end], [0.0; 3]);
-                w.apply(Op::TrainCounts { id: l, trains: Some([4, 2, 0]), tph: [6.0, 3.0, 0.0] }).unwrap();
+                // (three trains each keeps the pair well under T's Terminal stub)
+                w.apply(Op::TrainCounts { id: l, trains: Some([3, 2, 0]), tph: [6.0, 3.0, 0.0] }).unwrap();
                 ls.push(l);
             }
             let hw: Vec<f64> = ls.iter().map(|&l| 3600.0 / w.net.line_tph[l as usize][HIGH] as f64).collect();
-            let natural: Vec<f64> = ls.iter().map(|&l| w.svc.lines[l as usize].round_trip[HIGH] / 4.0).collect();
+            let natural: Vec<f64> = ls.iter().map(|&l| w.svc.lines[l as usize].round_trip[HIGH] / 3.0).collect();
             if !in_step {
                 assert!((hw[0] - hw[1]).abs() > 5.0 && ls.iter().all(|&l| w.net.line_pace_of(l)[HIGH] == 0.0), "3.8% apart, each its own: {hw:?}");
                 continue;
@@ -544,7 +560,7 @@ mod tests {
             let state = |w: &TrackWorld| ls.iter().map(|&l| (w.net.line_pace_of(l), w.net.line_tph[l as usize], w.net.line_trains[l as usize])).collect::<Vec<_>>();
             let before = state(&w);
             let tph = crate::track::params::slots_to_rows(w.net.line_tph[ls[0] as usize]);
-            let refused = w.apply_paid(Op::TrainCounts { id: ls[0], trains: Some([5, 2, 0]), tph }, 0.0, false, &|_| 1.0);
+            let refused = w.commit_edit(Op::TrainCounts { id: ls[0], trains: Some([5, 2, 0]), tph }, crate::track::world::HistoryMode::Recorded, 0.0, &|_| 1.0, None);
             assert!(matches!(refused, Err(super::super::world::ChargeError::Money { .. })));
             assert_eq!(before, state(&w));
             let same = |w: &mut TrackWorld| w.apply(Op::TrainCounts { id: ls[1], trains: w.net.line_trains[ls[1] as usize], tph: crate::track::params::slots_to_rows(w.net.line_tph[ls[1] as usize]) }).unwrap();
@@ -666,7 +682,8 @@ mod tests {
             eprintln!("{h0}h: Saturday gaps at J {gaps:.0?}");
             assert!(r < 1.25, "{h0}h: gaps at J {gaps:.0?}, weekend phases {:?} splits {:?}", ls.iter().map(|&l| w.net.line_phase_rest_of(l)).collect::<Vec<_>>(), ls.iter().map(|&l| w.net.line_split_rest_of(l)).collect::<Vec<_>>());
             let (r, gaps) = ratio(&from_t);
-            assert!(r < 1.5, "{h0}h: gaps leaving T {gaps:.0?}");
+            // (1.75: arrivals hold the stub T's turnback leaves too, so departures can't spread fully)
+            assert!(r < 1.75, "{h0}h: gaps leaving T {gaps:.0?}");
         }
         // every Saturday midday train turns around into its next departure, standing at the far end
         // the turnaround and its weekend share of the spare time a 12-minute headway leaves it

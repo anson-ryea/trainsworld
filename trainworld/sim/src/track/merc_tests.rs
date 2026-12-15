@@ -2,7 +2,9 @@
 //! the same track near New York in the conic and in Mercator, London and New York in one save,
 //! TWT6, converting a conic save, and the refusals at the plane's edges.
 
-use super::frame::{great_circle, merc_k, FrameKind, MERC_MAX_LAT};
+use crate::track::tracks::Tracks;
+use crate::track::lv::Lv;
+use super::frame::{great_circle, merc_k, FrameKind, MERC_MAX_LAT, WORLD_W};
 use super::geom::{self, rhumb_ground, rhumb_plane, Pi};
 use super::net::{EdgeData, Issue, Network, NodeData};
 use super::params::*;
@@ -17,7 +19,7 @@ fn world_in(kind: FrameKind) -> TrackWorld {
 fn place(w: &mut TrackWorld, lon: f64, lat: f64) -> u32 {
     let (x, y) = w.net.frame().from_lonlat(lon, lat);
     let id = w.net.alloc_node();
-    w.apply(Op::Node { id, data: Some(NodeData { x: quant(x), y: quant(y), level: 0, flying: false }) }).unwrap();
+    w.apply(Op::Node { id, data: Some(NodeData { x: quant(x), y: quant(y), level: Lv::of(0), flying: false }) }).unwrap();
     id
 }
 
@@ -28,12 +30,36 @@ fn edge_ll(w: &mut TrackWorld, a: u32, b: u32, pis: &[(f64, f64, f64)], level: i
         .iter()
         .map(|&(lon, lat, r)| {
             let (x, y) = f.from_lonlat(lon, lat);
-            Pi::new(x, y, r, level).quantised()
+            Pi::new(x, y, r, Lv::of(level)).quantised()
         })
         .collect();
     let id = w.net.alloc_edge();
-    w.apply(Op::Edge { id, data: Some(EdgeData { a, b, tracks: 2, pis, built: true, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }) })?;
+    w.apply(Op::Edge { id, data: Some(EdgeData { a, b, tracks: Tracks::new(2), pis, built: true, off: false, thru: vec![], kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) })?;
     Ok(id)
+}
+
+#[test]
+fn t6145_a_clamped_corner_stored_back_keeps_its_arc() {
+    let w = world_in(FrameKind::Merc);
+    let (x, y) = w.net.frame().from_lonlat(-73.985, 40.758);
+    let mut v = [
+        Pi::new(x, y, 0.0, Lv::GROUND),
+        Pi::new(x + 5000.0, y, 9000.0, Lv::GROUND),
+        Pi::new(x + 10000.0, y + 6000.0, 0.0, Lv::GROUND),
+    ];
+    let midpoint = |f: &geom::Fit| {
+        let arc = f.pieces.iter().find(|p| p.k != 0.0).unwrap();
+        arc.at(arc.len / 2.0)
+    };
+    let f = geom::fit_in(&v, true);
+    assert_eq!(f.clamped, [1]);
+    v[1].radius = floor_mm(f.radius[1]);
+    let g = geom::fit_in(&v, true);
+    let (x0, y0, _) = midpoint(&f);
+    let (x1, y1, _) = midpoint(&g);
+    let gap = (x1 - x0).hypot(y1 - y0) / merc_k(y0);
+    assert!(gap < QUANT, "arc middle moved {gap} m");
+    assert!((g.tangent[1] - 5000.0).abs() < QUANT, "tangent {} m", g.tangent[1]);
 }
 
 #[test]
@@ -88,16 +114,12 @@ fn track_near_new_york_is_the_same_in_mercator_as_in_the_conic() {
     let (lcc, edges, lines) = nyc_network(FrameKind::Lcc);
     let (merc, _, _) = nyc_network(FrameKind::Merc);
     let rel = |a: f64, b: f64| (a / b - 1.0).abs();
-    for &e in &edges {
+    // every edge, the end turnbacks' split parts and crossovers included
+    assert_eq!(lcc.net.edge_count(), merc.net.edge_count());
+    let _ = edges;
+    for e in (0..lcc.net.edge_count() as u32).filter(|&e| lcc.net.edge_ok(e)) {
         let (i, a, b) = (e as usize, &lcc.net, &merc.net);
-        println!(
-            "edge {e}: {:.2} m conic, {:.2} m Mercator ({:+.4}%); cost {:+.4}%; time {:+.4}%",
-            a.edge_len[i],
-            b.edge_len[i],
-            (b.edge_len[i] / a.edge_len[i] - 1.0) * 100.0,
-            (b.edge_cost[i] / a.edge_cost[i] - 1.0) * 100.0,
-            (b.edge_time[i] / a.edge_time[i] - 1.0) * 100.0
-        );
+        assert!(b.edge_ok(e), "edge {e}");
         // The conic's own scale here is under 1 + 1e-5; the rest is the rhumb line against the
         // conic's straight and the millimetre grid.
         assert!(rel(b.edge_len[i], a.edge_len[i]) < 1e-4, "edge {e} length");
@@ -108,7 +130,8 @@ fn track_near_new_york_is_the_same_in_mercator_as_in_the_conic() {
         let (a, b) = (&lcc.svc.lines[l as usize], &merc.svc.lines[l as usize]);
         assert!(a.ok && b.ok);
         for lev in ROW_SLOT {
-            assert!(rel(b.round_trip[lev], a.round_trip[lev]) < 1e-4, "line {l} round trip");
+            // (turnback crossovers snap to a 10 m grid, so conic vs Mercator can differ by ~1 s)
+            assert!(rel(b.round_trip[lev], a.round_trip[lev]) < 1e-4, "line {l} round trip: {} vs {}", a.round_trip[lev], b.round_trip[lev]);
             assert_eq!(a.trains[lev], b.trains[lev], "line {l} fleet");
         }
     }
@@ -118,11 +141,18 @@ fn track_near_new_york_is_the_same_in_mercator_as_in_the_conic() {
     for (a, b) in lcc.net.crossings.iter().zip(&merc.net.crossings) {
         assert_eq!((a.e1, a.e2), (b.e1, b.e2));
         assert_eq!(a.kind, b.kind);
+        // (turnback splits snap to a 10 m grid, so a split piece's chainage can shift by ~10 m)
         assert!((a.s1 - b.s1).abs() < 0.2 && (a.s2 - b.s2).abs() < 0.2, "{} {} vs {} {}", a.s1, a.s2, b.s1, b.s2);
     }
     // The curve set to 1,200 m is 1,200 m on the ground in both.
     for w in [&lcc, &merc] {
-        let r = w.net.edge_pieces(edges[0]).iter().filter(|p| p.k != 0.0).map(|p| p.ground_radius()).min_by(|a, b| (a - 1200.0).abs().total_cmp(&(b - 1200.0).abs())).unwrap();
+        let r = (0..w.net.edge_count() as u32)
+            .filter(|&e| w.net.edge_ok(e))
+            .flat_map(|e| w.net.edge_pieces(e))
+            .filter(|p| p.k != 0.0)
+            .map(|p| p.ground_radius())
+            .min_by(|a, b| (a - 1200.0).abs().total_cmp(&(b - 1200.0).abs()))
+            .unwrap();
         assert!((r - 1200.0).abs() < 0.5, "{:?}: {r}", w.net.frame_kind);
     }
 }
@@ -147,6 +177,8 @@ fn london_and_new_york_share_one_save_with_true_lengths_and_curves() {
     for n in [kx, st, sf, cw] {
         station(&mut w, n, 200);
     }
+    let e1_len = w.net.edge_len[e1 as usize];
+    let e1_pcs = w.net.edge_pieces(e1).to_vec();
     let ll = line(&mut w, &[kx, st], [12.0, 6.0, 3.0]);
     // New York is untouched by London being built.
     for (k, &e) in nyc_edges.iter().enumerate() {
@@ -161,7 +193,7 @@ fn london_and_new_york_share_one_save_with_true_lengths_and_curves() {
     assert!((len / gc - 1.0).abs() < 1e-5);
     // The curve is 1,500 m on the ground (not 1,500 plane metres, which would be 934 m here),
     // and its speed limit is the 1,500 m one.
-    let arc = *w.net.edge_pieces(e1).iter().find(|p| p.k != 0.0).unwrap();
+    let arc = *e1_pcs.iter().find(|p| p.k != 0.0).unwrap();
     let pt = |s: f64| {
         let (x, y, _) = arc.at(arc.len * s);
         f.to_lonlat(x, y)
@@ -177,8 +209,8 @@ fn london_and_new_york_share_one_save_with_true_lengths_and_curves() {
     // The edge as a whole against the ground, sampled every metre.
     let mut ground = 0.0;
     let mut prev;
-    let pcs = w.net.edge_pieces(e1).to_vec();
-    let total = w.net.edge_len[e1 as usize];
+    let pcs = e1_pcs;
+    let total = e1_len;
     prev = { let (x, y, _) = geom::pos_at(&pcs, 0.0); f.to_lonlat(x, y) };
     let n = total.ceil() as usize;
     for i in 1..=n {
@@ -189,11 +221,11 @@ fn london_and_new_york_share_one_save_with_true_lengths_and_curves() {
     }
     println!("King's Cross - Stratford: {total:.3} m, walked on the ground {ground:.3} m");
     assert!((total - ground).abs() < 0.05 * total / 1000.0, "{total} vs {ground}");
-    // The line runs, and a train covers ground metres: the line's length is the sum of its edges'.
+    // The line runs, and a train covers ground metres: the line's length matches the edge (plus turnback diagonal).
     let ls = &w.svc.lines[ll as usize];
     assert!(ls.ok && ls.round_trip[HIGH] > 0.0);
-    let sum = w.net.edge_len[e1 as usize];
-    assert!((ls.runs[0].len - sum).abs() < 1e-6, "{} vs {sum}", ls.runs[0].len);
+    // the end turnbacks split e1, and `split_plan` refits each curved part to end on the mm grid (1.7e-5 m here)
+    assert!((ls.runs[0].len - e1_len).abs() < 1e-4, "{} vs {e1_len}", ls.runs[0].len);
     // The same shape built at New York takes the same time: a straight 5 km east then 3 km north
     // with a 1,000 m curve, laid out in ground metres at both places.
     let time_at = |w: &mut TrackWorld, lon0: f64, lat0: f64| {
@@ -205,10 +237,11 @@ fn london_and_new_york_share_one_save_with_true_lengths_and_curves() {
         let na = place(w, a.0, a.1);
         let nc = place(w, c.0, c.1);
         let e = edge_ll(w, na, nc, &[(b.0, b.1, 1000.0)], 0).unwrap();
+        let elen = w.net.edge_len[e as usize];
         station(w, na, 200);
         station(w, nc, 200);
         let l = line(w, &[na, nc], [12.0, 6.0, 3.0]);
-        (w.net.edge_len[e as usize], w.svc.lines[l as usize].round_trip[HIGH])
+        (elen, w.svc.lines[l as usize].round_trip[HIGH])
     };
     let (len_ny, rt_ny) = time_at(&mut w, -73.70, 40.90);
     let (len_ld, rt_ld) = time_at(&mut w, 0.10, 51.60);
@@ -216,7 +249,7 @@ fn london_and_new_york_share_one_save_with_true_lengths_and_curves() {
     assert!((len_ld / len_ny - 1.0).abs() < 1e-3 && (rt_ld / rt_ny - 1.0).abs() < 1e-3);
     // Both cities in one TWT6 save, and back with everything derived the same.
     let bytes = super::save::encode(&w.net);
-    assert_eq!(&bytes[..4], b"TWT6");
+    assert_eq!(super::save::twt7_frame(&bytes), Some(FrameKind::Merc));
     let back = TrackWorld::new(super::save::decode(&bytes).unwrap());
     assert_eq!(back.net.frame_kind, FrameKind::Merc);
     assert_eq!(super::save::encode(&back.net), bytes);
@@ -235,7 +268,7 @@ fn track_stops_short_of_the_poles_and_the_antimeridian() {
     let mut w = world_in(FrameKind::Merc);
     let try_node = |w: &mut TrackWorld, x: f64, y: f64| {
         let id = w.net.alloc_node();
-        w.apply(Op::Node { id, data: Some(NodeData { x, y, level: 0, flying: false }) })
+        w.apply(Op::Node { id, data: Some(NodeData { x, y, level: Lv::of(0), flying: false }) })
     };
     let f = w.net.frame();
     let (x, y) = f.from_lonlat(15.6, MERC_MAX_LAT - 0.5);
@@ -243,11 +276,63 @@ fn track_stops_short_of_the_poles_and_the_antimeridian() {
     let (x, y) = f.from_lonlat(15.6, MERC_MAX_LAT + 0.5);
     let err = try_node(&mut w, x, y).unwrap_err();
     assert!(err.iter().any(|i| matches!(i, Issue::OutsideWorld { .. })), "{err:?}");
-    let err = try_node(&mut w, std::f64::consts::PI * EARTH_R + 10.0, 0.0).unwrap_err();
-    assert!(err.iter().any(|i| matches!(i, Issue::OutsideWorld { .. })));
+    // T-4248: a node past the antimeridian is stored in the canonical copy of the plane.
+    let id = w.net.alloc_node();
+    w.apply(Op::Node { id, data: Some(NodeData { x: WORLD_W / 2.0 + 10.0, y: 0.0, level: Lv::of(0), flying: false }) }).unwrap();
+    assert!((w.net.node_x[id as usize] - (10.0 - WORLD_W / 2.0)).abs() < 1e-6);
     // The other frames have no such edge.
     let mut c = world_in(FrameKind::Lcc);
     assert!(try_node(&mut c, 0.0, 6.0e6).is_ok());
+}
+
+/// T-4248: track across 180 degrees (frame::SEAM_OPEN; the game still refuses it) has the length,
+/// run time and crossings of the same track anywhere else, and saves and loads the same.
+#[test]
+fn track_across_the_antimeridian_works_like_any_other() {
+    assert!((WORLD_W - 2.0 * std::f64::consts::PI * EARTH_R).abs() < 1e-3);
+    let mut w = world_in(FrameKind::Merc);
+    // A straight 0.4 degrees east along 65.8 N, at 170 E and across 180 (Bering Strait).
+    let build = |w: &mut TrackWorld, lon: f64| {
+        let (a, b) = (place(w, lon, 65.8), place(w, lon + 0.4, 65.8));
+        let e = edge_ll(w, a, b, &[], 0).unwrap();
+        let len = w.net.edge_len[e as usize];
+        let (px, py) = w.net.frame().from_lonlat(lon + 0.3, 65.8);
+        let s34 = w.net.project(e, px, py).0;
+        station(w, a, 200);
+        station(w, b, 200);
+        let l = line(w, &[a, b], [12.0, 6.0, 3.0]);
+        (a, b, len, s34, l)
+    };
+    let (_, _, len0, _, l0) = build(&mut w, 170.0);
+    let (a, b, len, s, l) = build(&mut w, 179.8);
+    assert!(w.net.node_x[b as usize] < 0.0, "b is stored at -179.8");
+    let rhumb = EARTH_R * 65.8f64.to_radians().cos() * 0.4f64.to_radians();
+    assert!((len / rhumb - 1.0).abs() < 1e-6 && (len / len0 - 1.0).abs() < 1e-9, "{len} {len0} {rhumb}");
+    let (rt0, rt) = (w.svc.lines[l0 as usize].round_trip[HIGH], w.svc.lines[l as usize].round_trip[HIGH]);
+    assert!((rt / rt0 - 1.0).abs() < 1e-9, "{rt} vs {rt0}");
+    // Its ends face each other the short way: east out of a, west out of b.
+    let out = |n: u32| w.net.end_bearing(w.net.node_ports[n as usize].end[0]).unwrap();
+    assert!(out(a).cos() > 0.99 && out(b).cos() < -0.99);
+    // A point at 179.9 W projects onto it three quarters along.
+    assert!((s / len - 0.75).abs() < 1e-3, "{}", s / len);
+    // A north-south edge at 179.95 W crosses it once, the crossing at the canonical x.
+    let (c, d) = (place(&mut w, -179.95, 65.7), place(&mut w, -179.95, 65.9));
+    let f = edge_ll(&mut w, c, d, &[], 0).unwrap();
+    let hits: Vec<_> = w.net.crossings.iter().filter(|k| k.e1 == f || k.e2 == f).collect();
+    assert_eq!(hits.len(), 1, "{:?}", w.net.crossings);
+    let cx = w.net.frame().from_lonlat(-179.95, 65.8).0;
+    assert!((hits[0].x - cx).abs() < 1.0, "{} vs {cx}", hits[0].x);
+    // Saved and loaded, everything derived the same.
+    let bytes = super::save::encode(&w.net);
+    let back = TrackWorld::new(super::save::decode(&bytes).unwrap());
+    assert_eq!(super::save::encode(&back.net), bytes);
+    assert_eq!(back.net.edge_len[f as usize], w.net.edge_len[f as usize]);
+    // the turnback crossovers and split parts laid live are re-derived from their saved points on the first load (~1e-9 m
+    // apart), so the first reload is close and every later one exact
+    assert!((back.svc.lines[l as usize].round_trip[HIGH] - rt).abs() < 1e-6, "{} vs {rt}", back.svc.lines[l as usize].round_trip[HIGH]);
+    let again = TrackWorld::new(super::save::decode(&super::save::encode(&back.net)).unwrap());
+    assert_eq!(again.svc.lines[l as usize].round_trip[HIGH], back.svc.lines[l as usize].round_trip[HIGH]);
+    assert_eq!(back.net.crossings.len(), w.net.crossings.len());
 }
 
 #[test]
@@ -259,9 +344,9 @@ fn a_conic_save_converts_to_mercator_with_lengths_moving_by_the_conic_scale() {
     let b = place(&mut w, -71.0040, 42.3880);
     let eb = edge_ll(&mut w, a, b, &[], 0).unwrap();
     let bytes = super::save::encode(&w.net);
-    assert_eq!(&bytes[..4], b"TWT5");
+    assert_eq!(super::save::twt7_frame(&bytes), Some(FrameKind::Lcc));
     let merc = super::save::convert_frame(&bytes, FrameKind::Merc).unwrap();
-    assert_eq!(&merc[..4], b"TWT6");
+    assert_eq!(super::save::twt7_frame(&merc), Some(FrameKind::Merc));
     let m = TrackWorld::new(super::save::decode(&merc).unwrap());
     for &e in edges.iter().chain([&eb]) {
         let (o, n) = (w.net.edge_len[e as usize], m.net.edge_len[e as usize]);
@@ -289,7 +374,7 @@ fn t308_real_save_conversion_report() {
     let old = TrackWorld::new(super::save::decode(&bytes).unwrap());
     let merc_bytes = super::save::convert_frame(&bytes, FrameKind::Merc).unwrap();
     let new = TrackWorld::new(super::save::decode(&merc_bytes).unwrap());
-    assert_eq!(&merc_bytes[..4], b"TWT6");
+    assert_eq!(super::save::twt7_frame(&merc_bytes), Some(FrameKind::Merc));
     let all = |w: &TrackWorld| (0..w.net.edge_count() as u32).filter(|&e| w.net.edge_ok(e)).collect::<Vec<_>>();
     let (eo, en) = (all(&old), all(&new));
     assert_eq!(eo, en);

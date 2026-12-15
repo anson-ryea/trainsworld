@@ -5,17 +5,20 @@ import { last_panic, TrackApi } from "../wasm/track/sim"; // the track model onl
 import { NEW_GAME_FRAME } from "../game/cities";
 import { frameKindNumber } from "../game/frame";
 import { timeZoneTable } from "../game/localTime";
-import { START_CASH } from "./saveFile";
+import { SAVE_DAMAGED, START_CASH, StorageReadError } from "./saveFile";
 import { isMemoryFailure, loadFailKey } from "../game/loadText";
-import { saves } from "./slots";
+import { letGoSlot, saves } from "./slots";
+import { TRAITS } from "./editTraits";
 import { PROFILE_VARS, SLOTS } from "../map/profiles";
-import { putXferSet } from "./clockDemand";
-import { dropFollowUp } from "./clockFollowUp";
-import { blocksIn, masksIn, openNetwork, putTerrainIndexIn, putWorldWaterIn, roadFeed, streetsIn } from "./clockGround";
+import { demandState } from "./clockDemand";
+import { dropFollowUp, followUp, settleOwedNow } from "./clockFollowUp";
+import { blocksIn, groundState, masksIn, openNetwork, roadFeed, streetsIn } from "./clockGround";
 import { restart } from "./clockMain";
-import { gameNow } from "./clockMoney";
-import { api, messages, mode, putApi, putHolidaysSent, putMessages, putRowsSent, rowsSent, send, setMode, syncFrame } from "./clockState";
+import { renumberLineRecords } from "./clockEdits";
+import { bindCashSync, cs, gameNow, mode, send, setMode, syncFrame } from "./clockState";
 import { forgetEnds } from "./clockRunEnds";
+import type { EditOp } from "./protocol";
+import { LINE_INFO_STRIDE } from "./infoRows";
 
 // ---------------------------------------------------------------- Rust panics (T-1007)
 //
@@ -28,35 +31,134 @@ import { forgetEnds } from "./clockRunEnds";
 export const EDIT_UNDONE: MessageKey = "issues.internal";
 export const MODEL_RESTORED: MessageKey = "clockWorker.modelRestored";
 export const MODEL_DOWN: MessageKey = "clockWorker.modelDown";
+const MODEL_RESTORED_LOST: MessageKey = "clockWorker.modelRestoredLost";
 export const SAVE_PANIC: MessageKey = "clockWorker.savePanic";
 /** more panics than this in a minute, or in all, and the model is left down: it is failing for a reason a rebuild does not cure */
 const MAX_PANICS_PER_MINUTE = 3;
 const MAX_PANICS = 8;
 
-/** the network, cash and fleet after the last load or edit */
-type Kept = { net: Uint8Array; cash: number; fleet: number; fleetFast: number; fleetBus: number; fleetFerry: number; fleetFerrySmall: number; fleetFerryLarge: number; fleetTram: number };
+type Counts = { cash: number; fleet: number; fleetFast: number; fleetBus: number; fleetBusArt: number; fleetFerry: number; fleetFerrySmall: number; fleetFerryLarge: number; fleetTram: number };
+/** the network as of the last whole copy (`journal` holds the edits after it), and cash and fleet as of the last edit */
+type Kept = Counts & { net: Uint8Array; lineIds: Map<string, string> | null };
 export let kept: Kept | null = null;
-function modelNow(a: TrackApi): Kept {
-  return { net: a.save(), cash: a.cash(), fleet: a.fleet(), fleetFast: a.fleet_fast(), fleetBus: a.fleet_bus(), fleetFerry: a.fleet_ferry(), fleetFerrySmall: a.fleet_ferry_small(), fleetFerryLarge: a.fleet_ferry_large(), fleetTram: a.fleet_tram() };
+bindCashSync((cash) => { if (kept) kept.cash = cash; });
+function countsNow(a: TrackApi): Counts {
+  return { cash: a.cash(), fleet: a.fleet(), fleetFast: a.fleet_fast(), fleetBus: a.fleet_bus(), fleetBusArt: a.fleet_bus_art(), fleetFerry: a.fleet_ferry(), fleetFerrySmall: a.fleet_ferry_small(), fleetFerryLarge: a.fleet_ferry_large(), fleetTram: a.fleet_tram() };
 }
-export function keep() {
+/** T-4713: the id each live line has after a load: a save numbers lines densely (sim save.rs), so a line deleted
+ * earlier moves every later line down by one. null when the model cannot answer, so ids stay as they are. */
+export function loadedLineIds(a: TrackApi): Map<string, string> | null {
   try {
-    kept = modelNow(api!);
-  } catch { /* the model is down; the next panic recovery says so */ }
+    const info = a.lines_info(), ids = new Map<string, string>();
+    for (let i = 0; i < info.length; i += LINE_INFO_STRIDE) ids.set(String(info[i]), String(ids.size));
+    return ids;
+  } catch { return null; }
+}
+function modelNow(a: TrackApi): Kept {
+  return { net: a.save(), lineIds: loadedLineIds(a), ...countsNow(a) };
+}
+
+// ---------------------------------------------------------------- the crash copy (T-4457)
+//
+// A whole copy of the network (3-20 ms, 74-99 now and then, on her Asia save) after every edit made the next click
+// wait behind it. An edit that only changes track and stops is instead written down (`journal`, with the game time
+// it was made at) and the whole copy is taken at a quiet moment (`keepIfDue`, from the worker's once-a-second tick),
+// or once the journal is long. A recovery opens the last copy and makes the journalled edits again, in order. Every
+// other edit takes a whole copy where it always did, so the journal never holds an edit after one it cannot replay.
+
+/** edits that change only the network, with no money or worker state of their own: made again by `apply` alone (a
+ * stop edit with `autoFast` swaps a line's type and settles owed services, so it is not one) */
+function replayable(op: EditOp): boolean {
+  return !!TRAITS[op.op].replayable && !("autoFast" in op && op.autoFast);
+}
+interface Journalled { op: EditOp; at: number }
+let journal: Journalled[] = [];
+/** edits applied so far (`noteApplied`), and how many the last whole copy holds: an edit whose follow-up ends after a
+ * copy that already holds it is not written down again */
+let applies = 0;
+let copyHolds = 0;
+/** the last edit written down: a follow-up's end that runs again (a throw part way, T-4457 review F6) writes nothing more */
+let lastJournalled = 0;
+/** a change to the model that is no edit in the journal went in (a fare): the next copy is a whole one */
+let unjournalled = false;
+/** the last whole copy opens with the live ids (`save_keeps_ids`): a journalled edit names its nodes, edges and lines by id,
+ * and a save renumbers them densely, so with a gap the journal is off until a whole copy is taken without one */
+let copyKeepsIds = false;
+/** after this many journalled edits the next one takes a whole copy, so a run of clicks with no quiet moment has a bound */
+const MAX_JOURNAL = 40;
+/** wall ms with no edit before the whole copy and the autosave are taken */
+export const QUIET_MS = 1500;
+export function noteApplied(): number { return ++applies; }
+export function noteUnjournalled() { unjournalled = true; }
+/** owned panic/recovery state: replay hook, model-down flags, and dev-only panic probes */
+export const panicState = {
+  replayEdit: null as ((op: EditOp, at: number) => Promise<boolean>) | null,
+  modelDown: false,
+  lastEdit: "",
+  /** the page has been sent the stopped notice, so an edit after it is refused with nothing more said (T-4109) */
+  downTold: false,
+  /** `?debug=1` probes (dev server only): the next edit panics after it is applied */
+  panicAfterEdit: false,
+  /** T-3773 probes (dev server only): the next game opened panics after its decode (`?debug=1&loadPanic=1`) */
+  panicOnLoad: false,
+};
+
+/** Take the crash copy. With `edit` (the edit's follow-up ended): a network-only edit is written down and only the cash and
+ * fleet are read; any other edit, and a call with none, takes the whole copy. */
+export function keep(edit?: { op: EditOp; n: number; at: number }) {
+  try {
+    if (edit && kept && copyKeepsIds && !unjournalled && replayable(edit.op) && cs.api!.save_keeps_ids()) {
+      if (edit.n > copyHolds && edit.n > lastJournalled) {
+        journal.push({ op: edit.op, at: edit.at });
+        lastJournalled = edit.n;
+      }
+      if (journal.length <= MAX_JOURNAL) {
+        Object.assign(kept, countsNow(cs.api!));
+        return;
+      }
+    }
+    kept = modelNow(cs.api!);
+    copyKeepsIds = cs.api!.save_keeps_ids();
+    journal = [];
+    copyHolds = applies;
+    unjournalled = false;
+  } catch (err) { if (isPanic(err)) throw err; }
+}
+
+/** No edit for QUIET_MS, none waiting for its follow-up and no train work owed: no click is about to wait for whole-save work. */
+export function quiet(): boolean {
+  return !!cs.api && !saves.rebuilding && !followUp && !cs.api.owed_left() && Date.now() - saves.editAt >= QUIET_MS;
+}
+/** The whole copy the journal waits for, when the worker is quiet. */
+export function keepIfDue() {
+  if ((journal.length || unjournalled) && quiet()) keep();
+}
+
+/** T-4764: a recovery's model is half made (the network in, the records not yet moved to its ids): a save made then waits for the end */
+let rebuilt: Promise<void> | null = null;
+let endRebuild: () => void = () => {};
+let rebuildFailed = false;
+/** Called by what reads the model for a save or its card: waits out a rebuild in progress, and throws if it did not make a model (an empty one must not be saved) */
+export async function afterRebuild() {
+  if (rebuilt) await rebuilt;
+  if (!cs.api || rebuildFailed) throw new Error("the model was not rebuilt");
 }
 
 const panicTimes: number[] = [];
-let panicCount = 0;
-export let modelDown = false;
-/** the page has been sent the stopped notice, so an edit after it is refused with nothing more said (T-4109) */
-export let downTold = false;
-export function putDownTold(v: boolean) { downTold = v; }
-/** when the last recovery ended; an error raised before it came from the model it replaced */
-let recoveredAt = 0;
-/** `?debug=1` probes (dev server only): the next edit panics after it is applied */
-export let panicAfterEdit = false;
-/** T-3773 probes (dev server only): the next game opened panics after its decode (`?debug=1&loadPanic=1`) */
-export let panicOnLoad = false;
+let repairs = 0;
+
+export function panicDetail(err: unknown, what: string) {
+  const edit = panicState.lastEdit && !what.startsWith("edit ") ? `, last edit ${panicState.lastEdit}` : ""; // i18n-ignore
+  return `Rust panic in ${what}${edit}: ${panicWhy(err).slice(0, 400)}${err instanceof Error && err.stack ? `\n${err.stack}` : ""}`; // i18n-ignore
+}
+
+/** Detach the model so even callbacks already waiting for data see no model. */
+export function stopModel(reason: string, detail: string) {
+  cs.api = null;
+  panicState.modelDown = true;
+  const [cause, ...stack] = detail.split("\n");
+  return [cause, `repairs attempted: ${repairs}, not rebuilt: ${reason.slice(0, 240)}`, ...stack].join("\n"); // i18n-ignore
+}
 
 export function isPanic(err: unknown): boolean {
   return err instanceof WebAssembly.RuntimeError || (err instanceof Error && /recursive use of an object|null pointer passed to rust/.test(err.message));
@@ -72,7 +174,7 @@ export function panicWhy(err: unknown): string {
 
 /** Panic from a call that panics: an id no model has (a `&mut self` call, so the borrow stays held). */
 export function panicNow() {
-  api!.set_node(0xffffffff, 0, 0, 0, false);
+  cs.api!.set_node(0xffffffff, 0, 0, 0, false);
 }
 
 /** A new track model over the same WASM instance, set up as the first one is (a panic leaves the
@@ -80,14 +182,14 @@ export function panicNow() {
  * stopped half way through a change is not safe). */
 export function newModel(): TrackApi {
   const a = new TrackApi(NEW_GAME_FRAME.lon, NEW_GAME_FRAME.lat, true);
-  putApi(a);
+  cs.api = a;
   // T-3542: trips name profiles by map/profiles.ts's stride, the sim's `params::SLOTS`
   if (a.profile_slots() !== SLOTS) console.error("clock: map/profiles.ts SLOTS disagrees with sim/src/track/params.rs SLOTS", a.profile_slots()); // i18n-ignore
   // T-3346 stage 2: and each slot's train-by-train variants, the sim's `timing::PROFILE_VARS`
   if (a.profile_vars() !== PROFILE_VARS) console.error("clock: map/profiles.ts PROFILE_VARS disagrees with sim/src/track/timing.rs PROFILE_VARS", a.profile_vars()); // i18n-ignore
-  putXferSet(null);
-  putWorldWaterIn(false);
-  putTerrainIndexIn(false);
+  demandState.xferSet = null;
+  groundState.worldWaterIn = false;
+  groundState.terrainIndexIn = false;
   blocksIn.clear();
   roadFeed.reset();
   // T-309: each region's local time, kept across loads
@@ -100,14 +202,14 @@ export function newModel(): TrackApi {
 }
 
 /** A new, empty model in place of one a panic left unusable. */
-function replaceModel() {
-  (api as unknown as { __destroy_into_raw(): number }).__destroy_into_raw();
+function replaceModel(old = cs.api!) {
+  (old as unknown as { __destroy_into_raw(): number }).__destroy_into_raw();
   newModel();
   masksIn.clear();
   streetsIn.clear();
   forgetEnds();
   send({ kind: "townClear" });
-  putRowsSent(""); putHolidaysSent(rowsSent);
+  cs.rowsSent = ""; cs.holidaysSent = "";
 }
 
 /** T-2820: a panic while a game opens: nothing more is asked of the stopped model, and what comes
@@ -124,57 +226,128 @@ export function afterLoadPanic(err: unknown): string {
 export function openFailReason(err: unknown, panicked: string | null, otherwise: string): { error: string; why?: string } {
   const text = panicked ?? String(err);
   if (isMemoryFailure(text)) return { error: loadFailKey(text) };
+  // T-6420: a record the browser cannot read is listed as a damaged one (`listSlots`), so it fails as one
+  if (err instanceof StorageReadError) return { error: SAVE_DAMAGED };
   return panicked !== null ? { error: SAVE_PANIC, why: panicked } : { error: otherwise };
 }
 
-async function rebuildModel(fromKept: boolean) {
-  const old = api!;
+/** Rebuild from the kept copy (or the live model's own, when it can still be read). Returns how many journalled edits
+ * could not be made again; the slot is then left as it is until the next edit (the rebuilt game holds less than it). */
+async function rebuildModel(old: TrackApi, fromKept: boolean): Promise<number> {
   let k = kept;
   if (!fromKept) {
     try { k = modelNow(old); } catch { /* held: use what was kept */ }
   }
   if (!k) throw new Error("no network was kept");
-  replaceModel();
-  await openNetwork(k.net);
-  api!.set_fleet(k.fleet);
-  api!.set_fleet_fast(k.fleetFast);
-  api!.set_fleet_bus(k.fleetBus);
-  api!.set_fleet_ferry(k.fleetFerry);
-  api!.set_fleet_ferry_small(k.fleetFerrySmall);
-  api!.set_fleet_ferry_large(k.fleetFerryLarge);
-  api!.set_fleet_tram(k.fleetTram);
-  api!.set_cash(k.cash);
-  setMode(mode);
-  restart(gameNow(), "autosave", "rebuilt");
-  saves.dirty = true;
+  // a copy read from the live model holds every edit; the one kept, those before the journal's
+  const again = k === kept ? journal.slice() : [];
+  // the tick's autosave and whole copy wait: the model is half made until the replay ends
+  saves.rebuilding = true;
+  rebuilt = new Promise<void>((done) => { endRebuild = done; });
+  rebuildFailed = true;
+  try {
+    replaceModel(old);
+    await openNetwork(k.net);
+    let made = 0;
+    for (const e of again) {
+      let ok = false;
+      try { ok = !!panicState.replayEdit && await panicState.replayEdit(e.op, e.at); } catch (err) {
+        // a panic leaves the new model's borrow held: open the copy again, without the journal
+        console.error("clock: an edit made again after a panic threw; the copy is opened without the edits after it:", err); // i18n-ignore
+        replaceModel();
+        await openNetwork(k.net);
+        made = 0;
+        break;
+      }
+      if (!ok) { console.error(`clock: the edit "${e.op.op}" could not be made again after a panic; the ones after it are lost`); break; } // i18n-ignore
+      made++;
+    }
+    // T-4764: the copy numbers lines densely, the worker's per-line records are still under the old ids
+    if (k.lineIds) {
+      renumberLineRecords(k.lineIds);
+      // the records now follow the copy's own numbering: it is the copy from here on, so no later read applies the map again
+      k.lineIds = new Map([...k.lineIds.values()].map((id) => [id, id]));
+      if (k !== kept) { kept = k; journal = []; copyHolds = applies; copyKeepsIds = false; unjournalled = false; }
+    }
+    reopened(k, made);
+    rebuildFailed = false;
+    return again.length - made;
+  } finally {
+    saves.rebuilding = false;
+    endRebuild(); rebuilt = null;
+  }
 }
 
-/** Rebuild the track model after a panic and tell the main thread. `at`: when the error was raised. */
-export async function recover(err: unknown, what: string, notice: string, at: number, fromKept = false) {
-  if (modelDown || at <= recoveredAt) return;
+function reopened(k: Kept, made: number) {
+  const a = cs.api!;
+  a.set_fleet(k.fleet);
+  a.set_fleet_fast(k.fleetFast);
+  a.set_fleet_bus(k.fleetBus);
+  a.set_fleet_bus_art(k.fleetBusArt);
+  a.set_fleet_ferry(k.fleetFerry);
+  a.set_fleet_ferry_small(k.fleetFerrySmall);
+  a.set_fleet_ferry_large(k.fleetFerryLarge);
+  a.set_fleet_tram(k.fleetTram);
+  a.set_cash(k.cash);
+  setMode(mode);
+  if (made) settleOwedNow(); // what the edits made again owe: their trains are in the fleet already
+  restart(gameNow(), "autosave", "rebuilt");
+}
+
+/** Only the repair owns the poisoned model and its first error. */
+function takePanic(err: unknown, what: string) {
+  const old = cs.api;
+  if (!old) return;
+  const detail = panicDetail(err, what);
+  cs.api = null;
   dropFollowUp();
+  return { old, detail };
+}
+
+export async function recover(err: unknown, what: string, notice: string, fromKept = false) {
+  const panic = takePanic(err, what);
+  if (panic) await repair(panic, notice, fromKept);
+}
+
+async function repair({ old, detail }: { old: TrackApi; detail: string }, notice: string, fromKept = false) {
+  if (panicState.modelDown) return;
   const now = Date.now();
   panicTimes.push(now);
   while (panicTimes[0] < now - 60_000) panicTimes.shift();
-  panicCount++;
-  const detail = `Rust panic in ${what}: ${panicWhy(err)}${err instanceof Error && err.stack ? `\n${err.stack}` : ""}`; // i18n-ignore
   try {
-    if (panicTimes.length > MAX_PANICS_PER_MINUTE || panicCount > MAX_PANICS) throw new Error("too many panics");
-    await rebuildModel(fromKept);
-    send({ kind: "recovered", detail, notice });
+    if (panicTimes.length > MAX_PANICS_PER_MINUTE || repairs >= MAX_PANICS) throw new Error("too many panics");
+    repairs++;
+    const lost = await rebuildModel(old, fromKept);
+    saves.dirty = !lost;
+    send({ kind: "recovered", detail: lost ? `${detail}\n${lost} journalled edits not made again` : detail, notice: lost ? MODEL_RESTORED_LOST : notice }); // i18n-ignore
   } catch (e) {
-    modelDown = true;
-    downTold = true;
-    send({ kind: "recovered", detail: `${detail}\nnot rebuilt: ${e}`, notice: MODEL_DOWN, down: true }); // i18n-ignore
+    panicState.downTold = true;
+    const reason = isPanic(e) ? panicWhy(e) : String(e);
+    send({ kind: "recovered", detail: stopModel(reason, detail), notice: MODEL_DOWN, down: true });
   }
-  recoveredAt = performance.now();
 }
 
-/** A panic found outside a message (a timer, a save), rebuilt in turn with the messages. */
-export function panicLater(err: unknown, what: string) {
-  const at = performance.now();
-  putMessages(messages.then(() => recover(err, what, MODEL_RESTORED, at)));
+/** A leave already queued when a timer panics cannot wait for a repair behind it.
+ * The next message takes the repair first, or the queue itself does if no message waits. */
+let pendingRepair: ReturnType<typeof takePanic>;
+export function repairPending() {
+  const panic = pendingRepair;
+  pendingRepair = undefined;
+  return panic && repair(panic, MODEL_RESTORED);
 }
-export function putModelDown(v: typeof modelDown) { modelDown = v; }
-export function putPanicAfterEdit(v: typeof panicAfterEdit) { panicAfterEdit = v; }
-export function putPanicOnLoad(v: typeof panicOnLoad) { panicOnLoad = v; }
+
+export function panicLater(err: unknown, what: string) {
+  const panic = takePanic(err, what);
+  if (!panic) return;
+  pendingRepair = panic;
+  cs.messages = cs.messages.then(repairPending)
+    .catch((error) => send({ kind: "error", message: String(error) }));
+}
+/** T-3788: a load into the running game failed (the slot is untouched): the same ending as an open that failed */
+export function failInPlace(err: unknown, name: string) {
+  const panicked = isPanic(err) ? afterLoadPanic(err) : null;
+  const slot = saves.activeSlot;
+  letGoSlot();
+  send({ kind: "openFailed", from: "slot", slot, name, ...openFailReason(err, panicked, loadFailKey(String(err))) });
+  if (panicked === null) console.error("account copy did not load:", err);
+}

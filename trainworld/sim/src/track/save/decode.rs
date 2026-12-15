@@ -1,0 +1,679 @@
+//! Decoding TWT7 (and TWT4-6) network bytes into a `Network`.
+
+use super::super::frame::FrameKind;
+use super::super::geom::{Lv, Pi};
+use super::super::net::{
+    app_entry, EdgeData, EndsState, Join, LineData, Network, NodeData, PathEntry, PlatformAt, PlatformsAt, StationData,
+    Tracks, MAX_PARTS,
+};
+use super::super::params::*;
+use super::blocks::{self, DecodeCtx};
+use super::{
+    file_tracks, is_newer_magic, is_old_model, join_in, tracks_in, where_on, BLOCKS, R, BODY_LEVEL,
+    CONNS_BODY_LEVEL, CONNS_ID_BIT, FIFTHS_BODY, LAID_BODY_LEVEL, LEVEL, MAGIC_TWT7, NEWER_FORMAT, OFFSET_BODY_LEVEL,
+    OLD_CROSSOVER_KMH, OPEN_BIT, OPEN_BODY_LEVEL, PART_STEP, PURPOSE_BODY_LEVEL, SET_BIT, SET_BODY_LEVEL, WAYS_BODY_LEVEL,
+};
+
+/// Decode into a fresh network (dense ids). Derive with `TrackWorld::new`.
+pub fn decode(bytes: &[u8]) -> Result<Network, String> {
+    decode_read(bytes).map(|(net, _)| net)
+}
+
+/// `decode` of a save written at save level `level` (the game header's).
+pub fn decode_at(bytes: &[u8], level: u32) -> Result<Network, String> {
+    decode_read_at(bytes, level).map(|(net, _)| net)
+}
+
+/// `decode`, and how much of the save this build did not read (T-1826): the bytes after the last
+/// block it knows, plus one per node or edge with flag bits it does not know. Not 0 means a newer
+/// build wrote it, and writing the network back would lose that part.
+pub fn decode_read(bytes: &[u8]) -> Result<(Network, usize), String> {
+    decode_read_at(bytes, LEVEL)
+}
+
+pub(super) fn decode_read_at(bytes: &[u8], level: u32) -> Result<(Network, usize), String> {
+    let mut unknown = 0usize;
+    if is_newer_magic(bytes) {
+        return Err(NEWER_FORMAT.into());
+    }
+    let twt7 = bytes.len() >= 4 && &bytes[..4] == MAGIC_TWT7;
+    if bytes.len() < 20 || !(twt7 || is_old_model(bytes)) {
+        return Err("not a trainworld track save".into());
+    }
+    let mut r = R(bytes, 20);
+    // TWT7's body level (0 for the old model)
+    let mut body = 0;
+    let (mut net, n_nodes, n_edges, old_links) = if twt7 {
+        read_body(bytes, &mut r, &mut unknown, &mut body)?
+    } else {
+        let (n, a, b) = read_old_body(bytes, &mut r, &mut unknown)?;
+        (n, a, b, vec![])
+    };
+    let spans = body >= 2;
+    let picks = body >= 3;
+    // T-3949: until `LBN1` says otherwise, a save from before bundles
+    net.bundles_known = false;
+    // T-5170: until `LSS1` says otherwise, a save from before stored station spreads
+    net.spreads_known = false;
+    net.ends_state = if level < super::ENDS_LEVEL {
+        EndsState::None
+    } else {
+        EndsState::PushFree
+    };
+    net.axes_old = level < super::AXIS_LEVEL;
+    net.faces_old = level < super::FACE_LEVEL;
+    net.balloons_old = level < super::BALLOON_LEVEL;
+    net.legacy_old = level < super::LEGACY_LEVEL;
+    net.conns_old = level < super::STORED_JOINS_LEVEL;
+    let n_lines = r.ux()?;
+    let (mut dead_node, mut dead_edge) = (None, None);
+    for _ in 0..n_lines {
+        let id = net.alloc_line();
+        let name = r.s()?;
+        let colour = r.u32()?;
+        let tph = [r.tenth()?, r.tenth()?, r.tenth()?];
+        let trains = if r.u()? != 0 { Some([r.u32()?, r.u32()?, r.u32()?]) } else { None };
+        let (dwell_s, turnaround_s) = (r.tenth()?, r.tenth()?);
+        let cars = r.u()? as u8;
+        // T-2820: a broken line keeps what was deleted under it, written as an id past the dense
+        // ones. Those point at one dead slot, in range and never reused, as in the game that saved it
+        let mut stops = vec![];
+        let mut prev = 0i64;
+        for _ in 0..r.u()? {
+            prev += r.i()?;
+            let s = prev as u32;
+            stops.push(if (s as usize) < n_nodes { s } else { *dead_node.get_or_insert_with(|| net.alloc_node()) });
+        }
+        // T-3959, T-3960 (body level 3): per stop its stored picks: 0 none stored (read as none), else 1 + their
+        // count (one each way at most) and those stations; more is a later build's.
+        let mut saved_picks: Vec<(u32, u32)> = vec![];
+        if picks {
+            for k in 0..stops.len() {
+                match r.u()? {
+                    0 => {}
+                    c @ 1..=3 => {
+                        for _ in 1..c {
+                            let m = r.u()? as u32;
+                            saved_picks.push((stops[k], if (m as usize) < n_nodes { m } else { *dead_node.get_or_insert_with(|| net.alloc_node()) }));
+                        }
+                    }
+                    _ => unknown += 1,
+                }
+            }
+        }
+        net.load_table.lines.resize_with((id as usize + 1).max(net.load_table.lines.len()), Default::default);
+        net.load_table.lines[id as usize].picks = saved_picks;
+        let path = path_in(&mut r, &mut net, n_edges, &mut dead_edge, spans, &mut unknown)?;
+        // T-3954: the return run the line keeps (body level 2)
+        let back = if spans && r.u()? == 1 {
+            let mut stops = vec![];
+            let mut prev = 0i64;
+            for _ in 0..r.u()? {
+                prev += r.i()?;
+                let s = prev as u32;
+                stops.push(if (s as usize) < n_nodes { s } else { *dead_node.get_or_insert_with(|| net.alloc_node()) });
+            }
+            let path = path_in(&mut r, &mut net, n_edges, &mut dead_edge, true, &mut unknown)?;
+            Some(super::super::net::RoutedBack { stops, path })
+        } else {
+            None
+        };
+        net.set_line(
+            id,
+            Some(LineData {
+                rows: 0,
+                x: Default::default(),
+                symbol: String::new(),
+                trains,
+                auto: None,
+                name,
+                colour,
+                stops,
+                path,
+                tph,
+                dwell_s,
+                turnaround_s,
+                cars,
+                fast: false,
+                bus: None,
+                ferry: None,
+                group: 0,
+                group_name: String::new(),
+                group_look: Default::default(),
+                outer: vec![],
+                day: 0,
+                one_way: false,
+                loop_kind: crate::track::net::LoopKind::None,
+                limit: 0,
+                weekend: Default::default(),
+                only: vec![],
+                fare_dist: false,
+                exact: false,
+                runs: [vec![], vec![]],
+                vias: vec![],
+                legacy_ends: vec![],
+                xo_drops: vec![],
+                back,
+            }),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        // Leave `line_runs` empty until `LXS2`/`LRS1` decodes it or `migrate_runs()` derives it on load.
+        net.line_runs[id as usize] = [vec![], vec![]];
+    }
+    net.next_line_number = n_lines as u32 + 1;
+    let mut ctx = DecodeCtx {
+        net: &mut net,
+        n_nodes,
+        n_edges,
+        n_lines,
+        level,
+        unknown,
+        dead_node,
+        manual: vec![],
+        ltw_counts: vec![],
+        ltw_parent: vec![],
+        ltw1_twins: vec![],
+    };
+    for b in &BLOCKS {
+        (b.read)(&mut r, &mut ctx, b.tag)?;
+    }
+    blocks::fold_ltw(&mut ctx);
+    let unknown = ctx.unknown;
+    let manual = ctx.manual;
+    for l in manual {
+        fold_manual(&mut net, l);
+    }
+    bump_tram_dwell(&mut net);
+    net.take_touch();
+    if !old_links.is_empty() {
+        // body level 7's links (T-4826): which side of a node each end lies on comes from the derive, which a decode
+        // leaves to `TrackWorld` (only a save with such links pays for it here)
+        net.touch_all();
+        let t = net.take_touch();
+        net.derive(&t);
+        fold_links(&mut net, &old_links);
+        net.take_touch();
+    }
+    // T-6108: body levels 11-13 derived unset 3+ tracks from connections; store those ways once on load (below 11 they
+    // already ran as laid, which is now the rule)
+    if (body as u64) >= SET_BODY_LEVEL && (body as u64) < LAID_BODY_LEVEL {
+        net.store_old_votes();
+        net.take_touch();
+    }
+    Ok((net, bytes.len() - r.1 + unknown))
+}
+
+/// A piece's PIs and drawn-through points (`pis_out`); `thru` from its flags.
+fn pis_in(r: &mut R, net: &Network, a: usize, thru: bool, cap: usize, fifths: bool) -> Result<(Vec<Pi>, Vec<Pi>), String> {
+    let n = r.ux()?;
+    let (mut px, mut py) = (net.node_x[a], net.node_y[a]);
+    let mut pis = Vec::with_capacity(n.min(cap));
+    for _ in 0..n {
+        let (x, y) = (quant(px + r.mm()?), quant(py + r.mm()?));
+        (px, py) = (x, y);
+        let radius = r.u()? as f64 * QUANT;
+        let level = lv_in(r, fifths)?;
+        pis.push(Pi { x, y, radius, level });
+    }
+    let mut points = vec![];
+    if thru {
+        let (mut px, mut py) = (net.node_x[a], net.node_y[a]);
+        for _ in 0..r.u()? {
+            let (x, y) = (quant(px + r.mm()?), quant(py + r.mm()?));
+            (px, py) = (x, y);
+            points.push(Pi { x, y, radius: 0.0, level: lv_in(r, fifths)? });
+        }
+    }
+    Ok((pis, points))
+}
+
+/// A node's or vertex's level: in fifths (`fifths`, TWT7 body level 10 up), else whole.
+pub(super) fn lv_in(r: &mut R, fifths: bool) -> Result<Lv, String> {
+    let v = r.i()?;
+    let l = if fifths { i16::try_from(v).ok().map(Lv::of_fifths) } else { i8::try_from(v).ok().map(Lv::of) };
+    l.ok_or_else(|| format!("level {v}"))
+}
+
+/// TWT4 to TWT6's nodes and edges (`old_body`): the network as the converter reads it (07-saves "How old saves
+/// load"). Each edge loads as one piece with its tracks, ways and joins as they were, so it runs as before.
+fn read_old_body(bytes: &[u8], r: &mut R, unknown: &mut usize) -> Result<(Network, usize, usize), String> {
+    let f = |o: usize| f64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+    let kind = match &bytes[..4] {
+        b"TWT5" => FrameKind::Lcc,
+        b"TWT6" => FrameKind::Merc,
+        _ => FrameKind::Equirect,
+    };
+    let mut net = Network::new_in(kind, f(4), f(12), false);
+    net.right_hand = r.u()? == 1;
+    let n_nodes = r.ux()?;
+    let (mut px, mut py) = (0.0, 0.0);
+    for _ in 0..n_nodes {
+        let id = net.alloc_node();
+        let (x, y) = (quant(px + r.mm()?), quant(py + r.mm()?));
+        (px, py) = (x, y);
+        let level = lv_in(r, false)?;
+        let flags = r.u()?;
+        *unknown += (flags >> 12 != 0) as usize;
+        net.set_node(id, Some(NodeData { x, y, level, flying: flags & 1 == 1 })).map_err(|e| format!("{e:?}"))?;
+        if flags & 2 != 0 {
+            let platform = r.u()? as u16;
+            let name = r.s()?;
+            net.set_station(id, Some(StationData { platform, name, named: flags >> 8 & 1 != 0, built: flags & 4 != 0, off: flags & 8 != 0, upgrades: (flags >> 4) as u8, berth: None, day: 0, one: (flags >> 9 & 3) as u8, fare: 0, own: String::new(), road: None, at: Default::default(), id: None })).map_err(|e| format!("{e:?}"))?;
+        }
+    }
+    let n_edges = r.ux()?;
+    let mut prev_a = 0i64;
+    for _ in 0..n_edges {
+        let id = net.alloc_edge();
+        let a = prev_a + r.i()?;
+        let b = a + r.i()?;
+        prev_a = a;
+        let tb = r.u()?;
+        *unknown += (tb >> 17 != 0) as usize;
+        let oneway = (tb >> 11 & 3) as u8;
+        let (tracks, built, off, crossover, sep) = ((tb & 3) as u8, tb & 4 != 0, tb & 16 != 0, tb & 32 != 0, tb & 128 != 0);
+        let kind = match (tb >> 8 & 7) as u8 {
+            0 => TrackKind::from_hsr(tb & 64 != 0),
+            k => TrackKind::from_u8(k).unwrap_or_else(|| {
+                *unknown += 1;
+                TrackKind::Regular
+            }),
+        };
+        // T-2820: ends and sizes that cannot be are a damaged save, not a panic
+        if a < 0 || b < 0 || a as usize >= n_nodes || b as usize >= n_nodes {
+            return Err("bad edge".into());
+        }
+        let (pis, thru) = pis_in(r, &net, a as usize, tb & 8 != 0, bytes.len(), false)?;
+        // the old model wrote 0 to 2 (left and right of a double); nothing was ever loose
+        let mut join = |c: u64| if c == 3 { join_in(4, unknown) } else { join_in(c, unknown) };
+        let tracks = if tracks == 1 { Tracks::single(oneway, [join(tb >> 13 & 3), join(tb >> 15 & 3)]) } else { Tracks::new(tracks) };
+        net.set_edge(id, Some(EdgeData { a: a as u32, b: b as u32, tracks, pis, built, off, thru, kind, sep, day: 0, limit: if crossover { OLD_CROSSOVER_KMH } else { 0 }, ramp: 0, bundle: Default::default() })).map_err(|e| format!("{e:?}"))?;
+        if crossover {
+            net.loaded_crossovers.push(id);
+        }
+    }
+    Ok((net, n_nodes, n_edges))
+}
+
+/// TWT7's body up to its lines (`body`). A field this build has no record for yet (a node's joins, a line set, a
+/// track's purpose or offset profile, ways or partners other than its piece's own, more than two tracks) is counted
+/// as unread, so the game refuses the save as newer rather than lose it.
+/// `path_out`'s path. A slot the piece has no track in counts as unread. Without slots (body level 1, TWT4-6) an
+/// entry runs on the first track of its piece that runs its way (`Network::entry_for`).
+fn path_in(r: &mut R, net: &mut Network, n_edges: usize, dead_edge: &mut Option<u32>, spans: bool, unknown: &mut usize) -> Result<Vec<PathEntry>, String> {
+    let mut path = vec![];
+    let mut prev = 0i64;
+    for _ in 0..r.u()? {
+        let v = r.i()?;
+        prev += v >> 1;
+        let e = prev as u32;
+        let live = (e as usize) < n_edges;
+        let e = if live { e } else { *dead_edge.get_or_insert_with(|| net.alloc_edge()) };
+        let dir = (v & 1) as u32;
+        let p = if spans {
+            let x = r.u()?;
+            let (slot, part) = ((x % PART_STEP).checked_sub(1), x / PART_STEP);
+            let n = if live { net.edge_recs[e as usize].n() as u64 } else { 0 };
+            if slot.map_or(live, |s| s >= n) || part >= MAX_PARTS as u64 {
+                *unknown += 1;
+            }
+            let part = if part < MAX_PARTS as u64 { part as u32 } else { 0 };
+            net.span_entry(super::super::compile::TrackSpan { piece: e, slot: slot.filter(|&s| s < n).map(|s| s as u8), part, dir: dir as u8 })
+        } else {
+            net.entry_for(e, dir)
+        };
+        path.push(p);
+    }
+    Ok(path)
+}
+
+type OldLinks = Vec<(u32, usize, usize, u16)>;
+
+fn read_body(bytes: &[u8], r: &mut R, unknown: &mut usize, body: &mut u32) -> Result<(Network, usize, usize, OldLinks), String> {
+    let f = |o: usize| f64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+    let level = r.u()?;
+    if level > BODY_LEVEL as u64 {
+        return Err(NEWER_FORMAT.into());
+    }
+    *body = level as u32;
+    let fifths = level >= FIFTHS_BODY as u64;
+    let kind = FrameKind::from_u8(r.u()? as u8).ok_or("bad frame")?;
+    let mut net = Network::new_in(kind, f(4), f(12), false);
+    net.right_hand = r.u()? == 1;
+    let n_nodes = r.ux()?;
+    let (mut px, mut py) = (0.0, 0.0);
+    for _ in 0..n_nodes {
+        let id = net.alloc_node();
+        let (x, y) = (quant(px + r.mm()?), quant(py + r.mm()?));
+        (px, py) = (x, y);
+        let level = lv_in(r, fifths)?;
+        let flags = r.u()?;
+        *unknown += (flags >> 1 != 0) as usize;
+        net.set_node(id, Some(NodeData { x, y, level, flying: flags & 1 == 1 })).map_err(|e| format!("{e:?}"))?;
+    }
+    // stations; before body level 3 each with its platform length and one-track way, from 3 their platforms after them
+    let records = level >= 3;
+    // T-4035: platforms placed by track: (station's place, which platform, bundle + 1, slot, mid mm)
+    let mut places: Vec<(usize, usize, u64, u64, u64)> = vec![];
+    let mut stations: Vec<(usize, StationData)> = vec![];
+    let mut node = 0usize;
+    for _ in 0..r.u()? {
+        node += r.ux()?;
+        if node >= n_nodes {
+            return Err("bad station".into());
+        }
+        let flags = r.u()?;
+        *unknown += (flags >> if records { 3 } else { 5 } != 0) as usize;
+        let upgrades = r.u()? as u8;
+        let platform = if records { 0 } else { r.u()? as u16 };
+        let name = r.s()?;
+        let one = if records { 0 } else { (flags >> 3 & 3) as u8 };
+        stations.push((node, StationData { platform, name, named: flags & 4 != 0, built: flags & 1 != 0, off: flags & 2 != 0, upgrades, berth: None, day: 0, one, fare: 0, own: String::new(), road: None, at: Default::default(), id: None }));
+    }
+    if records {
+        // per station its platform beside the track along its node's axis and against it, their lengths
+        let mut sides: Vec<[Option<u16>; 2]> = vec![[None; 2]; stations.len()];
+        let mut k = 0usize;
+        for _ in 0..r.u()? {
+            k += r.ux()?;
+            let flags = r.u()?;
+            if flags >> 2 != 0 {
+                *unknown += 1;
+            }
+            if flags & 2 != 0 {
+                // T-4035: its track, resolved once the bundles are read
+                let (bundle, slot, mm) = (r.u()?, r.u()?, r.u()?);
+                places.push((k, (flags & 1) as usize, bundle, slot, mm));
+            }
+            if flags & 4 != 0 {
+                r.u()?;
+            }
+            if flags & 8 != 0 {
+                r.u()?;
+            }
+            let len = r.u()? as u16;
+            let side = sides.get_mut(k).ok_or("bad platform")?.get_mut((flags & 1) as usize).unwrap();
+            // a second platform beside one track is a layout this build cannot hold
+            *unknown += side.is_some() as usize;
+            *side = Some(len);
+        }
+        for ((_, d), s) in stations.iter_mut().zip(&sides) {
+            (d.platform, d.one) = match *s {
+                [Some(a), Some(b)] => {
+                    *unknown += (a != b) as usize;
+                    (a, 0)
+                }
+                [Some(a), None] => (a, 1),
+                [None, Some(b)] => (b, 2),
+                [None, None] => {
+                    *unknown += 1;
+                    (0, 0)
+                }
+            };
+        }
+    }
+    let station_nodes: Vec<usize> = stations.iter().map(|s| s.0).collect();
+    for (node, d) in stations {
+        net.set_station(node as u32, Some(d)).map_err(|e| format!("{e:?}"))?;
+    }
+    // T-3973 (from `PURPOSE_BODY_LEVEL`): the line sets, each a purpose a track may hold; before it none are written.
+    // T-5501: purposes are retired, so the sets are read past and dropped
+    let mut n_purposes = 0;
+    for _ in 0..r.u()? {
+        for _ in 0..r.u()? {
+            r.u32()?;
+        }
+        if level >= PURPOSE_BODY_LEVEL {
+            n_purposes += 1;
+        } else {
+            *unknown += 1;
+        }
+    }
+    let n_edges = r.ux()?;
+    let mut edge_ids: Vec<u32> = Vec::with_capacity(n_edges);
+    // body level 7's links: (piece, slot, its end, the link's number)
+    let mut old_links: OldLinks = vec![];
+    let mut prev_a = 0i64;
+    for _ in 0..n_edges {
+        let id = net.alloc_edge();
+        edge_ids.push(id);
+        let a = prev_a + r.i()?;
+        let b = a + r.i()?;
+        prev_a = a;
+        let fl = r.u()?;
+        *unknown += (fl >> 12 != 0) as usize;
+        let kind = TrackKind::from_u8((fl >> 5 & 7) as u8).unwrap_or_else(|| {
+            *unknown += 1;
+            TrackKind::Regular
+        });
+        let (mut read, mut joins, mut planned, mut held, mut ids, mut sets, mut opens, mut offs) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        // body level 4 (T-4031): with the bundle's flag bit 8, each track's joins follow its varint; before, single
+        // track's two were in the flags' bits 8-11. Body level 5 (T-4085): their bit 4, the track still in the blueprint;
+        // body level 6 (T-4520): their bit 5, a constructed track held running both ways; body level 7 (T-4067): bits 6
+        // and 7, an end linked by hand, its link after (body level 7 only; from level 8 a link is its pairs, and bits 8
+        // and 9 say an end has an id, written after the joins, T-4826)
+        let joined = level >= 4 && fl >> 8 & 1 != 0;
+        let built = fl & 1 != 0;
+        for _ in 0..r.u()? {
+            let v = r.u()?;
+            let purpose = level >= PURPOSE_BODY_LEVEL && v >> 2 & 3 == 1;
+            if purpose && r.ux()? >= n_purposes {
+                *unknown += 1;
+            }
+            let j = if joined { r.u()? } else { 0 };
+            let mut ends = [join_in(j & 3, unknown), join_in(j >> 2 & 3, unknown)];
+            let mut end_ids = [0u32; 2];
+            for (end, at) in ends.iter_mut().enumerate() {
+                if level >= 7 && j >> (6 + end) & 1 != 0 {
+                    let k = if level < CONNS_BODY_LEVEL as u64 { Some(r.u()?) } else { None };
+                    if *at != Join::Auto || k.is_some_and(|k| k > u16::MAX as u64) {
+                        *unknown += 1;
+                    } else {
+                        *at = Join::Link;
+                        if let Some(k) = k {
+                            old_links.push((id, joins.len(), end, k as u16));
+                        }
+                    }
+                }
+            }
+            for (end, i) in end_ids.iter_mut().enumerate() {
+                if level >= CONNS_BODY_LEVEL as u64 && j >> (CONNS_ID_BIT as usize + end) & 1 != 0 {
+                    *i = u32::try_from(r.u()?).unwrap_or_else(|_| {
+                        *unknown += 1;
+                        0
+                    });
+                }
+            }
+            ids.push(end_ids);
+            joins.push(ends);
+            // a planned track on a blueprint bundle is no state the model holds: blueprint as the bundle is, counted unread
+            let p = level >= 5 && j >> 4 & 1 != 0;
+            planned.push(p && built);
+            held.push(level >= 6 && j >> 5 & 1 != 0);
+            sets.push(level >= SET_BODY_LEVEL && j >> SET_BIT & 1 != 0);
+            opens.push(if level >= OPEN_BODY_LEVEL { ((j >> OPEN_BIT) & 3) as u8 } else { 0 });
+            if j >> match level { 0..=4 => 4, 5 => 5, 6 => 6, l if l < CONNS_BODY_LEVEL as u64 => CONNS_ID_BIT, l if l < SET_BODY_LEVEL => CONNS_ID_BIT + 2, l if l < OPEN_BODY_LEVEL => SET_BIT + 1, _ => OPEN_BIT + 2 } != 0 || p && !built {
+                *unknown += 1;
+            }
+            if v >> 2 & 3 != 0 && !purpose {
+                *unknown += 1;
+            }
+            // the offset profile (body level 12, T-4727): a base offset alone; spread zones are counted unread
+            let mut base = None;
+            if v >> 4 & 1 != 0 {
+                let c = r.i()?;
+                let zones = r.u()?;
+                for _ in 0..zones {
+                    (r.u()?, r.u()?, r.i()?, r.u()?);
+                }
+                // (i16::MIN has no opposite for the other way along; 0 is kept on 2+ tracks below)
+                match i16::try_from(c) {
+                    Ok(c) if level >= OFFSET_BODY_LEVEL && zones == 0 && c != i16::MIN => base = Some(c),
+                    _ => *unknown += 1,
+                }
+            }
+            offs.push(base);
+            read.push(((v & 3) as u8, (v >> 5).checked_sub(1).map(|p| p.min(u8::MAX as u64) as u8)));
+        }
+        if !(1..=super::super::tracks::MAX_TRACKS).contains(&read.len()) {
+            *unknown += 1;
+            read = file_tracks(&Tracks::new(2), net.right_hand);
+        }
+        let n = read.len() as u8;
+        let oneway = if n == 1 { read[0].0 } else { 0 };
+        let mut tracks = if n == 1 { Tracks::single(oneway, [Join::Auto; 2]) } else { Tracks::from_recs(tracks_in(&read, net.right_hand, unknown)) };
+        // (a bundle's ways and partners are checked as they are read, `tracks_in`)
+        if n == 1 && read != file_tracks(&tracks, net.right_hand) {
+            *unknown += 1;
+        }
+        if level < 4 && n == 1 {
+            joins = vec![[join_in(fl >> 8 & 3, unknown), join_in(fl >> 10 & 3, unknown)]];
+        } else if level >= 4 && fl >> 10 & 3 != 0 {
+            *unknown += 1;
+        }
+        for (s, ((((((t, j), &p), &h), i), &st), &op)) in tracks.recs_mut().iter_mut().zip(&joins).zip(&planned).zip(&held).zip(&ids).zip(&sets).zip(&opens).enumerate() {
+            t.set = st && n >= 2 || level < WAYS_BODY_LEVEL && n == 2 && t.way != 0 && t.way != super::super::compile::default_way(2, s, net.right_hand);
+            t.join = *j;
+            t.end = *i;
+            t.planned = p;
+            t.held = h;
+            if op != 0 && (n < 2 || t.set) {
+                *unknown += 1;
+            } else {
+                t.opened = op;
+            }
+        }
+        // a held track with no planned track beside it (or itself planned) is no state the model holds
+        for s in 0..tracks.n() as usize {
+            if tracks.recs()[s].held && !tracks.holds(s) {
+                *unknown += 1;
+                tracks.recs_mut()[s].held = false;
+            }
+        }
+        // T-4727, T-4865, T-5091: each track's base offset (`TrackRec::off`), if stored
+        for (t, &o) in tracks.recs_mut().iter_mut().zip(&offs) {
+            t.off = o.filter(|&c| c != 0 || n >= 2);
+        }
+        if !tracks.valid() {
+            // a join this build cannot hold (left or right on a bundle): kept as the old rule's
+            *unknown += 1;
+            tracks = if n == 1 { Tracks::single(oneway, [Join::Auto; 2]) } else { Tracks::new(n) };
+        }
+        if a < 0 || b < 0 || a as usize >= n_nodes || b as usize >= n_nodes {
+            return Err("bad edge".into());
+        }
+        let (pis, thru) = pis_in(r, &net, a as usize, fl & 4 != 0, bytes.len(), fifths)?;
+        net.set_edge(id, Some(EdgeData { a: a as u32, b: b as u32, tracks, pis, built: fl & 1 != 0, off: fl & 2 != 0, thru, kind, sep: fl & 16 != 0, day: 0, limit: if fl & 8 != 0 { OLD_CROSSOVER_KMH } else { 0 }, ramp: 0, bundle: Default::default() })).map_err(|e| format!("{e:?}"))?;
+        if fl & 8 != 0 {
+            net.loaded_crossovers.push(id);
+        }
+        if level >= 4 && (fl >> 9 & 1) != 0 {
+            net.auto_turnbacks.push(id);
+        }
+    }
+    if level >= CONNS_BODY_LEVEL as u64 {
+        // each node's pairs of track end ids
+        for _ in 0..r.u()? {
+            let node = r.ux()?;
+            let mut pairs = vec![];
+            for _ in 0..r.u()? {
+                pairs.push((u32::try_from(r.u()?).unwrap_or(0), u32::try_from(r.u()?).unwrap_or(0)));
+            }
+            if node >= n_nodes || !net.node_ok(node as u32) {
+                *unknown += 1;
+            } else {
+                net.set_conns(node as u32, pairs);
+            }
+        }
+    }
+    let mut by_node: Vec<(u32, Vec<PlatformAt>)> = vec![];
+    for (k, which, bundle, slot, mm) in places {
+        let node = station_nodes[k] as u32;
+        let one = net.station_one(node);
+        let fits = one == 0 || one as usize == which + 1;
+        if bundle == 0 {
+            if fits {
+                net.load_table.stations.entry(node).or_default().push(slot.min(u8::MAX as u64) as u8);
+            } else {
+                *unknown += 1;
+            }
+            continue;
+        }
+        let at = edge_ids.get(bundle as usize - 1).and_then(|&e| net.edge_recs[e as usize].recs().get(slot as usize).map(|t| PlatformAt::On { piece: e, key: t.key, along: where_on(&net, node, e, mm), face: 0 }));
+        match at {
+            Some(at) if fits => match by_node.last_mut().filter(|x| x.0 == node) {
+                Some(x) => x.1.push(at),
+                None => by_node.push((node, vec![at])),
+            },
+            _ => *unknown += 1,
+        }
+    }
+    for (node, list) in by_node {
+        if let Some(mut d) = net.station_data(node) {
+            d.at = PlatformsAt(list);
+            net.set_station(node, Some(d)).map_err(|e| format!("{e:?}"))?;
+        }
+    }
+    Ok((net, n_nodes, n_edges, old_links))
+}
+
+/// T-4826: body level 7's links (piece, slot, end, link number) as ids and pairs: each node holding one is converted
+/// (`Network::convert_node`, so every end there has an id and `Auto`'s connections are pairs), then the linked ends
+/// holding one number across the node are paired, which is what the link meant.
+pub(crate) fn fold_links(net: &mut Network, links: &[(u32, usize, usize, u16)]) {
+    let mut nodes: Vec<u32> = links.iter().filter(|l| net.edge_ok(l.0)).map(|l| net.end_node(l.0, l.2 as u32)).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    let mut next = net.next_end;
+    for n in nodes {
+        let mut pairs = net.conns_at(n).to_vec();
+        if let Some(cv) = net.convert_node(n, &mut next) {
+            for (e, t) in cv.edges {
+                net.edge_recs[e as usize] = t;
+            }
+            pairs = cv.conns;
+        }
+        let side = |e: u32, w: usize| {
+            let p = &net.node_ports[n as usize];
+            p.find(e, w as u32).map(|j| p.side[j])
+        };
+        let here: Vec<&(u32, usize, usize, u16)> = links.iter().filter(|l| net.edge_ok(l.0) && net.end_node(l.0, l.2 as u32) == n).collect();
+        let id = |l: &(u32, usize, usize, u16)| net.edge_recs[l.0 as usize].recs().get(l.1).map_or(0, |t| t.end[l.2]);
+        for (i, x) in here.iter().enumerate() {
+            for y in &here[i + 1..] {
+                if x.3 == y.3 && side(x.0, x.2) != side(y.0, y.2) && id(x) != 0 && id(y) != 0 {
+                    pairs.push((id(x), id(y)));
+                }
+            }
+        }
+        net.next_end = net.next_end.max(next);
+        net.set_conns(n, pairs);
+    }
+}
+
+/// T-3921: a tram line standing the old tram default (15 s dwell, 120 s turnaround) stands the
+/// new one; players cannot set dwell, so only lines made before stand 15 s. Any other value stays.
+fn bump_tram_dwell(net: &mut Network) {
+    let now = TrackKind::Tram.spec();
+    for l in 0..net.line_count() {
+        let i = l as u32;
+        if net.line_ok(i) && net.line_bus[l].is_none() && net.line_ferry[l].is_none() && (net.line_dwell[l], net.line_turn[l]) == (15.0, now.turnaround_s) && net.line_tram(i) {
+            net.line_dwell[l] = now.dwell_s;
+        }
+    }
+}
+
+/// A line saved in manual mode (T-3023) whose stops and path read the same both ways, `[A, B, C, B, A]`,
+/// becomes the open line `[A, B, C]` run both ways; any other list stays as it is (T-3109).
+pub(super) fn fold_manual(net: &mut Network, l: u32) {
+    let Some(mut d) = net.line_data(l) else { return };
+    let (n, m) = (d.stops.len(), d.path.len());
+    if n < 3 || n % 2 == 0 || (0..n).any(|i| d.stops[i] != d.stops[n - 1 - i]) || (0..m).any(|i| app_entry(d.path[i]) != app_entry(d.path[m - 1 - i]) ^ 1) {
+        return;
+    }
+    d.stops.truncate(n / 2 + 1);
+    d.path.truncate(m / 2);
+    d.one_way = false;
+    d.back = None;
+    let _ = net.set_line(l, Some(d));
+}

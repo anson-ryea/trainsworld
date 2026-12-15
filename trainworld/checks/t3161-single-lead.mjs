@@ -9,7 +9,7 @@
 //   node trainworld/checks/t3161-single-lead.mjs [dev url]
 // About a minute.
 import { join } from 'node:path';
-import { ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, collectErrors, launchChrome } from './lib.mjs';
 
 const BASE = process.argv.slice(2).find((a) => /^https?:/.test(a)) ?? 'http://localhost:6114/';
 let fail = 0;
@@ -29,7 +29,7 @@ const settle = async (ms = 700) => {
 };
 
 try {
-  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`);
+  await page.goto(`${BASE}?debug=1&new=1&mode=sandbox&paused=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw.tools, undefined, { timeout: 180000 });
   await page.evaluate(([c]) => {
     const tw = window.tw, o = tw.lngLatToPack(c[0], c[1]);
@@ -55,12 +55,12 @@ try {
     const tw = window.tw, cl = tw.client, { P, node, edgeAt } = window.__l;
     const pause = (ms) => new Promise((d) => setTimeout(d, ms));
     const res = [];
-    res.push(await cl.edit({ op: 'route', from: { kind: 'free', ...P(-3000, 0), level: 0 }, to: { kind: 'free', ...P(3000, 0), level: 0 }, pis: [], single: false }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'free', ...P(-3000, 0), level: 0 }, to: { kind: 'free', ...P(3000, 0), level: 0 }, pis: [], tracks: 2 }));
     await pause(400);
-    res.push(await cl.edit({ op: 'route', from: { kind: 'free', ...P(0, -3000), level: 0 }, to: { kind: 'free', ...P(0, 3000), level: 0 }, pis: [], single: false }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'free', ...P(0, -3000), level: 0 }, to: { kind: 'free', ...P(0, 3000), level: 0 }, pis: [], tracks: 2 }));
     await pause(400);
     const before = new Set(tw.world.value.edges.map((e) => e.id));
-    res.push(await cl.edit({ op: 'route', from: { kind: 'edge', edge: edgeAt(P(800, 0)), ...P(800, 0) }, to: { kind: 'edge', edge: edgeAt(P(0, 800)), ...P(0, 800) }, pis: [], single: true, design: 60 }));
+    res.push(await cl.edit({ op: 'route', from: { kind: 'edge', edge: edgeAt(P(800, 0)), ...P(800, 0) }, to: { kind: 'edge', edge: edgeAt(P(0, 800)), ...P(0, 800) }, pis: [], tracks: 1, design: 60 }));
     await pause(400);
     res.push(await cl.edit({ op: 'constructAll' }));
     await pause(800);

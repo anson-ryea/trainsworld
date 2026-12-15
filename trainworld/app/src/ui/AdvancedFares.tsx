@@ -16,19 +16,19 @@ import { countryFareScales, faresIn } from "../game/fareDefault";
 import { cityById, isCity, zoneCountry } from "../game/cities";
 import { goToCity } from "./Cities";
 import { moneyState, stationCity, stationCountry } from "../game/money";
-import { redo, undo, changeFares } from "../game/fareUndo";
+import { undoKeys, changeFares } from "../game/fareUndo";
 import { ask, selection } from "../game/ui";
 import { setFareByCity, setFareRef, world } from "../game/world";
 import { currencySpec, fromShown, price, priceTyped, toShown, unitMetres, unitShort } from "../game/format";
 import { playBuild } from "../map/buildSound";
 import { t, tCountry, tNumber, tRich } from "../i18n";
-import { tipMuted } from "./tip";
+import { tipKeys } from "./tip";
 import type { StationInput } from "../game/types";
-import { useModalDialog } from "./Modal";
+import { useModalDialog, useOutsideClose } from "./Modal";
 import { advancedFares, fareAdding, FareButtons, FareGraph, FareNodeRows } from "./FareGraph";
 import { BusFareRow, chargedAt, fareCity, FareEffect, fareKindsInUse, fareRef, FerryFareRows, HsrFareRow, placeMultiple, placeName, stepMultiple, TransferFareRow } from "./MoneyTab";
 import { Check, Icon, Segmented, Stepper } from "./widgets";
-import { composing } from "./keys";
+import { composing } from "../game/keys";
 
 /** The panel's own drag preview: its country's scale may differ from the dock's graph's. */
 const panelPreview = signal<FareNode[] | null>(null);
@@ -117,7 +117,7 @@ function FareAreas({ f, scale }: { f: Fares; scale: number }) {
               <button class="btn text mini" onClick={() => paint(a.id)}><Icon.brush />{t("advancedFares.paint")}</button>
               <span class="group">
                 <Check checked={!a.off} onChange={(on) => setAreaOff(a.id, !on)} label={onOff} tip={onOff} />
-                <button class="btn icon mini" aria-label={t("advancedFares.removeArea")} data-tip={t("advancedFares.removeArea") + tipMuted(t("common.shiftSkip"))} onClick={(e) => remove(a, e.shiftKey)}><Icon.cross /></button>
+                <button class="btn icon mini" aria-label={t("advancedFares.removeArea")} data-tip={t("advancedFares.removeArea")} data-tip-muted={t("common.shiftSkip")} onClick={(e) => remove(a, e.shiftKey)}><Icon.cross /></button>
               </span>
             </li>
             {Array.from({ length: n }, (_, k) => {
@@ -173,11 +173,12 @@ function Panel({ start }: { start: string }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useModalDialog(dialog, true);
   const [picked, setPicked] = useState(start);
+  const close = () => (advancedFares.value = null);
+  const outsideClose = useOutsideClose(close);
   const w = world.value, m = moneyState.value;
   useEffect(() => () => { fareAdding.value = false; panelPreview.value = null; }, []);
   if (!w || !m) return null;
   const f = m.fares;
-  const close = () => (advancedFares.value = null);
   // Esc first lets go of "Add point"
   const escape = () => { if (fareAdding.peek()) fareAdding.value = false; else close(); };
   const ref = fareRef(f);
@@ -207,23 +208,18 @@ function Panel({ start }: { start: string }) {
   return (
     <dialog class="saves-panel sched-panel fares-panel" ref={dialog} aria-label={t("advancedFares.title")}
       onCancel={(e) => { e.preventDefault(); escape(); }}
-      onClick={(e) => { if (e.target === e.currentTarget) close(); }}
+      {...outsideClose}
       onKeyDown={(e) => {
         e.stopPropagation();
         // Esc in a typed value's box only cancels the typing (the box's own handler)
         if (e.key === "Escape") { e.preventDefault(); if (!(e.target instanceof HTMLInputElement)) escape(); return; }
         // the game's undo keys, which stop at the dialog: fare changes and then the track's (T-1130)
-        const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement;
-        if ((e.ctrlKey || e.metaKey) && !e.altKey && !typing) {
-          const k = e.key.toLowerCase();
-          if (k === "z" && !e.shiftKey) { e.preventDefault(); void undo(); }
-          else if (k === "y" || (k === "z" && e.shiftKey)) { e.preventDefault(); void redo(); }
-        }
+        undoKeys(e);
       }}>
       <div class="saves-inner">
         <div class="saves-head sp-title">
           <h2>{t("advancedFares.title")}</h2>
-          <button class="btn icon sp-close" autofocus aria-label={t("modal.close")} data-tip={t("modal.closeTip")} onClick={close}><Icon.cross /></button>
+          <button class="btn icon sp-close" autofocus aria-label={t("modal.close")} data-tip={tipKeys(t("modal.closeTip"))} onClick={close}><Icon.cross /></button>
         </div>
         <div class="af-tools">
           <span class="af-country">{tRich("advancedFares.faresIn", {

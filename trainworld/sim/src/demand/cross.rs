@@ -12,24 +12,26 @@
 //! layer's `no_rail` does (straight walks: no pack's water routes span two packs). The regional
 //! layer carries those pairs.
 use super::{
-    everyday::{car_mul, fade_to, local_share, AIRPORT_CLEAR_M, CENTRAL_DECAY_M, CENTRAL_SHARE, DECAY, KINDS},
+    everyday::{fade_to, local_share, AIRPORT_CLEAR_M, CENTRAL_DECAY_M, CENTRAL_SHARE},
+    intercity::E_AIRPORT,
     kernel::{zones_from_pack, Params, Zones, CELL_KM2},
     pack,
+    purpose::{count_crossing, ev, kinds_crossing, Cross, ERRANDS, KINDS, MEDICAL, SCHOOL, SOCIAL, UNIVERSITY},
 };
-use crate::track::frame::Frame;
+use crate::shared::frame::Frame;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-/// The everyday purposes that cross a line by the draw over zones, by `everyday` kind: errands,
-/// social, school, university, medical. Attractions keep each site's own total, so none of theirs
-/// moves. Airports keep theirs in the pack and cross by their own draw (`AIR_SLOT`).
-pub const CROSS: [usize; 5] = [0, 1, 2, 3, 5];
+/// The everyday purposes that cross a line by the draw over zones (`Purpose::cross` from homes or
+/// the site), by `everyday` kind; a pair's slot indexes it. Airports keep theirs in the pack and
+/// cross by their own draw (`AIR_SLOT`).
+pub const CROSS: [usize; count_crossing(DRAWN)] = kinds_crossing(DRAWN);
+const DRAWN: &[Cross] = &[Cross::Homes, Cross::Site];
 /// T-2896 (5): the pairs' slot for airport trips, after `CROSS`'s: each airport's outings of the
 /// people outside its pack (the pack's `airport.sites`, written by tier0's airports step) drawn
 /// over the other packs' cells as the everyday layer draws an airport's ends, the airport the
 /// draw's origin.
 pub const AIR_SLOT: usize = CROSS.len();
-const AIRPORT: usize = 4;
 /// Terminal cells (cells with airport trips) this close to an airport's point are its own.
 const TERMINAL_M: f64 = 4000.0;
 /// The everyday kind of a pair slot.
@@ -37,11 +39,12 @@ pub fn slot_kind(slot: usize) -> usize {
     if slot < CROSS.len() {
         CROSS[slot]
     } else {
-        AIRPORT
+        E_AIRPORT
     }
 }
 /// The kinds whose pairs the activity end's pack draws (the site): market_zones files them there.
-pub const SITE_KINDS: [usize; 3] = [2, 3, AIRPORT];
+pub const SITE_KINDS: [usize; count_crossing(AT_SITE)] = kinds_crossing(AT_SITE);
+const AT_SITE: &[Cross] = &[Cross::Site, Cross::Airport];
 /// Pairs this far apart, centre to centre, take part: where the everyday layer's `local_share`
 /// reaches nothing.
 pub const REACH_KM: f64 = 80.0;
@@ -79,7 +82,7 @@ struct AirSite {
     cells: Vec<(u32, f64)>,
 }
 fn has_central(slot: usize) -> bool {
-    CROSS[slot] < 2
+    ev(CROSS[slot]).central
 }
 
 /// One pack as the draw reads it.
@@ -126,13 +129,15 @@ pub struct CrossPack {
 
 impl CrossPack {
     /// A pack from its header and .bin (`solved`: its zones are draw origins; else it is only
-    /// drawn on).
-    pub fn new(id: &str, header: &str, bin: &[u8], solved: bool) -> Result<CrossPack, String> {
+    /// drawn on). `registry_country`: the registry's, for a pack built before headers carried one
+    /// (lon, par, sao, tor), as `joint_gravity` takes it (T-590); else a pack with neither is US.
+    pub fn new(id: &str, header: &str, bin: &[u8], solved: bool, registry_country: Option<&str>) -> Result<CrossPack, String> {
         let city = pack::parse(header, bin)?;
         let pg = city.gravity.clone().ok_or(format!("{id} has no gravity"))?;
         let mut z = zones_from_pack(&city, &pg);
         let n = city.len();
         let h: Value = serde_json::from_str(header).map_err(|e| e.to_string())?;
+        let country = h["country"].as_str().or(registry_country).unwrap_or("US").to_uppercase();
         let w = |name: &str| pack::cell_weights(header, bin, name, n);
         let pop = w("pop")?.ok_or(format!("{id}: no resident population"))?;
         let jobs = w("jobs")?.ok_or(format!("{id}: no jobs"))?;
@@ -179,8 +184,21 @@ impl CrossPack {
         let medical = or0(w("medical_visits")?);
         let rate = |kind: usize| p.everyday_rate[kind];
         let scaled = |v: &[f32], kind: usize| v.iter().map(|&x| x * rate(kind)).collect::<Vec<f32>>();
-        let budget = vec![scaled(&pop, 0), scaled(&pop, 1), scaled(&school, 2), scaled(&university, 3), scaled(&pop, 5)];
-        let attract = vec![retail, social, children, adults, medical];
+        // per slot: who sends the outings (residents, or a site's enrollment), and what they draw on
+        let (budget, attract): (Vec<Vec<f32>>, Vec<Vec<f32>>) = CROSS
+            .iter()
+            .map(|&k| {
+                let (from, to) = match k {
+                    ERRANDS => (&pop, &retail),
+                    SOCIAL => (&pop, &social),
+                    SCHOOL => (&school, &children),
+                    UNIVERSITY => (&university, &adults),
+                    MEDICAL => (&pop, &medical),
+                    _ => unreachable!("everyday kind {k} has no arrays for the draw over zones"),
+                };
+                (scaled(from, k), to.clone())
+            })
+            .unzip();
         let nz = z.n;
         let by_zone = |v: &[f32]| {
             let mut s = vec![0f64; nz];
@@ -196,7 +214,7 @@ impl CrossPack {
         let px: Vec<f64> = (0..nz).map(|i| z.x0 as f64 + z.hx(i) as f64 * 0.5 * z.zone_m as f64).collect();
         let py: Vec<f64> = (0..nz).map(|i| z.y0 as f64 + z.hy(i) as f64 * 0.5 * z.zone_m as f64).collect();
         // T-2278: paid parking by the country's income, as the local layers have it
-        p.park_income = super::kernel::park_income_of(super::api::country_gdp_usd(&h["country"].as_str().unwrap_or("US").to_uppercase()));
+        p.park_income = super::kernel::park_income_of(super::api::country_gdp_usd(&country));
         let ep = p.everyday();
         let place = z.density().iter().map(|&d| ep.place_min_per_km(d)).collect();
         let park = (0..nz).map(|j| ep.park_parts(&z, j)).collect();
@@ -206,7 +224,6 @@ impl CrossPack {
             members[z.cell_zone[c] as usize].push(c as u32);
         }
         let origin = (h["origin"]["lon"].as_f64().ok_or("no origin")?, h["origin"]["lat"].as_f64().ok_or("no origin")?);
-        let country = h["country"].as_str().unwrap_or("US").to_uppercase();
         let tj = sum(&jobs);
         let air_origin: Vec<f32> = (0..n)
             .map(|c| {
@@ -214,7 +231,7 @@ impl CrossPack {
                 ((0.5 * pop[c] as f64 / tp.max(1e-9) + if tj > 0.0 { 0.25 * jobs[c] as f64 / tj } else { 0.0 } + l) * tp) as f32
             })
             .collect();
-        let air_rate = rate(AIRPORT) as f64;
+        let air_rate = rate(E_AIRPORT) as f64;
         let mut airports = vec![];
         if let Some(sites) = h["airport"]["sites"].as_array().filter(|s| !s.is_empty()) {
             let trips = w("airport_trips")?.unwrap_or_else(|| zeros.clone());
@@ -230,7 +247,7 @@ impl CrossPack {
                     .map(|c| (c as u32, trips[c] as f64))
                     .collect();
                 let t: f64 = near.iter().map(|e| e.1).sum();
-                let decay = s["decay_m"].as_f64().unwrap_or(DECAY[AIRPORT] as f64);
+                let decay = s["decay_m"].as_f64().unwrap_or(ev(E_AIRPORT).decay_m as f64);
                 let reach = s["reach_m"].as_f64().unwrap_or(REACH_KM * 1000.0);
                 if t > 0.0 {
                     airports.push(AirSite { x, y, wx: 0.0, wy: 0.0, outside, weight, decay, reach, cells: near.into_iter().map(|(c, v)| (c, v / t)).collect() });
@@ -277,7 +294,7 @@ impl CrossPack {
         let hp = p.home_park_at(self.home_dens[h]);
         let (hz, az) = (self.z.cell_zone[h] as usize, q.z.cell_zone[a] as usize);
         let f = p.road_detour;
-        let cm = car_mul(kind);
+        let cm = ev(kind).car_mul;
         let mut out = 0.0;
         for ((pu, u), (pv, v)) in [((self, hz), (q, az)), ((q, az), (self, hz))] {
             let (fixed, paid, free) = pv.park[v];
@@ -318,18 +335,30 @@ struct Flow {
 /// What a unit's run gives: per solved pack its zones' kept shares (zone, a share per `CROSS`
 /// slot), and the pairs.
 pub struct Unit {
-    pub kept: Vec<Vec<(u32, [f64; 5])>>,
+    pub kept: Vec<Vec<(u32, [f64; CROSS.len()])>>,
     /// (draw origin square, other square, slot) -> flow; squares index `squares`
     flows: HashMap<(u32, u32, u8), Flow>,
     /// (pack, x, y) of each 6 km square
     pub squares: Vec<(u32, i32, i32)>,
     /// outings a day moved out of each pack's zones, by slot (before dropping small pairs)
-    pub moved: Vec<[f64; 5]>,
-    pub outings: Vec<[f64; 5]>,
+    pub moved: Vec<[f64; CROSS.len()]>,
+    pub outings: Vec<[f64; CROSS.len()]>,
     /// T-2896 (5): per pack, its airports' outings of the people outside it, and of those the
     /// outings the draw places in other packs (before the 40-80 km taper)
     pub air_outside: Vec<f64>,
     pub air_moved: Vec<f64>,
+}
+
+pub fn commute_reach(borders: &Value, country: &str) -> Option<f32> {
+    borders["commute_reach_km"][country.to_uppercase()].as_f64().map(|km| km as f32).filter(|&km| km > 0.0)
+}
+
+pub fn line_factor(borders: &Value, country: &str) -> f64 {
+    if commute_reach(borders, country).is_some() {
+        1.0
+    } else {
+        borders["admin1_default"][country.to_uppercase()].as_f64().or(borders["pack_line_default"].as_f64()).unwrap_or(1.0)
+    }
 }
 
 /// The border factor between two packs' countries: 1 inside a country, `borders.json`'s national
@@ -342,9 +371,15 @@ pub fn border(borders: &Value, a: &str, b: &str) -> f64 {
     borders["national"][key.as_str()].as_f64().or(borders["national_default"].as_f64()).unwrap_or(1.0)
 }
 
+/// T-2984: the hand list's (`pipeline/border_pairs.json`) factor for two named packs, in either order;
+/// it wins over the country factors, and joint_gravity reads it the same way for the commutes.
+pub fn named_pair(pairs: &Value, a: &str, b: &str) -> Option<f64> {
+    pairs["pairs"].as_array()?.iter().find(|p| matches!((p["a"].as_str(), p["b"].as_str()), (Some(x), Some(y)) if (x == a && y == b) || (x == b && y == a)))?["factor"].as_f64()
+}
+
 /// The unit's draw: every solved pack's zones over every pack's within `REACH_KM`, on `threads`
 /// threads.
-pub fn run(packs: &mut [CrossPack], borders: &Value, threads: usize) -> Unit {
+pub fn run(packs: &mut [CrossPack], borders: &Value, pairs: &Value, threads: usize) -> Unit {
     let n = packs.len() as f64;
     let world = Frame::lcc(packs.iter().map(|p| p.origin.0).sum::<f64>() / n, packs.iter().map(|p| p.origin.1).sum::<f64>() / n);
     let mut squares: Vec<(u32, i32, i32)> = vec![];
@@ -371,7 +406,7 @@ pub fn run(packs: &mut [CrossPack], borders: &Value, threads: usize) -> Unit {
             .collect();
     }
     let packs: &[CrossPack] = packs;
-    let factor: Vec<Vec<f64>> = packs.iter().map(|a| packs.iter().map(|b| border(borders, &a.country, &b.country)).collect()).collect();
+    let factor: Vec<Vec<f64>> = packs.iter().map(|a| packs.iter().map(|b| named_pair(pairs, &a.id, &b.id).unwrap_or_else(|| border(borders, &a.country, &b.country))).collect()).collect();
     // every zone in 10 km buckets of the unit's frame
     let bucket_m = 10_000.0;
     let bucket = |x: f64| (x / bucket_m).floor() as i32;
@@ -391,9 +426,9 @@ pub fn run(packs: &mut [CrossPack], borders: &Value, threads: usize) -> Unit {
         .flat_map(|(pi, p)| (0..p.z.n).filter(move |&k| (0..CROSS.len()).any(|s| p.zb[s][k] > 0.0)).map(move |k| (pi, k)))
         .collect();
     let chunk = origins.len().div_ceil(threads.max(1)).max(1);
-    let decay: Vec<f64> = CROSS.iter().map(|&k| DECAY[k] as f64).collect();
+    let decay: Vec<f64> = CROSS.iter().map(|&k| ev(k).decay_m as f64).collect();
     let q = CENTRAL_SHARE as f64;
-    let parts: Vec<(Vec<(usize, usize, [f64; 5])>, HashMap<(u32, u32, u8), Flow>, Vec<[f64; 5]>, Vec<[f64; 5]>)> = std::thread::scope(|sc| {
+    let parts: Vec<(Vec<(usize, usize, [f64; CROSS.len()])>, HashMap<(u32, u32, u8), Flow>, Vec<[f64; CROSS.len()]>, Vec<[f64; CROSS.len()]>)> = std::thread::scope(|sc| {
         let handles: Vec<_> = origins
             .chunks(chunk)
             .map(|part| {
@@ -403,8 +438,8 @@ pub fn run(packs: &mut [CrossPack], borders: &Value, threads: usize) -> Unit {
                 sc.spawn(move || {
                     let mut kept = vec![];
                     let mut flows: HashMap<(u32, u32, u8), Flow> = HashMap::new();
-                    let mut moved = vec![[0f64; 5]; packs.len()];
-                    let mut outings = vec![[0f64; 5]; packs.len()];
+                    let mut moved = vec![[0f64; CROSS.len()]; packs.len()];
+                    let mut outings = vec![[0f64; CROSS.len()]; packs.len()];
                     // the other packs' zones in reach of the origin: (pack, zone, metres)
                     let mut near: Vec<(u32, u32, f64)> = vec![];
                     let mut cells_o: Vec<Vec<u32>> = vec![vec![]; CROSS.len()];
@@ -414,7 +449,7 @@ pub fn run(packs: &mut [CrossPack], borders: &Value, threads: usize) -> Unit {
                         let (bx, by) = (bucket(ox), bucket(oy));
                         // the draw's sums over the own pack (its own frame, as `DecayTable`) and
                         // the others, local then central
-                        let (mut lo, mut ln, mut co, mut cn) = ([0f64; 5], [0f64; 5], [0f64; 5], [0f64; 5]);
+                        let (mut lo, mut ln, mut co, mut cn) = ([0f64; CROSS.len()], [0f64; CROSS.len()], [0f64; CROSS.len()], [0f64; CROSS.len()]);
                         near.clear();
                         for gx in bx - reach..=bx + reach {
                             for gy in by - reach..=by + reach {
@@ -453,9 +488,9 @@ pub fn run(packs: &mut [CrossPack], borders: &Value, threads: usize) -> Unit {
                             }
                         }
                         // per slot, the weights of the local and central draws (`mix_central`)
-                        let mut wl = [0f64; 5];
-                        let mut wc = [0f64; 5];
-                        let mut k = [1f64; 5];
+                        let mut wl = [0f64; CROSS.len()];
+                        let mut wc = [0f64; CROSS.len()];
+                        let mut k = [1f64; CROSS.len()];
                         for s in 0..CROSS.len() {
                             let qs = if has_central(s) { q } else { 0.0 };
                             let (la, ca) = (lo[s] + ln[s], co[s] + cn[s]);
@@ -553,8 +588,8 @@ pub fn run(packs: &mut [CrossPack], borders: &Value, threads: usize) -> Unit {
         kept: vec![vec![]; packs.len()],
         flows: HashMap::new(),
         squares,
-        moved: vec![[0f64; 5]; packs.len()],
-        outings: vec![[0f64; 5]; packs.len()],
+        moved: vec![[0f64; CROSS.len()]; packs.len()],
+        outings: vec![[0f64; CROSS.len()]; packs.len()],
         air_outside: vec![0.0; packs.len()],
         air_moved: vec![0.0; packs.len()],
     };
@@ -638,7 +673,7 @@ fn airport_draw(packs: &[CrossPack], grid: &HashMap<(i32, i32), Vec<(u32, u32)>>
                 for &(tc, f) in &a.cells {
                     let walk = if d <= WALK_PAIR_KM * 1000.0 {
                         let dm = ((q.cwx[c as usize] - p.cwx[tc as usize]).powi(2) + (q.cwy[c as usize] - p.cwy[tc as usize]).powi(2)).sqrt() as f32;
-                        q.no_rail(AIRPORT, c as usize, p, tc as usize, dm) as f64
+                        q.no_rail(E_AIRPORT, c as usize, p, tc as usize, dm) as f64
                     } else {
                         0.0
                     };
@@ -712,5 +747,64 @@ impl Unit {
             "walk": pairs.iter().map(|x| r(x.4, 1e4)).collect::<Vec<_>>(),
             "kept": kept,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_pairs_read_either_way_and_name_real_packs() {
+        let root = format!("{}/..", env!("CARGO_MANIFEST_DIR"));
+        let pairs: Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/pipeline/border_pairs.json")).unwrap()).unwrap();
+        assert_eq!(named_pair(&pairs, "gaz", "nbl"), Some(0.0));
+        assert_eq!(named_pair(&pairs, "nbl", "gaz"), Some(0.0));
+        assert_eq!(named_pair(&pairs, "ram", "jer"), named_pair(&pairs, "jer", "ram"));
+        assert!(named_pair(&pairs, "jer", "ram").unwrap() > 0.01, "the Jerusalem halves sit above IL|PS");
+        assert_eq!(named_pair(&pairs, "tel", "ram"), None);
+        // a mistyped id would leave its pair unused without a word: every id is a pack in the world plan
+        let plan = std::fs::read_to_string(format!("{root}/pipeline/world_plan.json")).unwrap();
+        for p in pairs["pairs"].as_array().unwrap() {
+            for k in ["a", "b"] {
+                assert!(plan.contains(&format!("\"id\": \"{}\"", p[k].as_str().unwrap())), "{p}");
+            }
+            let f = p["factor"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&f), "{p}");
+        }
+    }
+
+    #[test]
+    fn commute_reach_sets_the_domestic_line_factor() {
+        let b = json!({"commute_reach_km": {"FR": 16}, "admin1_default": {"FR": 0.4, "US": 0.23}, "pack_line_default": 0.5});
+        assert_eq!(commute_reach(&b, "fr"), Some(16.0));
+        assert_eq!(line_factor(&b, "fr"), 1.0);
+        assert_eq!(commute_reach(&b, "US"), None);
+        assert_eq!(line_factor(&b, "US"), 0.23);
+        assert_eq!(commute_reach(&b, "KR"), None);
+        assert_eq!(line_factor(&b, "KR"), 0.5);
+    }
+
+    #[test]
+    fn borders_json_national_factors_and_fi_ru_closed() {
+        let root = format!("{}/..", env!("CARGO_MANIFEST_DIR"));
+        let b: Value = serde_json::from_str(&std::fs::read_to_string(format!("{root}/pipeline/borders.json")).unwrap()).unwrap();
+        // FI|RU closed symmetrically
+        assert_eq!(border(&b, "FI", "RU"), 0.0);
+        assert_eq!(border(&b, "RU", "FI"), 0.0);
+        // Existing pairs unchanged (US, CA, MX, JP, MY|SG, CN|HK, IL|PS, default, domestic)
+        assert_eq!(border(&b, "US", "CA"), 0.05);
+        assert_eq!(border(&b, "CA", "US"), 0.05);
+        assert_eq!(border(&b, "MX", "US"), 0.08);
+        assert_eq!(border(&b, "MY", "SG"), 0.5);
+        assert_eq!(border(&b, "CN", "HK"), 0.05);
+        assert_eq!(border(&b, "IL", "PS"), 0.01);
+        assert_eq!(border(&b, "JP", "KR"), 0.05);
+        assert_eq!(border(&b, "US", "US"), 1.0);
+        assert_eq!(border(&b, "JP", "JP"), 1.0);
+        assert_eq!(border(&b, "FI", "FI"), 1.0);
+        assert_eq!(line_factor(&b, "US"), 0.23);
+        assert_eq!(line_factor(&b, "JP"), 1.0);
+        assert_eq!(b["pack_line_default"].as_f64(), Some(0.5));
     }
 }

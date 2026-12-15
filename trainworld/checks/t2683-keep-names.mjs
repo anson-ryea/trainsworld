@@ -4,7 +4,7 @@
 // the most lines; the first keeps its name and the complex still shows it (`complexTitle` of the
 // complex's lead, what the Stations tab row and the diagram show, T-3759).
 // From the maps root:   node trainworld/checks/t2683-keep-names.mjs [url]
-import { launchChrome, collectErrors } from './lib.mjs';
+import { GAME_NAVIGATION, launchChrome, collectErrors } from './lib.mjs';
 
 const url = process.argv[2] ?? 'http://localhost:6178/';
 const LAT = 40.652, LNG0 = -73.985;
@@ -20,7 +20,7 @@ try {
   collectErrors(page, errors);
   // stations bound to their complex's name, an existing player's setting (a new player's is off, T-3814)
   await page.addInitScript(() => { try { localStorage.setItem('trainworld-ui', JSON.stringify({ display: { bindNew: true } })); } catch {} });
-  await page.goto(`${url}?debug=1&new=1&demandWorkers=1`);
+  await page.goto(`${url}?debug=1&new=1&demandWorkers=1`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.client, undefined, { timeout: 180000 });
   const r = await page.evaluate(async ([R0, R1, R2]) => {
     const tw = window.tw, c = tw.client, pause = (ms) => new Promise((d) => setTimeout(d, ms));
@@ -30,7 +30,7 @@ try {
     const stations = () => tw.world.value.save.stations;
     const byName = (n) => stations().find((s) => s.name === n);
     const add = async (p, name) => { const a = await c.edit({ op: 'addStation', at: { kind: 'node', node: near(p) }, platform: 100, name }); await pause(250); return a; };
-    for (const row of [R0, R1]) { const a = await c.edit({ op: 'route', from: free(row[0]), to: free(row[1]), pis: [], single: false }); await pause(300); if (!a.ok) return { err: 'route', issues: a.issues }; }
+    for (const row of [R0, R1]) { const a = await c.edit({ op: 'route', from: free(row[0]), to: free(row[1]), pis: [], tracks: 2 }); await pause(300); if (!a.ok) return { err: 'route', issues: a.issues }; }
     const s = [await add(R0[0], 'Alpha'), await add(R1[0], 'Beta'), await add(R1[1], 'Beta East')];
     if (s.some((x) => !x.ok)) return { err: 'station', issues: s.map((x) => x.issues) };
     await c.edit({ op: 'constructAll' }); await pause(600);
@@ -40,7 +40,7 @@ try {
     const rn = await c.edit({ op: 'stationProps', node: a.num, platform: a.length, name: 'Hand Name' }); await pause(300);
     const ln = await c.edit({ op: 'addLine', stops: [near(R1[0]), near(R1[1])], name: '', colour: '#0a7d3b' }); await pause(500);
     // a third track and a station on it, joining the complex
-    const t = await c.edit({ op: 'route', from: free(R2[0]), to: free(R2[1]), pis: [], single: false }); await pause(300);
+    const t = await c.edit({ op: 'route', from: free(R2[0]), to: free(R2[1]), pis: [], tracks: 2 }); await pause(300);
     const d = await add(R2[0], 'Delta');
     await c.edit({ op: 'constructAll' }); await pause(600);
     return { ok: [rn.ok, ln.ok, t.ok, d.ok], issues: [rn, ln, t, d].flatMap((x) => x.issues ?? []), names: stations().map((x) => x.name) };

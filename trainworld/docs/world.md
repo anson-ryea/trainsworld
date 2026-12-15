@@ -81,16 +81,18 @@ the render tiles are plain arithmetic, and the globe takes the same coordinates.
   unless `&side=left`. A real network keeps its metro's side: the saves of London, Tokyo, Osaka, Sendai, Hong
   Kong, Singapore, Madrid, Cairo and New Delhi are left-hand (`realauto.json` `left`, `realsave --left`,
   `pipeline/realside.py`), Paris, Seoul, Taipei, São Paulo and mainland China's right although their mainlines
-  keep left. `TrackApi::set_right_hand` sets an empty network's side. The sim reads it only through `lanes.rs`
-  (which lane carries which way, the way a joined single track runs, flyover legs); the map through
-  `ClockState.rightHand`, `NetworkBuffers.keep` and the `rightHand` signal (trains' track, picking, turn-back
-  crossovers, platform sides, one-way stop dots). A left-hand game is the mirror image of a right-hand one
+  keep left. `TrackApi::set_right_hand` sets an empty network's side. The sim reads it only through `compile.rs`
+  and `ways.rs` (which track carries which way, the way a joined single track runs, flyover legs); the map through
+  `ClockState.rightHand`, `NetworkBuffers.keep` and the `rightHand` signal (trains' track, picking,
+  platform sides, one-way stop dots). A left-hand game is the mirror image of a right-hand one
   (`checks/t3297-mirror.mjs`).
 - **Switching a game's side** [T-3297; `TrackApi::flip_right_hand`, `TrackWorld::flip_right_hand`], from
   Settings: in place, ids kept. Joins are ground left or right, so they stay; what was set for the other side is
   turned around: every single-track piece the player set one way on a run meeting double track where a join counts
   (`Network::flip_reversals`; a flyover's legs then still meet the tracks that run their way, and the leg that
-  ramps over the main is again the one that crosses it). Every line the switch leaves broken is moved through its
+  ramps over the main is again the one that crosses it), and every way set on a track of two or more (T-4770,
+  `Tracks::mirror_ways`: an A A B B quad keeps its pairs on the other side). A line's entry on a track now running
+  the other way takes that track's partner (`Network::rekeyed`), so it keeps to its pair. Every line the switch leaves broken is moved through its
   same stops where it can be; rates are settled again; the undo history is dropped. Reported, each a click from its
   place: pieces turned around and lines moved (fixed), lines left broken, junctions whose moves now cross flat where
   they did not and one-way track no train can use (to fix). The clock worker goes on as after a rebuilt model
@@ -98,7 +100,7 @@ the render tiles are plain arithmetic, and the globe takes the same coordinates.
 
 ### Save format
 
-- **TWT6**: TWT5 byte for byte, with `Merc` as the frame. The origin fields keep the game's home
+- **TWT6**: TWT5 byte for byte, with `Merc` as the frame (TWT7, T-3953, writes the frame as a field: docs/architecture.md section 11). The origin fields keep the game's home
   origin (New York), which the Mercator frame does not use but a conversion back to the conic
   does. Node positions are millimetre deltas in plane units as now; a jump from New York to London
   costs a few bytes once.
@@ -112,8 +114,8 @@ the render tiles are plain arithmetic, and the globe takes the same coordinates.
   since the legacy frame is 1.2% short at Philadelphia. Money already spent, fares and schedules do
   not move; quotes and run times do. Anita decided to convert on load, correcting anything that
   moves substantially where that is easy. The clock worker converts any save whose network is not
-  TWT6 (`trackFrameKind` in `saveFile.ts`, `TrackApi.convert_save_frame`) once, as it loads from the
-  autosave or a slot, or imports from a file, then writes the slot again in TWT6; the old bytes are
+  in the Mercator frame (`trackFrameKind` in `saveFile.ts`, TWT6 or TWT7 with frame 2; `TrackApi.convert_save_frame`) once, as it loads from the
+  autosave or a slot, or imports from a file, then writes the slot again (as TWT7 since T-3953); the old bytes are
   kept under the hidden key `old-frame-<slot>`. Money, fleet, fares and the ledger are copied. No
   curve is newly refused: a set radius, which `fit_in` reads as ground metres, behaves as before.
   The check is the ignored test `merc_tests::t308_real_save_conversion_report`.
@@ -166,8 +168,7 @@ arrives) changes, and every answer names its anchor. Disc sizes use k at the dis
   them.
 - **`k` is per vertex.** Shaders and views that turn ground metres into view units (train and car
   lengths, disc sizes, catchments) use `k` at the vertex, from a `u_anchor_y` uniform plus the
-  vertex's offset, not one constant (`MERC_K` in `geo.ts` is New York's, for the stress network
-  only): a constant would draw a train at London 18% short.
+  vertex's offset, not one constant: a constant would draw a train at London 18% short.
 - **Pick** works on the same anchored buffers with the camera matrix in f64, as now; nothing
   changes in its approach. Positions the player clicks go to the worker as longitude and latitude
   or world metres in f64.
@@ -183,7 +184,7 @@ while it is on. A point behind the globe's horizon is not drawn and is not hit. 
 
 ### Local time
 
-Each region runs on its own local time, as NIMBY Rails does (Anita, T-309): London's morning peak
+Each region runs on its own local time (Anita, T-309): London's morning peak
 comes five hours of game time before New York's, and the clock shows the local time where the
 player is looking.
 
@@ -290,26 +291,7 @@ player is looking.
   coming-back days' demand views are made only within those 21 days too (the shown result's views
   made again as they come and go); the away day's always.
 
-### NIMBY Rails
+### Precision and long searches
 
-From research/nimby-rails.md (the developer's own posts; much of it is not public):
-
-- **Supports this design.** NIMBY keeps one save for the whole Earth with no regions or chunks of
-  track, stores positions in full-precision longitude and latitude, and draws them on the GPU as
-  pairs of 32-bit floats "using vector shader tricks", with no 64-bit floats on the GPU. That is
-  the same split as here: exact global positions on the CPU, small Float32 numbers on the GPU.
-  Our Mercator metres are a fixed one-to-one function of longitude and latitude, so storing them
-  is the same as storing longitude and latitude.
-- **Not known.** How NIMBY gets its Float32 precision (an origin offset or a high and low split)
-  and what plane its track geometry is laid out in are not published, so it neither confirms nor
-  rules out Mercator with the `k` correction.
-- **Determinism.** NIMBY saves only control points and rebuilds geometry, as we do. Once its load
-  path and its play path rebuilt geometry differently (by about a micrometre) and train timings
-  changed; the fix was one rebuild path for both. Here the rule holds: `k` and the rhumb
-  lengths are computed inside `derive`, the one path for load and edit, and the existing check
-  that derived geometry hashes the same after a save and load covers it.
-- **Long searches.** NIMBY caps its track route search at 100 km (or a multiple of the straight
-  line) because an impossible request scanned every segment. Ours (`Network::find_path`, a line's
-  path between two stops) has the same worst case, but it only reaches track connected to the
-  start, and separate cities' networks are not connected, so it does not grow with the world. No
-  cap now; worth one if continents get joined by track.
+How another game's published choices compare (single global save, Float32 on the GPU, rebuilding
+geometry on load, route search caps): research/rail-game-study.md.

@@ -1,15 +1,23 @@
-// T-3562: a line whose run goes over the same piece of track twice in the same direction. Going over a
-// piece out and back (opposite directions) is how every line works and is not flagged.
+import { ROW, type RunRows } from "../map/runRows";
 
-/** The edge where a run's path first repeats a piece in the same direction (a path entry is
- * `edge << 1 | direction`), or null. A line with a separate return path is checked run by run. */
-export function repeatedEdge(l: { path: readonly number[]; back?: readonly number[] }): number | null {
-  for (const run of [l.path, l.back]) {
-    if (!run) continue;
-    const seen = new Set<number>();
-    for (const p of run) {
-      if (seen.has(p)) return p >> 1;
-      seen.add(p);
+/** A stop can split one pass into touching windows, even across the ends of a lap. */
+export function repeatedEdge({ runRows }: { runRows?: RunRows }): number | null {
+  if (!runRows) return null;
+  for (const rows of [runRows.own, runRows.back]) {
+    if (rows.length < 2 * ROW) continue;
+    const seen = new Map<number, number[]>();
+    for (let i = 0; i < rows.length; i += ROW) {
+      const piece = rows[i], track = rows[i + 1], lo = rows[i + 2], hi = rows[i + 3], dir = rows[i + 4];
+      const visits = seen.get(piece);
+      if (!visits) {
+        seen.set(piece, [i]);
+        continue;
+      }
+      for (const j of visits) {
+        if (rows[j + 1] === track && rows[j + 4] === dir &&
+            Math.max(lo, rows[j + 2]) < Math.min(hi, rows[j + 3])) return piece;
+      }
+      visits.push(i);
     }
   }
   return null;

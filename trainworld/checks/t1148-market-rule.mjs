@@ -97,11 +97,22 @@ if (reg.market.rule.pull_gamma === undefined) {
   open(pulled);
   compare(' with the pull (market_pull.json on the rows as they are)');
 }
+// T-5538: per-pair border_floors on both sides (overrides open_area_border for FR|GB and DE|FR)
+{
+  const lh = JSON.parse(readFileSync(new URL('../pipeline/longhaul.json', import.meta.url), 'utf8'));
+  const prev = { open_area: rule.REGISTRY.market.rule.open_area, open_area_border: rule.REGISTRY.market.rule.open_area_border, border_floors: rule.REGISTRY.market.rule.border_floors };
+  Object.assign(rule.REGISTRY.market.rule, { open_area: lh.open_area, open_area_border: lh.open_area_border, border_floors: { 'FR|GB': 0.75, 'DE|FR': 0.8 } });
+  open(rows);
+  compare(' with border_floors (FR|GB=0.75, DE|FR=0.8)');
+  for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete rule.REGISTRY.market.rule[k]; else rule.REGISTRY.market.rule[k] = v; }
+  open(rows);
+}
 
 // the longer trips' period shares (days.rs share_out = SHARES x load factor for them)
-// day_factors is [7 days][purposes][5 periods] then [7 days][purposes] rates (weekday, Saturday, Sunday, away, going out, coming back, average: days.rs DAY_KINDS); the longer trips are the last purpose
+// day_factors is [7 days][purposes][5 periods] then [7 days][purposes] rates (weekday, Saturday, Sunday, away, going out, coming back, average: days.rs DAY_KINDS),
+// then [7 days] the longer trips' lean sign and touristy tilt (T-5958); the longer trips are the last purpose
 const lf = day_factors(), SH = [0.2, 0.35, 0.25, 0.15, 0.05];
-const DAYS = 7, PURPOSES = lf.length / (DAYS * 6), LONGER = PURPOSES - 1;
+const DAYS = 7, PURPOSES = (lf.length - 2 * DAYS) / (DAYS * 6), LONGER = PURPOSES - 1;
 let dayFails = 0;
 for (let d = 0; d < DAYS; d++) for (let q = 0; q < 5; q++) {
   const sim = SH[q] * lf[(d * PURPOSES + LONGER) * 5 + q];

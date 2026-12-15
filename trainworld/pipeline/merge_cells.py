@@ -27,7 +27,7 @@ its zone square or stand on water. Where the pack has `walk_part` (T-700), each 
 as a zone here: a merged cell never spans two banks (T-725). The merged pack also carries
 `zone_cells9`, each zone's res-9 cells, since a merged cell's index no longer gives its land.
 
-The res-9 pack is kept in data/work/res9/<id>.json/.bin: the first merge of a pack copies it there,
+The res-9 pack is kept in data/built/res9/<id>.json/.bin: the first merge of a pack copies it there,
 and a rerun (or --undo) starts from it. Steps that rewrite a pack (enrichments, routes.py) run on
 the res-9 pack: `--undo`, the step, then this again (`--through` does the three); `routes.write_arrays`
 and `packio.replace_cell_arrays` refuse a merged pack (T-1261). Cells come out sorted by their index with the
@@ -45,11 +45,12 @@ import sys
 
 import numpy as np
 
+import built_dirs
 import packio
 import read_pack
+import shared_lock
 from read_pack import PACKS, ROOT, load_pack
 
-WORK = os.path.join(ROOT, "data", "work", "res9")
 REGISTRY = os.path.join(ROOT, "app", "src", "game", "registry.json")
 THRESHOLD = 2500.0  # trip ends a weekday per res-8 parent (DECISIONS 2026-10-16, T-453)
 CHILD = THRESHOLD / 2  # per res-9 child of a busier parent (T-466)
@@ -456,36 +457,38 @@ def write_pack(stem, header, a, cells, block):
 
 
 def res9_copy(city, copy=True):
-    """Where the pack's res-9 version is: data/work/res9, copied there first if data/packs holds it."""
+    """Where the pack's res-9 version is: data/built/res9, copied there first if data/packs holds it."""
     with open(os.path.join(PACKS, f"{city}.json"), encoding="utf-8") as f:
         live = json.load(f)
     if not copy and "merged" not in live:
         return PACKS
-    os.makedirs(WORK, exist_ok=True)
+    res9 = str(built_dirs.res9())
+    os.makedirs(res9, exist_ok=True)
     if "merged" not in live:
         for ext in (".json", ".bin"):
-            shutil.copyfile(os.path.join(PACKS, city + ext), os.path.join(WORK, city + ext + ".part"))
+            shutil.copyfile(os.path.join(PACKS, city + ext), os.path.join(res9, city + ext + ".part"))
         for ext in (".bin", ".json"):
-            os.replace(os.path.join(WORK, city + ext + ".part"), os.path.join(WORK, city + ext))
-    elif not os.path.exists(os.path.join(WORK, f"{city}.json")):
-        sys.exit(f"{city}: data/packs holds a merged pack and data/work/res9 has no res-9 copy")
+            shared_lock.replace_atomic(os.path.join(res9, city + ext + ".part"), os.path.join(res9, city + ext))
+    elif not os.path.exists(os.path.join(res9, f"{city}.json")):
+        sys.exit(f"{city}: data/packs holds a merged pack and {built_dirs.RES9} has no res-9 copy")
     elif stale(city):
         sys.exit(STALE.format(city=city))
-    return WORK
+    return res9
 
 
 STALE = ("{city}: the merged pack in data/packs was changed after merging (a step run on it?); the res-9 copy "
-         "in data/work/res9 lacks that change, so neither is merged nor undone. Rerun that step on the res-9 "
+         f"in {built_dirs.RES9} lacks that change, so neither is merged nor undone. Rerun that step on the res-9 "
          "pack: merge_cells.py {city} --through \"<module> {{id}} <args>\" --force (T-1261)")
 
 
-def stale(city, packs=PACKS, work=WORK):
+def stale(city, packs=PACKS, res9=None):
     """Whether data/packs holds a merged pack that no longer matches the stamp merge_cells wrote for
     it, so its res-9 copy lacks a later change (T-1261)."""
     with open(os.path.join(packs, f"{city}.json"), encoding="utf-8") as f:
         if "merged" not in json.load(f):
             return False
-    p = os.path.join(work, f"{city}.merged.json")
+    res9 = built_dirs.res9() if res9 is None else res9
+    p = os.path.join(res9, f"{city}.merged.json")
     if not os.path.exists(p):
         return True
     with open(p) as f:
@@ -496,12 +499,18 @@ def stamp(d, city):
     return {"json_sha256": sha(os.path.join(d, f"{city}.json")), "bin_sha256": sha(os.path.join(d, f"{city}.bin"))}
 
 
-def written(city):
-    p = os.path.join(WORK, f"{city}.merged.json")
+def written(city, res9=None):
+    res9 = built_dirs.res9() if res9 is None else res9
+    p = os.path.join(res9, f"{city}.merged.json")
     if not os.path.exists(p):
         return None
     with open(p) as f:
         return json.load(f)
+
+
+def write_stamp(city, packs=PACKS, res9=None):
+    res9 = built_dirs.res9() if res9 is None else res9
+    shared_lock.write_atomic(os.path.join(res9, f"{city}.merged.json"), json.dumps(stamp(packs, city)))
 
 
 def run(city, stats=False, child=None, floor=None):
@@ -541,7 +550,7 @@ def run(city, stats=False, child=None, floor=None):
     a = dict(a, zone_cells9=np.bincount(a["zone"].astype(np.int64), minlength=header["zones"]).astype(np.uint32))
     # read_pack's invariants on the merged pack before it replaces the live one, so a bad merge rule
     # fails this step rather than the gate later (T-764)
-    staged = os.path.join(WORK, "staged")
+    staged = os.path.join(built_dirs.res9(), "staged")
     os.makedirs(staged, exist_ok=True)
     size = write_pack(os.path.join(staged, city), header, a, cells, block)
     try:
@@ -551,22 +560,22 @@ def run(city, stats=False, child=None, floor=None):
         sys.exit(f"{city}: the merged pack fails read_pack ({type(e).__name__}: {e}); data/packs left as it was, "
                  f"the merged one in {staged}")
     for ext in (".bin", ".json"):
-        os.replace(os.path.join(staged, city + ext), os.path.join(PACKS, city + ext))
-    with open(os.path.join(WORK, f"{city}.merged.json"), "w") as f:
-        json.dump(stamp(PACKS, city), f)
+        shared_lock.replace_atomic(os.path.join(staged, city + ext), os.path.join(PACKS, city + ext))
+    write_stamp(city)
     print(f"{line}; .bin {size9 / 1e6:.2f} -> {size / 1e6:.2f} MB", flush=True)
     return info
 
 
 def undo(city, force=False):
+    res9 = built_dirs.res9()
     for ext in (".json", ".bin"):
-        if not os.path.exists(os.path.join(WORK, city + ext)):
-            sys.exit(f"{city}: no res-9 copy in data/work/res9")
+        if not os.path.exists(os.path.join(res9, city + ext)):
+            sys.exit(f"{city}: no res-9 copy in {built_dirs.RES9}")
     if not force and stale(city):
         sys.exit(STALE.format(city=city) + "; --undo --force drops the merged pack's change")
     for ext in (".bin", ".json"):
-        shutil.copyfile(os.path.join(WORK, city + ext), os.path.join(PACKS, city + ext + ".part"))
-        os.replace(os.path.join(PACKS, city + ext + ".part"), os.path.join(PACKS, city + ext))
+        shutil.copyfile(os.path.join(res9, city + ext), os.path.join(PACKS, city + ext + ".part"))
+        shared_lock.replace_atomic(os.path.join(PACKS, city + ext + ".part"), os.path.join(PACKS, city + ext))
     print(f"{city}: res-9 pack back in data/packs")
 
 
@@ -617,6 +626,27 @@ def registered():
     return [c["id"] for c in reg["cities"] if os.path.exists(os.path.join(PACKS, f"{c['id']}.bin"))]
 
 
+def run_many(ids, undo_mode=False, force=False, stats=False, child=None, floor=None):
+    """Run merge or --undo over `ids`, keeping going past a failing pack so one bad id never hides the rest."""
+    failed = {}
+    for cid in ids:
+        try:
+            if undo_mode:
+                undo(cid, force=force)
+            else:
+                run(cid, stats=stats, child=child, floor=floor)
+        except (Exception, SystemExit) as x:
+            if isinstance(x, SystemExit) and x.code in (0, None):
+                continue
+            failed[cid] = str(x) or type(x).__name__
+            print(f"FAILED {cid}: {failed[cid]}", flush=True)
+    if failed:
+        mode = "undo" if undo_mode else "merge"
+        print(f"merge_cells {mode}: {len(failed)} of {len(ids)} failed ({' '.join(failed)}): "
+              + "; ".join(f"{c}: {e}" for c, e in failed.items()), flush=True)
+    return failed
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     child = floor = None
@@ -646,8 +676,5 @@ if __name__ == "__main__":
         sys.exit("--child is for --stats")
     if floor is not None and "--stats" not in args and floor != (FLOOR or 0):
         sys.exit("--floor other than FLOOR is for --stats: nocar.py remerges by FLOOR")
-    for cid in ids:
-        if "--undo" in args:
-            undo(cid, force="--force" in args)
-        else:
-            run(cid, stats="--stats" in args, child=child, floor=floor)
+    if run_many(ids, undo_mode="--undo" in args, force="--force" in args, stats="--stats" in args, child=child, floor=floor):
+        sys.exit(1)

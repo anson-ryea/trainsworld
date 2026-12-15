@@ -20,7 +20,7 @@ output go in `artifacts/trainworld/`. `<kit>` is your own scratchpad folder; `<t
 | `setup_sim.py <kit> [make\|check\|refresh\|remove]` | HEAD's `sim/` in `<kit>\simroot\sim`, with `data` and `app` junctions to this tree's |
 | `backup.py <task> <stage> <CC,CC\|all> [--dry]` | the shared files and the countries' packs, to `data/work/pre-<task>/<stage>/` |
 | `restore.py <task> <stage> [--go]` | puts a backup back (lists without `--go`) |
-| `setbuilt.py <ids> [<check> "<reason>"] [--dry]` | parked rows back to built, optionally relaxing one gate check; `--hold "<reason>"` holds planned or parked rows instead (no run or join takes them) |
+| `setbuilt.py <ids> [<check> "<reason>"] [--dry]` | relaxes one gate check on plan rows, or (with no check) stamps `built_sha`/`built_on` onto legacy parked rows whose pack is on disk (parked rows keep their pack and re-gate directly on `run --rows`, T-5931); `--hold "<reason>"` / `--unhold` holds or unholds planned/parked rows |
 | `stale.py [--cmd <file>]` | market packs naming a place with no pack; writes the .cmd that rewrites them |
 | `<tw>\checks\market_check.py [--save f] [--against f] [--cells]` (in `checks`, not `<tc>`) | every registered market pack read: array lengths, commute and outing indexes, zones against the file's own sites (and cells); run before and after a join, about 2 minutes, exit 1 on any problem |
 | `start_hidden.ps1 <cmd>` | starts a .cmd detached, no window; prints its PID and its children |
@@ -47,22 +47,24 @@ Take the first that holds; never take a source from memory.
    a scratch tree (docs/world-run.md "A scratch tree") and read its census-against-GHSL line before the run.
 3. **Census totals by unit** where the census gives people by district or finer in a file with a code that
    joins a polygon file's (COD-PS beside COD-AB, USCB's HDX geodatabases, an office's own geography
-   service): one `CONFIGS` entry in `pipeline/admin_totals.py`, no code; `admin_totals.py check <ISO2>`
+   service): one `ADMIN_TOTALS_CONFIGS` entry in `pipeline/country_rules.py` (imported as `admin_totals.CONFIGS`), no code; `admin_totals.py check <ISO2>`
    must pass (codes unique, every unit a total, parents' sums exact) and `dry <ISO2>` shows each zone's
-   people before and after. A count older than about 2015 takes mode "shares" (GHSL's people per state
-   or province, spread by the census shares). A config may cover part of a country (`only`, a code regex: Cambodia's
-   north-west) or a file with no parent rows (`parent` None, `national_total` the published figure and how near the
-   units must come: New Zealand's SA2s). Configs: ID, PH, KH, NZ, IN, TR, CO, EG, LA, IR, PK, AZ. Switch a country on with `"module": "admin_totals"`
+   people before and after; after the rebuild, `shipped <ISO2>` reads the packs back unit by unit (the units the
+   outlines hold whole sit near 1.00x their total: Azerbaijan 44 of 44 within 0.80-1.25x). A count older than about 2015 takes mode "shares" (GHSL's people per state
+   or province, spread by the census shares). A config may cover part of a country (`only`, a code regex: Pakistan's
+   Balochistan) or a file with no parent rows (`parent` None, `national_total` the published figure and how near the
+   units must come: New Zealand's SA2s). A config whose units also have workplace counts takes a `jobs` entry (New Zealand's employees by SA2): the pack's jobs are those counts spread by tier 0's proxy inside each unit, plus the World Bank's jobs a resident the table lacks, spread over the pack (`admin_totals.py jobs <ISO2>` shows it on built packs; `check` reads the table's join). Configs: ID, PH, KH, NZ, IN, TR, CO, EG, LA, IR, PK, AZ, UZ, IQ, KW, QA, MA, RU, TH, KG, VN, PE, CL, SA, OM, KR. Where the census comes by settlement with points and no unit polygons carry its codes, sum the settlements into OSM's admin relations by point (Russia, `tools/country/russia_census.py`). Switch a country on with `"module": "admin_totals"`
    in its `ZONE_RULES` row and ARCHETYPE C; a built row takes it only when rebuilt (status planned, which clears its
-   signal cache), and its `pop_vs_plan` is relaxed with the census figure. Where GHSL is so wrong that the plan itself
-   zones on phantoms (Iran: counties split off a city given the city's whole count, a 1.17M "metro" on one), add
-   `"plan_people": "<ISO2>"` to the rule too: the planner's pixels take the same spread (`world_plan.Pop.plan_people`;
-   pair it with mode shares and the whole country as `hold`, as IR, so plan and packs agree; T-3763).
+   signal cache), and its `pop_vs_plan` is relaxed with the census figure. The plan zones on the same totals: the
+   planner's 1 km pixels in every country whose rows take the module are scaled unit by unit to the config's totals
+   (`world_plan.census_isos`, `Pop.plan_people`; T-3763, T-2296), so a zone's plan people are what its pack will hold
+   (Turkey's GHSL had 0.84M in Adana's four urban ilce against the register's 2.01M). Zones already built change only
+   when the country is replanned (`zones --replan`).
 4. Everything else (jobs by small area, commute flows, travel surveys, schools): not in the first pass.
 
 National figures, every archetype: call `tier0.worldbank(<ISO2>)` and `tier0.tertiary_share(<ISO2>)` for each country
 before the run. A tertiary share of None parks every zone with a campus on `university_rate`: find a national count
-for `tier0.NATIONAL_TERTIARY` (Bolivia's, T-3620), or relax those rows after the gate as Venezuela's (T-3399).
+for `country_rules.NATIONAL_TERTIARY` (Bolivia's, T-3620), or relax those rows after the gate as Venezuela's (T-3399).
    Record what you found in the register (N, G or ?) and file a P3 task for anything usable.
 
 An official server that refuses scripts: look for a mirror for 15 minutes, then put the URL in the notes
@@ -75,7 +77,7 @@ archetype.
 
     <tw>\pipeline\world_run.py step world_plan zones --countries XX --out <kit>\xx.json > artifacts\trainworld\t###-dry.log 2>&1
 
-Pick the zone rule from what the dry run shows (`world_plan.ZONE_RULES`, docs/zones.md 2):
+Pick the zone rule from what the dry run shows (`country_rules.ZONE_RULES`, docs/zones.md 2; all per-country tables live in `pipeline/country_rules.py`):
 
 | The dry run shows | Rule |
 |---|---|
@@ -118,7 +120,7 @@ Rule keys a new country may need (T-2294, T-2295):
   notes/T-2702.md did; smaller ones join a row rebuilt anyway.
 
 **Units drawn around the others** (Egypt's 14 "Zemam Out", each governorate's desert: GHSL's valley-edge villages fell
-into them, making desert zones of village strips and rings round the valley zones): name them in `world_plan.ABSORB`,
+into them, making desert zones of village strips and rings round the valley zones): name them in `country_rules.ABSORB`,
 which splits them among the units they wrap (T-2965). Metro rows naming them lose those units by hand under the plan
 lock before the dry run, or the zones step stops on a missing unit.
 
@@ -132,13 +134,13 @@ census): a row under about a third of its census is held too, the rest shipped l
 the census has small areas (the Philippines' barangays, T-1738 13), else by province. Hold them on the live plan before
 the run: a row held after its gate is still registered, the join solves it with its group, and the market step then
 fails on it (Indonesia's yai). Where the wrong units share a zone with right ones, holding the row holds those too: give
-the country census totals with `plan_people` instead (section 1.3), so the plan zones on the census as well. A census
+the country census totals instead (section 1.3), which the plan zones on as well. A census
 with a permanent (de jure) and an existing (de facto) column takes the existing one: Azerbaijan's permanent column
 counts the people displaced round Karabakh at home, and GHS-POP had spread them over the ruins (Kalbajar 104,510 against
 0 existing, T-3764). Phantom pixels inside districts whose totals hold (Afghanistan's 20,000-84,000 a pixel in district
 centres, against COD-PS 0.6-1.8) are left.
 
-**Land another side holds.** De facto lines are `world_plan.DE_FACTO` (real lines of control) and `LEFT_OUT` (a polygon
+**Land another side holds.** De facto lines are `country_rules.DE_FACTO` (real lines of control) and `country_rules.LEFT_OUT` (a polygon
 file; units mostly inside it are not zoned): occupied Ukraine, Abkhazia and South Ossetia (Natural Earth 4.1.0's
 breakaway polygons, T-3764). List each unit's share inside the polygons before the dry run: a unit the file fills a
 missing city into can pass a share of 0.5 (Gori, 51% with Tskhinvali, so Georgia's share is 0.8). Say in the report that
@@ -162,7 +164,8 @@ packs in grey); exit 1 when anything is flagged. Open the picture, fix every FLA
    inside its unit but off the town (a village or an outskirt: Konya, Erzurum, Veliky Novgorod, Tobolsk parked on
    the browser check with 0 riders) is FLAG off town: no GHS-UCDB urban centre of the row within 3 km of the origin,
    or no pixel within 3 km of it holding a tenth of the row's densest. Set it to the town's centre by hand (status
-   planned, rebuilt). Where lead units are named in another script (Russia's "городской округ" city okrugs),
+   planned, rebuilt). For a built row the origin is the pack's frame and stays; its registry `center` (where a jump
+   lands, the start) moves to the OSM city or town of its name with `checks/town_centres.py --apply` (T-3661). Where lead units are named in another script (Russia's "городской округ" city okrugs),
    the zone is named after the first Latin-script unit, often a district beside the city: name it after its lead
    city in zone-names.json.
 2. **Scattered units** (FLAG scattered): no row with towns (1,000 people) in parts over 100 km from all its
@@ -170,7 +173,7 @@ packs in grey); exit 1 when anything is flagged. Open the picture, fix every FLA
    (`world_plan.far_towns`, T-1984: "Unincorporated NT"); far islets with next to no one are a NOTE. Fix:
    the far unit to dead space. But when the flagged units are ordinary small units with parts hundreds of km
    apart (Malaysia's mukim: Pulai in Johor Bahru and in Kelantan), the geoBoundaries file has dissolved
-   same-named units into one feature: add the country to `world_plan.GB_SPLIT_FAR` (each far cluster its own
+   same-named units into one feature: add the country to `country_rules.GB_SPLIT_FAR` (each far cluster its own
    unit, T-1738) and dry run again. A unit's own islands holding under half its people (Gresik's Bawean) are a
    NOTE and stay: the planner keeps them too (`far_towns`, `FAR_SHARE`), and OSM's relation holds them anyway, so
    never split real islands.
@@ -193,7 +196,7 @@ packs in grey); exit 1 when anything is flagged. Open the picture, fix every FLA
    junctions); `setup_sim.py <kit> check` OK. It prints `TW_SIM_DIR` and `TW_CARGO_TARGET_DIR`: both go in
    every .cmd. `setup_sim.py <kit> refresh` after sim/ is committed again.
 8. **Reused ids** (NOTE reused id): the runner clears a planned row's old per-id caches itself (T-1743, T-1986);
-   only a cache it does not list (`world_run.ROW_CACHES`) needs deleting manually.
+   only a cache it does not list (`row_caches.ROW_CACHES`) needs deleting manually.
 
 9. **Phantom people** (FLAG phantom): a unit with a 1 km GHSL pixel of 20,000 or more that is a spike (its
    eight neighbours average under a fifth of it) in no urban centre, or in one first urban in 2020 or later:
@@ -266,7 +269,7 @@ Read the batch report and `world_run.py status`. For each parked row:
 |---|---|
 | `drive_factor_median` over 3.0 on a zone (it WARNs from 2.0 and fails only above 3.0; a metro fails above 2.0, T-1985) | open the row's routes: hills, gorges or islands (Yuanyang, Yunnan, 3.13), relax naming the ground; else a routing fault, leave parked and file a task |
 | `water_points_in_water` at 0.9 or more, the dry points in seasonal wetland | relax, naming the wetland |
-| `top_zone_jobs_share` up to 0.3 on a zone under 0.2M, or up to about 0.35 on a one-town zone or metro of any size (its top cell in the town's centre, not on a GHSL blob: Indonesia, North Africa) | relax |
+| `top_zone_jobs_share` over 0.35 (it fails only there) | a small island or a lone town whose centre holds its jobs (Marigot, Goražde): relax naming it. A top cell off the town's centre (a GHSL blob, a jobs table joined to one place): leave parked, file a task |
 | `mean_commute_km` on a zone over 20,000 km² | relax |
 | `pop_vs_plan` on a row with a census hook | relax with the census figure |
 | `pop_vs_plan` low on a zone beside a metro, the zone's origin inside the metro's outline | OSM's district relation gave part of the geoBoundaries unit to the metro: measure where its people went (the unit against both outlines, 100 m GHSL); if in the metro's pack, relax, and move the origin into the zone's own outline (Iraq's Tel Keppe, T-3763) |
@@ -280,8 +283,8 @@ Read the batch report and `world_run.py status`. For each parked row:
 | a build step error | an old cache (ZeroDivisionError in `osm_signal_line`): delete it. "Failed to open dataset": memory, rerun with fewer jobs. "park location coverage below 85%" now means 2.0 or more of park draw off the cells (T-1738): look at the build log's omitted places. Else a code fault: leave parked, file a task |
 | anything else | leave parked, file a task with the reason |
 
-Relax with `<tc>\setbuilt.py <ids> <check> "<reason>"` (it sets the rows built; `--dry` first shows
-what it would change), all at once, then one rerun (`run --rows <ids> --no-join`, detached, one wait as in
+Relax with `<tc>\setbuilt.py <ids> <check> "<reason>"` (`--dry` first shows
+what it would change; parked rows keep their pack and re-gate without rebuilding, T-5931), all at once, then one rerun (`run --rows <ids> --no-join`, detached, one wait as in
 5). A row that parks again stays parked with a task.
 
 Done when: every row is gated, dead space, or parked with a filed task.
@@ -291,7 +294,7 @@ Done when: every row is gated, dead space, or parked with a filed task.
 Only while no other run or join writes `data/packs`. Claim at least 6
 cores (a join on 2 timed out). A country whose built packs sum over 400,000 gravity zones (each pack's `zones` in
 `data/packs/<id>.json`; Brazil's 177 rows held 934,191) is refused by the solve and every row parks: before the join,
-give it `world_plan.SOLVE_REGIONS` (first-level units to regions of at most about 300,000, twin cities inside one),
+give it `country_rules.SOLVE_REGIONS` (first-level units to regions of at most about 300,000, twin cities inside one),
 a hand-built pack its entry in `intercity.SOLVE_REGION_PACKS`, and each row its `solve_region` under the plan lock. `<tc>\backup.py T### prejoin XX,<neighbours>`, then a `join.cmd` as the
 .cmd in 5:
 
@@ -306,8 +309,9 @@ Done when: `world_run.py status` shows the country's gated rows shipped.
 
 - `world_run.py status`: the country's rows shipped, dead space, or parked with a task each.
 - `<tc>\stale.py`: 0 market packs name a freed place.
-- `checks\zone_origins.py`: none of the country's rows over 25 km (a grouped zone's origin is measured from its
-  first unit, not its group: over 25 km there is fine when the origin is a town of the district it is named after).
+- `checks\zone_origins.py`: none of the country's rows over 25 km (a grouped zone's origin is measured from the union of
+  its own units, so only an origin outside every unit of the row is listed),
+  and no "centre outside its outline" line for the country's zones (a jump there lands in another zone, or none).
 - Load check on the biggest metro and one rural zone: `ROWS=<kit>\rows.json node <tw>\checks\city-browser.mjs`
   (rows from `world_run/<batch>/gate/<id>.row.json`) on your Vite: PASS, and the `-line.png` opened: the
   line runs through the town.
@@ -320,11 +324,15 @@ Done when: `world_run.py status` shows the country's gated rows shipped.
   and check the country's big cities are not all hard (docs/zones.md "Start tiers").
 - Smoke 22 of 22 on your Vite; the real save's rail trips within 0.1% of the figure in your brief, or the
   difference explained.
-- Names: zones named after a rural unit that hold a town take the town's name in
+- Names: a zone holding an urban centre of 100,000 is named after it by the planner (UCDB's name for the centre, which
+  can be a town in it, so only where a GHS-FUA of that name holds the centre); zones named after a rural unit that hold a smaller town take the town's name in
   `app/src/game/zone-names.json`, the unit's name as an alias; the country's line in
   `app/src/game/realms.json`. Write the names once the live plan is in (section 4), before the run: the gate's row
   files take the shown name, and a load check on a row file from before a rename waits for the old name in the top
   bar and fails after 10 minutes (the Philippines' Passi).
+- Leaderboards: run `node trainworld/tools/country_table.mjs` to update shonei-server's `trainworld_countries.json`,
+  `trainworld_regions.json` and `trainworld_continents.json` (and note the server needs a redeploy; without this, the
+  new country's cities do not count on its country, region or continent leaderboards).
 - Docs: the register row (packs, archetype, extract dates); DECISIONS.md for relaxations of a new kind and
   hand patches; demand-worldwide.md only if a rule changed; ARCHIVE line; task off TASKS.md.
 - Clean: the backups deleted, the kit's sim copy removed with `<tc>\setup_sim.py <kit> remove` (it takes
@@ -336,8 +344,8 @@ Done when: `world_run.py status` shows the country's gated rows shipped.
   (batch, PIDs, log, restart, next step) and hand back; a fresh agent takes the next stage.
 - A fault in shared pipeline code needing more than a small fix, or a third of the rows parked on one
   reason: stop the run (STOP file), file the task, hand back.
-- A join unit's solve passing two hours, or a choice that changes what the game is: hand back with the
-  question. Rail facts, zone shapes and names are yours to decide.
+- A join unit's solve passing two hours, or a choice reaching past this country (a new kind of data, a rule other
+  countries would follow): hand back with the question. Rail facts, zone shapes and names are yours to decide.
 
 ## Notes template
 

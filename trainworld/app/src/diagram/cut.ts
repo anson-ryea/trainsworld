@@ -4,6 +4,10 @@
 // stub drawn there. Stations outside are no stations to the graph, so nothing passed or beside outside is drawn. The
 // graph is then built from these runs and their track alone, exactly as a network of only them would be. Pure: no DOM.
 
+import { M_PER_DEG } from "../game/frame";
+import { runWindowsOf } from "../map/lineRows";
+import type { RunRows } from "../map/runRows";
+
 /** how far along the track past a cut end its way is measured (local units, about a metre each): the next stop if nearer */
 const PROBE = 3000;
 const NO_COMPLEX = 0xffffffff;
@@ -14,6 +18,11 @@ export interface CutLineIn {
   ok: boolean;
   path: number[];
   stops: number[];
+  /** T-4669 / T-4814: where each stop sits along the path, in metres (`ClockLine.stopS`, run 0), and run rows (for run 0's
+   * windows): to place a stop at a station beside the track */
+  stopS?: [number[], number[]];
+  runRows?: RunRows;
+  windows?: number[];
   bus?: { routeLL: number[]; stops: { id: number; lng: number; lat: number; station: number }[] };
 }
 /** a run: the line's fields with its own path and stops, and where it starts in the line's stops */
@@ -38,7 +47,7 @@ function way(x0: number, y0: number, x1: number, y1: number): [number, number] |
  * members is); `insideStops`: the bus and ferry stops in them, by id. `ends` each edge's nodes, `pts` each edge's local
  * points (x, y, z triples from a to b). Null when no run has two stops, so the caller draws the whole network.
  */
-export function cutLines<L extends CutLineIn>(lines: readonly L[], ends: ReadonlyMap<number, { a: number; b: number }>, pts: ReadonlyMap<number, Float32Array>, complexOf: Uint32Array, inside: ReadonlySet<number>, insideStops: ReadonlySet<number>): CutResult<L> | null {
+export function cutLines<L extends CutLineIn>(lines: readonly L[], ends: ReadonlyMap<number, { a: number; b: number; lengthM?: number }>, pts: ReadonlyMap<number, Float32Array>, complexOf: Uint32Array, inside: ReadonlySet<number>, insideStops: ReadonlySet<number>): CutResult<L> | null {
   const inCx = new Set<number>();
   for (const n of inside) if (n < complexOf.length && complexOf[n] !== NO_COMPLEX) inCx.add(complexOf[n]);
   const cx = complexOf.slice();
@@ -73,15 +82,44 @@ export function cutLines<L extends CutLineIn>(lines: readonly L[], ends: Readonl
       nodes.push(back ? e.a : e.b);
     }
     const same = (a: number, b: number) => a === b || (a < complexOf.length && b < complexOf.length && complexOf[a] !== NO_COMPLEX && complexOf[a] === complexOf[b]);
+    const keyOf = (s: number) => (s < complexOf.length && complexOf[s] !== NO_COMPLEX ? `c${complexOf[s]}` : s);
+    const onPath = new Set<number | string>(nodes.map(keyOf));
     const at = new Int32Array(n).fill(-1);
     for (let s = 0, k = 0; s < n && nodes.length; s++) {
+      // (a stop at a station beside the track is on no path node: placed by its metres below)
+      if (!onPath.has(keyOf(l.stops[s]))) continue;
       while (k < nodes.length && !same(nodes[k], l.stops[s])) k++;
       if (k >= nodes.length) break;
       at[s] = k;
       // a next stop in the same complex may be met at the same node
-      if (s + 1 < n && !same(l.stops[s + 1], l.stops[s])) k++;
+      let t = s + 1;
+      while (t < n && !onPath.has(keyOf(l.stops[t]))) t++;
+      if (t < n && !same(l.stops[t], l.stops[s])) k++;
     }
-    if (at.some((k) => k < 0)) continue; // a stop off its path: left out, the line drawn whole only when all inside (above)
+    // T-4669: a stop beside the track is in the path entry its metres fall in; a run starts at that entry's start and ends at
+    // its end, so the graph, which finds the stops along the path, has the stop's place in it
+    const beside = new Int32Array(n).fill(-1);
+    const sm = l.stopS?.[0];
+    /** the metres along the path to each entry's start, whole only when every entry's length is known */
+    const cum = [0];
+    const w = l.windows ?? runWindowsOf(l.runRows, l.path);
+    if (nodes.length && sm?.length === n) {
+      for (let k = 0; k < l.path.length; k++) {
+        const len = ends.get(l.path[k] >> 1)?.lengthM;
+        if (len === undefined) { cum.length = 1; break; }
+        cum.push(cum[k] + len * ((w[k * 2 + 1] ?? 1) - (w[k * 2] ?? 0)));
+      }
+      if (cum.length === l.path.length + 1) {
+        for (let s = 0; s < n; s++) {
+          if (at[s] >= 0 || onPath.has(keyOf(l.stops[s]))) continue;
+          let e = 0;
+          while (e + 1 < l.path.length && cum[e + 1] <= sm[s]) e++;
+          beside[s] = e;
+        }
+      }
+    }
+    if (l.stops.some((_, s) => at[s] < 0 && beside[s] < 0)) continue; // a stop off its path: left out, the line drawn whole only when all inside (above)
+    const lo = (s: number) => (beside[s] >= 0 ? beside[s] : at[s]), hi = (s: number) => (beside[s] >= 0 ? beside[s] + 1 : at[s]);
     /** the way the track goes from path node k, walking `step` (+1 or -1) up to node `to` or about PROBE */
     const goes = (k: number, step: number, to: number): [number, number] | null => {
       let x0 = NaN, y0 = 0, fx = NaN, fy = 0;
@@ -100,8 +138,12 @@ export function cutLines<L extends CutLineIn>(lines: readonly L[], ends: Readonl
     };
     for (const [i, j] of runs) {
       if (j === i) continue;
-      const run = { ...l, stops: l.stops.slice(i, j + 1), path: l.path.slice(at[i], at[j]), from: i } as CutRun<L>;
-      const A = i > 0 ? goes(at[i], -1, at[i - 1]) : null, B = j < n - 1 ? goes(at[j], 1, at[j + 1]) : null;
+      if (lo(i) > hi(j)) continue;
+      // (`windows` sliced to the run's path entries; its stops' metres from its own start)
+      const stopS = sm && cum.length === l.path.length + 1 ? [sm.slice(i, j + 1).map((m) => m - cum[lo(i)]), []] : undefined;
+      const runWin = w.length ? w.slice(lo(i) * 2, hi(j) * 2) : undefined;
+      const run = { ...l, stops: l.stops.slice(i, j + 1), path: l.path.slice(lo(i), hi(j)), from: i, stopS, runRows: undefined, ...(runWin ? { windows: runWin } : {}) } as CutRun<L>;
+      const A = i > 0 ? goes(lo(i), -1, lo(i - 1)) : null, B = j < n - 1 ? goes(hi(j), 1, hi(j + 1)) : null;
       if (A) run.cutA = A;
       if (B) run.cutB = B;
       take(run);
@@ -143,7 +185,7 @@ export function busRuns<S extends BusStop>(b: { routeLL: number[]; stops: S[] },
   }
   /** the way the route goes from stop i, walking `step` (+2 or -2) up to stop `to` or about PROBE metres */
   const goes = (i: number, step: number, to: number): [number, number] | null => {
-    const r = b.routeLL, x0 = b.stops[i].lng, y0 = b.stops[i].lat, c = Math.cos((y0 * Math.PI) / 180), lim = (PROBE / 111_320) ** 2;
+    const r = b.routeLL, x0 = b.stops[i].lng, y0 = b.stops[i].lat, c = Math.cos((y0 * Math.PI) / 180), lim = (PROBE / M_PER_DEG) ** 2;
     let q = at[i];
     for (let k = at[i] + step; step > 0 ? k <= at[to] : k >= at[to]; k += step) {
       q = k;

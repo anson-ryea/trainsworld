@@ -2,7 +2,7 @@
 
 One fare curve covers the whole network. It says what a trip of a given length costs, and you set it in the Money tab.
 
-**The curve** is three points in the Money tab: a base fare for a trip of no length, then a fare at 20 km and one at 100 km. The Advanced fares panel, opened from the Money tab, can give it anywhere from one point (one flat fare for every trip) to 12; two points 0.1 km apart make a step, so a curve can be a staircase of fare bands. Between points it runs in straight lines, and past the last it keeps the same slope. A point can't be cheaper than the one before, so a fare never falls as a trip gets longer and never goes under the base. No point can go over 1,000 (US$, before a country's scale).
+**The curve** is three points in the Money tab: a base fare for a trip of no length, then a fare at 20 km and one at 100 km. The Advanced fares panel, opened from the Money tab, can give it anywhere from one point (one flat fare for every trip) to 50; two points 0.1 km apart make a step, so a curve can be a staircase of fare bands. Between points it runs in straight lines, and past the last it keeps the same slope. A point can't be cheaper than the one before, so a fare never falls as a trip gets longer and never goes under the base. No point can go over 1,000 (US$, before a country's scale).
 
 A new game starts with a base of US$2.5 where you start in the US. The fare at 20 km is about 2.6 times the base, and at 100 km about 9.0 times.
 
@@ -10,9 +10,11 @@ A new game starts with a base of US$2.5 where you start in the US. The fare at 2
 
 **Fares by city.** The Advanced fares panel can switch the multiples from countries to cities, one or the other. Then each city has its own multiple, a city you haven't set charges its country's default, and the country multiples you set are kept for when you switch back but not used.
 
-A trip that changes lines still pays the curve once, on its whole length. Each part of it pays the scale of the country (or city) it leaves from: the base fare at the stop where it boards, each stretch at the stop where that stretch starts.
+A trip that changes lines still pays the curve once, on its whole length, and costs the same in both directions. The base fare uses the average of the scales at the first and last stops, each stretch uses the average of the scales at its two stops, and riders weigh that same fare when choosing whether to ride and which route to take.
 
 **Faster lines.** A line with high-speed trains charges the part of the curve above the base times 1.25, unless you set another. A ferry line has its own multiplier by boat size, 1.5 for small boats and 1 for medium and large ones to start ([ferries](ferries.md)). A bus line's is 0.8 and a BRT line's 1. Any one line can also get its own fare multiple, from nothing up to 10 (refused if it would push the base fare over $1,000), at the bottom of its panel; it works the same way, on top of the others, and it scales the base too. The base is paid once a trip, times the highest multiple among the lines the trip rides, so a trip that changes onto a dearer line pays that line's base.
+
+**Limited express lines.** To run a Japanese-style limited express on regular track, copy a local line, take out the stations it skips, add [passing tracks](station-upgrades.md) or [four tracks](tracks.md) so it doesn't get stuck behind slower trains ([slower trains](slower-trains.md)), and raise its fare multiple for the surcharge. Riders weigh the time it saves against the extra fare, so it draws riders where skipping stops makes a real difference or when the local is crowded.
 
 **Making a long high-speed line pay.** Most of what a high-speed line spends goes on running its trains, and that grows with every car and every train an hour. Fares barely move until the trains fill. A line from Tokyo to Osaka with sixteen cars every ten minutes loses money every day. The same line with five or eight cars makes a profit with the same riders. Start with five to eight cars and a train every twenty to thirty minutes, and add cars or trains when the line panel shows full trains. "Losing money" here is the daily profit in the profitability map and the Finances tab, fares minus running and upkeep. Paying back the building cost takes far longer.
 

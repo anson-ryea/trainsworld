@@ -2,7 +2,7 @@
 // game hour of each period and kind of day, and the timetable a running cost per hour of each
 // demand level; this turns those period tables into each clock hour's amount:
 // - fares, rides and points follow the boarding account's arrivals over the period (the in-period
-//   shapes of sim/src/track/boarding.rs, copied here: `SHAPE`, `shape_cum`, `shape_strength`);
+//   shapes of sim/src/shared/mod.rs, copied here: `SHAPE`, `shape_cum`, `shape_strength`);
 // - fares and points land when the ride ends, and running costs as the trains run: a trailing
 //   window as long as a typical one-way run, so a timetable or day change ramps over it.
 // A period's total and the money over any run of whole days stay what the tables give. Plain
@@ -11,7 +11,8 @@
 import { PERIODS } from "./periods";
 import { dayKindOf, type DayKind } from "./days";
 
-const enum Shape { Tent, Falling, Valley }
+const Shape = { Tent: 0, Falling: 1, Valley: 2 } as const;
+type Shape = (typeof Shape)[keyof typeof Shape];
 /** boarding.rs `SHAPE`, in PERIODS order */
 const SHAPE: Shape[] = [Shape.Tent, Shape.Tent, Shape.Tent, Shape.Falling, Shape.Valley];
 
@@ -49,7 +50,8 @@ export function between(per: PerHour, c: number[][] | null, u0: number, u1: numb
   for (let u = u0; u < u1;) {
     const day = Math.floor(u / 86400), k = kindOf(day);
     const s = (u - day * 86400) / 3600;
-    const p = PERIODS.findIndex((x) => s >= x.from && s < x.to);
+    let p = -1;
+    for (let q = 0; q < PERIODS.length; q++) if (s >= PERIODS[q].from && s < PERIODS[q].to) { p = q; break; }
     const P = PERIODS[p], a = day * 86400 + P.from * 3600, len = (P.to - P.from) * 3600;
     const end = Math.min(u1, a + len);
     const v = per(k, p);

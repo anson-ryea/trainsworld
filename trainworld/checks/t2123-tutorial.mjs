@@ -11,7 +11,7 @@
 //   node trainworld/checks/t2123-tutorial.mjs [url]     (about 4 minutes)
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ARTIFACTS, GL, NOISE, launchChrome, collectErrors } from './lib.mjs';
+import { GAME_NAVIGATION, ARTIFACTS, GL, NOISE, launchChrome, collectErrors } from './lib.mjs';
 
 const BASE = process.argv[2] ?? 'http://localhost:6161/';
 const OUT = join(ARTIFACTS, 't2123');
@@ -60,7 +60,7 @@ const startGame = async (page) => {
   try {
     const page = await chrome.ctx.newPage();
     collectErrors(page, errors, NOISE);
-    await page.goto(`${BASE}?debug=1&demandWorkers=1&v=${Date.now()}`);
+    await page.goto(`${BASE}?debug=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
     await page.waitForSelector('.start-menu .new-game', { timeout: 180000 });
     const label = await page.textContent('.start-menu .new-game .start-new');
     check(label === 'Start in New York', `the start button reads "${label}"`);
@@ -161,8 +161,8 @@ const startGame = async (page) => {
       const pts = [[-73.99, 40.73], [-73.98, 40.75], [-73.97, 40.77], [-73.955, 40.79]].map(([a, b]) => { const p = tw.lngLatToPack(a, b); return [p.x, p.y]; });
       const near = (p) => { let best = null, bd = 1e12; for (const n of tw.world.value.nodes.values()) { const d = Math.hypot(n.x - p[0], n.y - p[1]); if (d < bd) { bd = d; best = n.id; } } return best; };
       const pause = (ms) => new Promise((d) => setTimeout(d, ms));
-      await c.edit({ op: 'route', from: { kind: 'free', x: pts[0][0], y: pts[0][1], level: -1 }, to: { kind: 'free', x: pts[1][0], y: pts[1][1], level: -1 }, pis: [], single: false });
-      for (let k = 2; k < pts.length; k++) { await pause(400); await c.edit({ op: 'route', from: { kind: 'node', node: near(pts[k - 1]) }, to: { kind: 'free', x: pts[k][0], y: pts[k][1], level: -1 }, pis: [], single: false }); }
+      await c.edit({ op: 'route', from: { kind: 'free', x: pts[0][0], y: pts[0][1], level: -1 }, to: { kind: 'free', x: pts[1][0], y: pts[1][1], level: -1 }, pis: [], tracks: 2 });
+      for (let k = 2; k < pts.length; k++) { await pause(400); await c.edit({ op: 'route', from: { kind: 'node', node: near(pts[k - 1]) }, to: { kind: 'free', x: pts[k][0], y: pts[k][1], level: -1 }, pis: [], tracks: 2 }); }
       await pause(700);
       for (const p of pts.slice(0, 3)) { await c.edit({ op: 'addStation', at: { kind: 'node', node: near(p) }, platform: 200, name: '' }); await pause(300); }
       await c.edit({ op: 'constructAll' });
@@ -199,7 +199,7 @@ const startGame = async (page) => {
     check((await stepNow(page)) === 'trains', `the second card starts with trains (${await stepNow(page)})`);
     await shotCard(page, '08-card-two');
     const mod = (fn, arg) => page.evaluate(async ([src, arg]) => (0, eval)(src)(await import('/src/game/world.ts'), arg), [fn.toString(), arg]);
-    await mod((w, id) => w.setTrainCount(id, 'high', 4), L);
+    await mod((w, id) => w.setRowCount(id, 0, 4), L);
     await page.waitForTimeout(1500);
     const t1 = await page.evaluate((id) => window.tw.world.value.lineStats[id]?.trainsNeeded, L);
     check(JSON.stringify(t1) === '[4,0,0]', `4 trains at High leave Medium and Low at 0 (${t1})`);
@@ -224,7 +224,7 @@ const startGame = async (page) => {
     await page.waitForTimeout(1500);
     check(await ringOn(page, '[data-guide="levels"]'), 'the levels step ripples the Medium stepper');
     await shotCard(page, '11-levels-step');
-    await mod((w, id) => { w.setTrainCount(id, 'medium', 2); w.setTrainCount(id, 'low', 1); }, L);
+    await mod((w, id) => { w.setRowCount(id, 1, 2); w.setRowCount(id, 2, 1); }, L);
     check(await waitStep(page, 'traffic', 10000), `trains at every level tick (now ${await stepNow(page)})`);
     await page.waitForTimeout(1500);
     check(await ringOn(page, '[data-guide="traffic"]'), 'the traffic step ripples Traffic');
@@ -258,7 +258,7 @@ const startGame = async (page) => {
   try {
     const page = await chrome.ctx.newPage();
     collectErrors(page, errors, NOISE);
-    await page.goto(`${BASE}?debug=1&demandWorkers=1&v=${Date.now()}`);
+    await page.goto(`${BASE}?debug=1&demandWorkers=1&v=${Date.now()}`, GAME_NAVIGATION);
     await page.waitForSelector('.start-menu .new-game', { timeout: 180000 });
     await page.click('.new-game-map');
     check((await page.textContent('.start-menu .new-game .start-new')) === 'Start', 'Choose on map: the button reads Start');

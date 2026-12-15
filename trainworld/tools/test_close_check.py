@@ -1,0 +1,259 @@
+"""Unit tests for close_check.py, the done / not done check before archiving (T-5851), with fake reviewers.
+
+Run from the maps root:
+    venv\\Scripts\\python.exe -m unittest trainworld/tools/test_close_check.py
+"""
+import os
+import subprocess
+import sys
+import unittest
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import testroot  # noqa: E402
+import close_check  # noqa: E402
+import reports  # noqa: E402
+import tasks  # noqa: E402
+
+TASKS_MD = (
+    "# Tasks\n\n## Interface\n\n"
+    "- T-7 [P2] {L:checks} Some task\n  - Context: x.\n  - Goal: The thing works.\n"
+    "- T-8 [P2] {L:checks} The y half\n  - Context: split.\n  - Goal: Finish the y half.\n"
+)
+ARCHIVE_MD = "# Archive\n\n" + tasks.ARCHIVE_ANCHOR + "\n"
+
+
+def answering(text, log):
+    def run(brief, patch, out):
+        log.append((brief, patch, out))
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(f"Evidence.\n\n{text}\n", encoding="utf-8")
+    return run
+
+
+def failing(log):
+    def run(brief, patch, out):
+        log.append((brief, patch, out))
+        return "exit 1: quota"
+    return run
+
+
+class CloseCheck(unittest.TestCase):
+    def setUp(self):
+        self.tw = testroot.make(self)
+        self.maps = self.tw.parent
+        (self.tw / "TASKS.md").write_text(TASKS_MD, encoding="utf-8")
+        (self.tw / "ARCHIVE.md").write_text(ARCHIVE_MD, encoding="utf-8")
+        self.r = tasks.Root(str(self.tw))
+        self.tree = self.maps / ".tw-trees" / "t7"
+        game = self.tree / "trainworld" / "app" / "src" / "game"
+        game.mkdir(parents=True)
+        (self.tree / "trainworld" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        self.drawing = game.parent / "draw.ts"
+        self.drawing.write_text("", encoding="utf-8")
+        (game / "registry.json").write_text("{}\n", encoding="utf-8")
+        self.git("init", "-q", "-b", "master")
+        self.git("add", ".")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+        (self.tree / "trainworld" / "a.py").write_text("x = 2\n", encoding="utf-8")
+        (self.tree / "trainworld" / "new.py").write_text("y = 1\n", encoding="utf-8")
+        (game / "registry.json").write_text('{"copied": 1}\n', encoding="utf-8")
+        (self.tree / "trainworld" / "notes").mkdir()
+        (self.tree / "trainworld" / "notes" / "T-7.md").write_text("# T-7\n", encoding="utf-8")
+        self.log = []
+
+    def git(self, *args, env=None):
+        subprocess.run(["git", "-C", str(self.tree), *args], check=True, capture_output=True, env=env)
+
+    def commit(self, msg, iso_time):
+        env = dict(os.environ, GIT_AUTHOR_DATE=iso_time, GIT_COMMITTER_DATE=iso_time)
+        self.git("add", ".")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg, env=env)
+
+    def check(self, reviewers=None, rest=None, skip=None, notes=None):
+        return close_check.check(self.r, "T-7", str(self.tree), notes=notes, rest=rest, skip=skip, reviewers=reviewers,
+                                 maps=str(self.maps), today=date(2026, 12, 8))
+
+    def test_unserved_goal_does_not_refuse_task(self):
+        (self.tw / "GOALS.md").write_text("## Track\n5. Stay put.\n", encoding="utf-8")
+        (self.tw / "TASKS.md").write_text(TASKS_MD.replace("{L:checks}", "{L:checks} {goal:T5}"), encoding="utf-8")
+        finding = "goal T5 still untrue: edits move it; held by nobody"
+        code, msg = self.check([("Neon", answering(finding + "\nfurther away: none\ndone", self.log))])
+        self.assertEqual((code, msg), (0, "Close check (Neon): done. " + finding))
+        text = Path(self.log[0][0]).read_text(encoding="utf-8")
+        for want in ("Stay put.", "Context: x.", "Context: split.", "Finish the y half.", "goal T5 still untrue:"):
+            self.assertIn(want, text)
+
+    def test_regression_refuses_even_without_tags_or_with_rest(self):
+        (self.tw / "GOALS.md").write_text("## Track\n5. Stay put.\n## Lines\n2. No gaps.\n", encoding="utf-8")
+        finding = "further away: L2 edits now leave gaps"
+        code, msg = self.check([("Neon", answering(finding + "\ndone", self.log))], rest="T-8")
+        self.assertEqual(code, 1)
+        self.assertIn("not done: " + finding, msg)
+        text = Path(self.log[0][0]).read_text(encoding="utf-8")
+        for want in ("Goal T5: Stay put.", "Goal L2: No gaps.", "further away:"):
+            self.assertIn(want, text)
+
+    def test_rules_omission_refuses_even_with_rest(self):
+        for root, text in [(self.tw, "Old rule here"), (self.tree / "trainworld", "New rule")]:
+            (root / "docs").mkdir(exist_ok=True)
+            (root / "docs" / "track-rules.md").write_text(text, encoding="utf-8")
+        finding = "further away: T8 missing turn, runs.rs#turn"
+        code, msg = self.check([("Neon", answering(finding + "\ndone", self.log))], rest="T-8")
+        self.assertEqual(code, 1)
+        self.assertIn(finding, msg)
+        brief = Path(self.log[0][0]).read_text(encoding="utf-8")
+        for part in ("3 words on master, 2 in the tree", "removed or reworded", "further away: T8"):
+            self.assertIn(part, brief)
+
+    def test_rules_question_for_linked_app_diff(self):
+        for root in (self.tw, self.tree / "trainworld"):
+            (root / "docs").mkdir(exist_ok=True)
+            (root / "docs" / "track-rules.md").write_text('| R1 | x | rule | `app/draw.ts` | none yet |', encoding="utf-8")
+        self.git("add", "trainworld/docs/track-rules.md")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "page")
+        for changed in (False, True):
+            if changed:
+                self.drawing.write_text("draw()", encoding="utf-8")
+            self.check([("Neon", answering("done", self.log))])
+            brief = Path(self.log[-1][0]).read_text(encoding="utf-8")
+            self.assertEqual("further away: T8" in brief, changed)
+
+    def test_missing_pages_still_ask_for_track_code_or_page(self):
+        for name in ("wasm/tests/util.rs", "tests.rs", "runs_tests.rs", "runs.rs"):
+            question = close_check.rules_question(self.tree, self.tw, {"trainworld/sim/src/track/" + name})
+            self.assertEqual(bool(question), name == "runs.rs")
+        question = close_check.rules_question(self.tree, self.tw, {"trainworld/docs/track-rules.md"})
+        self.assertTrue(question)
+        self.assertNotIn("words", "".join(question))
+
+    def test_done_writes_patch_and_brief(self):
+        code, msg = self.check([("Neon", answering("**done**", self.log))])
+        self.assertEqual((code, msg), (0, "Close check (Neon): done."))
+        brief, patch, out = self.log[0]
+        self.assertTrue(out.endswith("close-check-T-7-2026-12-08.md"))
+        diff = Path(patch).read_text(encoding="utf-8")
+        self.assertIn("+x = 2", diff)
+        self.assertNotIn("registry.json", diff)
+        text = Path(brief).read_text(encoding="utf-8")
+        self.assertNotIn("further away: T8", text)
+        for want in ("- T-7 [P2] {L:checks} Some task", "- Goal: The thing works.", "trainworld/new.py", patch,
+                     str(self.tree / "trainworld" / "notes" / "T-7.md"), "\ndone\nnot done: <"):
+            self.assertIn(want, text)
+
+    def test_not_done_refuses_even_with_rest(self):
+        nd = answering("not done: the y half", self.log)
+        code, msg = self.check([("Neon", nd)])
+        self.assertEqual(code, 1)
+        self.assertIn("says not done: the y half (", msg)
+        self.assertIn('--left T-7 "<what is left>"', msg)
+        code, msg = self.check([("Neon", nd)], rest="T-8,T-99")
+        self.assertEqual(code, 1)
+        self.assertIn("--rest T-8,T-99 does not hold that missing item", msg)
+        brief = Path(self.log[-1][0]).read_text(encoding="utf-8")
+        for want in ("Open tasks holding the rest (what they hold is not missing):",
+                     "- T-8 [P2] {L:checks} The y half", "- Goal: Finish the y half.", "T-99 (not in TASKS.md)"):
+            self.assertIn(want, brief)
+        self.assertEqual(self.check([("Neon", answering("done", self.log))], rest="T-8"), (0, "Close check (Neon): done."))
+
+    def test_falls_back_once_when_neon_fails_or_answers_badly(self):
+        for neon in (failing(self.log), answering("VERDICT: PASS", self.log)):
+            code, msg = self.check([("Neon", neon), ("Claude Opus", answering("done", self.log))])
+            self.assertEqual((code, msg), (0, "Close check (Claude Opus, Neon failed): done."))
+            self.assertTrue(self.log[-1][2].endswith("close-check-T-7-2026-12-08-opus.md"))
+
+    def test_both_failing_refuses_and_skip_lands(self):
+        code, msg = self.check([("Neon", failing(self.log)), ("Claude Opus", failing(self.log))])
+        self.assertEqual(code, 1)
+        self.assertIn("Neon: exit 1: quota; Claude Opus: exit 1: quota", msg)
+        self.assertIn("--no-close-check", msg)
+        self.log.clear()
+        code, msg = self.check([("Neon", failing(self.log))], skip="agy down all evening")
+        self.assertEqual((code, msg, self.log), (0, "Close check skipped: agy down all evening.", []))
+
+    def test_code_written_uses_commit_and_other_model(self):
+        self.git("checkout", "-q", "-b", "tw/t7")
+        tree_plan = self.tree / "trainworld" / "notes" / "T-7-plan.md"
+        tree_plan.write_text("# Stale plan in tree\n", encoding="utf-8")
+        (self.tw / "notes").mkdir(exist_ok=True)
+        master_plan = self.tw / "notes" / "T-7-plan.md"
+        master_plan.write_text("# Plan\n\nCalls made mid-build: ...\n", encoding="utf-8")
+        self.commit("at code written", "2026-12-08T10:00:00Z")
+        (self.tree / "trainworld" / "a.py").write_text("x = 3\n", encoding="utf-8")
+        reports.Box(str(self.tw)).write({"id": "r-1", "at": "2026-12-08T10:00:05Z", "name": "t7", "task": "T-7",
+                                         "kind": "gemini", "text": "**Code written**\ncompiles"})
+        self.assertEqual([w for w, _ in close_check.reviewers_for("gemini", True)], ["Claude Opus", "Neon"])
+        self.assertEqual([w for w, _ in close_check.reviewers_for("claude", True)], ["Neon", "Claude Opus"])
+        self.assertEqual([w for w, _ in close_check.reviewers_for("gemini", False)], ["Neon", "Claude Opus"])
+
+        orig = close_check.REVIEWERS
+        close_check.REVIEWERS = [("Neon", answering("done", self.log)), ("Claude Opus", answering("done", self.log))]
+        try:
+            code, msg = self.check()
+        finally:
+            close_check.REVIEWERS = orig
+        self.assertEqual((code, msg), (0, "Close check (Claude Opus): done."))
+        brief = Path(self.log[0][0]).read_text(encoding="utf-8")
+        after = self.maps / "artifacts" / "trainworld" / "gemini" / "close-t7-T-7-after.patch"
+        self.assertIn(str(after), brief)
+        self.assertIn(os.path.normpath(str(master_plan)), brief)
+        self.assertNotIn(os.path.normpath(str(tree_plan)), brief)
+        self.assertIn("calls made mid-build sit at its top", brief)
+        self.assertIn("new special case, a changed rule, or something the plan did not have", brief)
+        after_diff = after.read_text(encoding="utf-8")
+        self.assertIn("+x = 3", after_diff)
+        self.assertNotIn("+x = 1", after_diff)
+
+    def test_brief_names_only_masters_plan(self):
+        (self.tw / "notes").mkdir(exist_ok=True)
+        master_plan = self.tw / "notes" / "T-7-plan.md"
+        master_plan.write_text("# Master plan\n", encoding="utf-8")
+        tree_plan = self.tree / "trainworld" / "notes" / "T-7-plan.md"
+        tree_plan.write_text("# Stale tree plan\n", encoding="utf-8")
+        master_shared = self.tw / "notes" / "T-9-plan.md"
+        master_shared.write_text("# Shared master plan\n", encoding="utf-8")
+        tree_shared = self.tree / "trainworld" / "notes" / "T-9-plan.md"
+        tree_shared.write_text("# Stale shared tree plan\n", encoding="utf-8")
+        code, msg = self.check([("Neon", answering("done", self.log))], notes="notes/T-9-plan.md")
+        self.assertEqual((code, msg), (0, "Close check (Neon): done."))
+        brief = Path(self.log[0][0]).read_text(encoding="utf-8")
+        self.assertIn(os.path.normpath(str(master_plan)), brief)
+        self.assertIn(os.path.normpath(str(master_shared)), brief)
+        self.assertNotIn(os.path.normpath(str(tree_plan)), brief)
+        self.assertNotIn(os.path.normpath(str(tree_shared)), brief)
+        self.assertIn("calls made mid-build sit at its top", brief)
+
+    def test_code_written_uncommitted_uses_review_patch_and_fallback_name(self):
+        rev_dir = self.maps / "artifacts" / "trainworld" / "claude-reviews"
+        rev_dir.mkdir(parents=True)
+        rev_patch = rev_dir / "diff-t7-20261208-100100.patch"
+        rev_patch.write_text("diff --git a/trainworld/a.py b/trainworld/a.py\n", encoding="utf-8")
+        reports.Box(str(self.tw)).write({"id": "r-1", "at": "2026-12-08T10:00:00Z", "name": "t7", "task": "T-7",
+                                         "kind": "gemini", "text": "Code written\ncompiles"})
+        code, msg = self.check([("Claude Opus", failing(self.log)), ("Neon", answering("done", self.log))])
+        self.assertEqual((code, msg), (0, "Close check (Neon, Claude Opus failed): done."))
+        brief = Path(self.log[0][0]).read_text(encoding="utf-8")
+        self.assertIn(str(rev_patch), brief)
+
+    def test_code_written_review_file_mtime_against_log(self):
+        self.git("checkout", "-q", "-b", "tw/t7")
+        self.commit("at code written", "2026-12-08T10:00:00Z")
+        (self.tree / "trainworld" / "a.py").write_text("x = 4\n", encoding="utf-8")
+        rev_dir = self.maps / "artifacts" / "trainworld" / "claude-reviews"
+        rev_dir.mkdir(parents=True)
+        cw_md = rev_dir / "t7-code-written.md"
+        cw_md.write_text("VERDICT: PASS\n", encoding="utf-8")
+        ts = datetime(2026, 12, 8, 10, 5, 0, tzinfo=timezone.utc).timestamp()
+        os.utime(cw_md, (ts, ts))
+        builder, rev, patch = close_check.code_written_info(self.r, "T-7", str(self.tree), str(self.maps))
+        self.assertEqual(builder, "gemini")
+        self.assertTrue(rev)
+        self.assertIsNone(patch)
+
+
+if __name__ == "__main__":
+    unittest.main()

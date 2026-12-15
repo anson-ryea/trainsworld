@@ -12,7 +12,7 @@ export function setClockDiagnosis(f: () => string) { clockLine = f; }
 /** T-4725: the page's last uncaught error or rejection and when. One thrown in a click (the start menu's pick) stops
  * what it was starting with nothing on screen and nothing else recording it, so a report has to carry it. */
 let pageError = "", pageErrorAt = 0;
-function notePageError(err: unknown, message?: string) {
+export function notePageError(err: unknown, message?: string) {
   const e = err instanceof Error ? err : null;
   const where = e?.stack?.split("\n").find((l) => /:\d+:\d+\)?$/.test(l.trim()))?.trim() ?? "";
   pageError = (e ? `${e.name}: ${e.message}` : String(message || err || "no message")) + (where ? ` (${where})` : ""); // i18n-ignore: for a report
@@ -31,10 +31,10 @@ export function stateReport(max = 1500): string {
   };
   return [
     `page open ${Math.round(performance.now() / 60000)} min`, // i18n-ignore
+    part("clock", clockLine),
     // T-4072: a game load still in hand: its last step, so a load that never ends says where
     part("load", loadStepNow),
     part("page error", pageErrorLine), // i18n-ignore
-    part("clock", clockLine),
     part("demand", demandDiagnosis),
   ].filter(Boolean).join("\n").slice(0, max);
 }

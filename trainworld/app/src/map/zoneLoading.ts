@@ -17,10 +17,10 @@ import type { GeoJSONSource, Map as MlMap } from "maplibre-gl";
 import { cityBoundary } from "../game/boundaries";
 import { activeCity, cityById, viewedZone, type CityId } from "../game/cities";
 import { cityDemandViews } from "../game/demand";
-import { loadFailure, loadLines, mapBlank, zoneLoads, zoneSteps } from "../game/loading";
+import { loadFailure, loadingHeld, loadLines, mapBlank, quietLoad, zoneLoads, zoneSteps } from "../game/loading";
 import { nearbyZones } from "../game/zones";
 import { zoneShown } from "../game/realms";
-import { LoadBar, loadingCardShown } from "../ui/LoadingScreen";
+import { LoadBar } from "./LoadBar";
 import { cityGeometry } from "./boundaryGeometry";
 import { firstSymbolId } from "./basemap";
 import { screenBounds } from "./labelLayout";
@@ -72,9 +72,17 @@ export function startZoneLoading(map: MlMap): () => void {
     return undefined;
   };
 
+  let viewW = map.getContainer().clientWidth, viewH = map.getContainer().clientHeight;
+  const onResize = () => {
+    const c = map.getContainer();
+    viewW = c.clientWidth; viewH = c.clientHeight;
+    place();
+  };
+
   /** Each bar at its zone's centre, held inside the part of the zone's extent that is on screen. */
   const place = () => {
-    const c = map.getContainer(), w = c.clientWidth, ht = c.clientHeight;
+    if (!bars.size) return;
+    const w = viewW, ht = viewH;
     for (const [id, el] of bars) {
       const s = shapes.get(id);
       if (!s) { el.style.display = "none"; continue; }
@@ -111,7 +119,8 @@ export function startZoneLoading(map: MlMap): () => void {
       if (s) fc.features.push({ type: "Feature", properties: { id }, geometry: s.geometry });
     }
     (map.getSource(SHADE) as GeoJSONSource | undefined)?.setData(fc);
-    const cardUp = loadingCardShown();
+    // (T-4110: a quiet reload shows the bars, with no card)
+    const cardUp = loadingHeld() && !quietLoad.value;
     shownBars = cardUp ? new Map<CityId, number>() : barsShown();
     for (const [id, el] of bars) if (!shownBars.has(id)) { render(null, el); el.remove(); bars.delete(id); }
     for (const id of shownBars.keys()) {
@@ -157,7 +166,7 @@ export function startZoneLoading(map: MlMap): () => void {
   if (map.isStyleLoaded()) add();
   // placed on every move, so a bar stays on its spot through a zoom
   map.on("move", place);
-  map.on("resize", place);
+  map.on("resize", onResize);
   const repick = () => { if (loads.size > MAX_BARS) draw(); else place(); };
   map.on("moveend", repick);
 
@@ -167,7 +176,8 @@ export function startZoneLoading(map: MlMap): () => void {
     const shown = cityDemandViews.value;
     const ids = new Set(loads.keys());
     if (!loadFailure.value) for (const id of nearbyZones.value) if (!shown.has(id) && zoneShown(id)) ids.add(id);
-    loadingCardShown(); // the bars follow the card
+    loadingHeld(); // the bars follow the initial load's hold
+    quietLoad.value;
     zoneSteps.value; // and their hovers the stage and time left
     const blank = mapBlank.value; // T-1051: no grey either while a game loads
     // T-350: only the zone in view takes the fill: every other zone already lies under the outside
@@ -190,7 +200,7 @@ export function startZoneLoading(map: MlMap): () => void {
     disposeShade();
     map.off("style.load", add);
     map.off("move", place);
-    map.off("resize", place);
+    map.off("resize", onResize);
     map.off("moveend", repick);
     for (const el of bars.values()) render(null, el);
     if (ticker) clearInterval(ticker);

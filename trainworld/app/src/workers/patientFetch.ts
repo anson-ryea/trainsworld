@@ -10,6 +10,12 @@ export const STALL_MS = 45_000;
 /** For the account's calls: a save going up (up to 4 MB) is sent before any header comes back, so a slow
  * upload must not count as silence */
 export const CLOUD_STALL_MS = 120_000;
+/** T-5641: a total cap, ms, on the clock worker's ground files (none over 0.6 MB), which edits and Construct wait on: a
+ * line trickling a byte every 40 s never trips the silence limit and would hold them for ever. 10 minutes is the
+ * largest, the world water, at 1 KB/s, a line too slow to play on; a slow line's download is never cut short. */
+export const GROUND_CAP_MS = 600_000;
+/** `patientFetch`, also given up GROUND_CAP_MS after it began */
+export const groundFetch = (input: string, init: RequestInit = {}) => patientFetch(input, { ...init, signal: AbortSignal.timeout(GROUND_CAP_MS) });
 
 export async function patientFetch(input: string, init: RequestInit = {}, stallMs = STALL_MS): Promise<Response> {
   const ctl = new AbortController();
@@ -54,4 +60,15 @@ export async function patientFetch(input: string, init: RequestInit = {}, stallM
   // the callers name the file by it in their errors
   Object.defineProperty(out, "url", { value: r.url });
   return out;
+}
+
+/** Cache a promise by key, forgetting it on rejection (transient failure) while keeping resolved values (including null for a missing file). */
+export function keepUnlessRejected<K, V>(cache: Map<K, Promise<V>>, key: K, make: () => Promise<V>): Promise<V> {
+  let p = cache.get(key);
+  if (!p) {
+    p = make();
+    cache.set(key, p);
+    p.catch(() => { if (cache.get(key) === p) cache.delete(key); });
+  }
+  return p;
 }

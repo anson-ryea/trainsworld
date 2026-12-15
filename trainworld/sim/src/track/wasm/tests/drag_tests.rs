@@ -69,10 +69,13 @@ fn a_click_keeps_the_track_drawn_before() {
 #[test]
 fn drag_several_blueprint_nodes() {
     let mut a = api();
+    a.set_auto_crossovers(false);
     let ends: Vec<f64> = free(0.0, 0.0).iter().chain(free(6000.0, 0.0).iter()).copied().collect();
     assert_eq!(a.add_route(&ends, &[], 2, false), 0);
     let e = a.edges_info()[0];
-    assert_eq!(a.add_station(2, e as u32, 4500.0, 0.0, 200, "Middle".into()), 0, "{}", a.issues());
+    // (a station splitting the line, as stations were placed before T-4037: a node of the drag; an anchor slides along its
+    // piece instead, anchor_tests)
+    assert_eq!(a.add_station(4, e as u32, 4500.0, 0.0, 200, "Middle".into()), 0, "{}", a.issues());
     let ends = [2.0, e, 1500.0, 0.0, 0.0, 0.0, 0.0, 3500.0, 1500.0, 0.0];
     assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
     let node_at = |a: &TrackApi, x: f64, y: f64| a.nodes_info().chunks(10).find(|c| (c[1] - x).abs() < 1.0 && (c[2] - y).abs() < 1.0).unwrap()[0] as u32;
@@ -85,8 +88,9 @@ fn drag_several_blueprint_nodes() {
     let at = |a: &TrackApi, n: u32| (a.w.net.node_x[n as usize], a.w.net.node_y[n as usize]);
     let edge_between = |a: &TrackApi, p: u32, q: u32| live_edges(a).into_iter().find(|&e| { let (ea, eb) = (a.w.net.edge_a[e as usize], a.w.net.edge_b[e as usize]); (ea == p && eb == q) || (ea == q && eb == p) }).unwrap();
     let (js, jb) = (edge_between(&a, j, s), edge_between(&a, j, b));
+    let wj = live_edges(&a).into_iter().find(|&e| e != js && e != jb && (a.w.net.edge_a[e as usize] == j || a.w.net.edge_b[e as usize] == j)).unwrap();
     let len = |a: &TrackApi, e: u32| a.w.net.edge_len[e as usize];
-    let (ljs, ljb, lwj) = (len(&a, js), len(&a, jb), len(&a, edge_between(&a, w, j)));
+    let (ljs, ljb, lwj) = (len(&a, js), len(&a, jb), len(&a, wj));
     let pis_jb = a.edge_pis(jb);
     let before: Vec<(f64, f64)> = [w, j, s, east, b].iter().map(|&n| at(&a, n)).collect();
     let (dx, dy) = (120.0, 250.0);
@@ -103,11 +107,11 @@ fn drag_several_blueprint_nodes() {
     assert!((len(&a, js) - ljs).abs() < 0.01 && (len(&a, jb) - ljb).abs() < 0.01, "track between moved nodes keeps its shape");
     let shifted = a.edge_pis(jb);
     assert_eq!(shifted.len(), pis_jb.len());
-    for c in 0..(pis_jb.len() - 1) / 8 {
-        let (i, k) = (1 + c * 8, 2 + c * 8);
+    for c in 0..(pis_jb.len() - 1) / EDGE_PI_N {
+        let (i, k) = (1 + c * EDGE_PI_N, 2 + c * EDGE_PI_N);
         assert!((shifted[i] - pis_jb[i] - dx).abs() < 0.01 && (shifted[k] - pis_jb[k] - dy).abs() < 0.01, "corners shift too");
     }
-    assert!((len(&a, edge_between(&a, w, j)) - lwj).abs() > 1.0, "track to a node that stays bends");
+    assert!((len(&a, wj) - lwj).abs() > 1.0, "track to a node that stays bends");
     assert_eq!(a.lines_info()[2], 1.0, "the line still works");
     assert_eq!(a.undo(), 0);
     let after: Vec<(f64, f64)> = [w, j, s, east, b].iter().map(|&n| at(&a, n)).collect();
@@ -118,11 +122,14 @@ fn drag_several_blueprint_nodes() {
 #[test]
 fn drag_blueprint_nodes() {
     let mut a = api();
+    a.set_auto_crossovers(false);
     // a 6 km line east, a station splitting it at 4.5 km, a branch from a junction at 1.5 km
     let ends: Vec<f64> = free(0.0, 0.0).iter().chain(free(6000.0, 0.0).iter()).copied().collect();
     assert_eq!(a.add_route(&ends, &[], 2, false), 0);
     let e = a.edges_info()[0];
-    assert_eq!(a.add_station(2, e as u32, 4500.0, 0.0, 200, "Middle".into()), 0, "{}", a.issues());
+    // (a station splitting the line, as stations were placed before T-4037: a node of the drag; an anchor slides along its
+    // piece instead, anchor_tests)
+    assert_eq!(a.add_station(4, e as u32, 4500.0, 0.0, 200, "Middle".into()), 0, "{}", a.issues());
     let ends = [2.0, e, 1500.0, 0.0, 0.0, 0.0, 0.0, 3500.0, 1500.0, 0.0];
     assert_eq!(a.add_route(&ends, &[], 2, false), 0, "{}", a.issues());
     let node_at = |a: &TrackApi, x: f64, y: f64| a.nodes_info().chunks(10).find(|c| (c[1] - x).abs() < 1.0 && (c[2] - y).abs() < 1.0).unwrap()[0] as u32;
@@ -187,16 +194,30 @@ fn drag_blueprint_nodes() {
     assert!(!a.issue_kinds().is_empty());
     assert_eq!(at(&a, east), (6000.0, 0.0));
 
-    // constructed track meeting there: it stays put
-    let e_wj = (0..a.w.net.edge_count() as u32).find(|&e| a.w.net.edge_ok(e) && { let d = a.w.net.edge_data(e).unwrap(); (d.a == w && d.b == j) || (d.a == j && d.b == w) }).unwrap();
+    // T-4864: constructed track meeting there stages its move in MovePlan while laid track stays put
+    let e_wj = (0..a.w.net.edge_count() as u32)
+        .find(|&e| {
+            a.w.net.edge_ok(e) && {
+                let d = a.w.net.edge_data(e).unwrap();
+                let other = if d.a == j { Some(d.b) } else if d.b == j { Some(d.a) } else { None };
+                other.is_some_and(|o| a.w.net.node_x[o as usize] < a.w.net.node_x[j as usize] - 1.0)
+            }
+        })
+        .unwrap();
     assert_eq!(a.construct(&[e_wj], &[]), 0, "{}", a.issues());
-    assert_ne!(a.move_node(j, 1700.0, -150.0), 0);
-    assert!(a.issue_kinds().contains("NodeInUse"));
+    let j0 = at(&a, j);
+    assert_eq!(a.move_node(j, 1700.0, -150.0), 0, "{}", a.issues());
+    assert!(a.has_move_plan());
+    assert_eq!(at(&a, j), j0);
+    assert_eq!(a.discard_move_plan(), 0);
     assert_eq!(a.move_node(b, 3600.0, 1600.0), 0, "a blueprint end elsewhere still moves: {}", a.issues());
-    // a constructed station stays put
+    // T-4864: dragging a constructed anchor station stages its slide in MovePlan while laid station stays put
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    assert_ne!(a.move_node(s, 4500.0, 250.0), 0);
-    assert_eq!(a.preview_move_node(s, 4500.0, 250.0)[0], 0.0);
+    let s0 = at(&a, s);
+    assert_eq!(a.preview_move_node(s, 4500.0, 250.0)[0], 1.0);
+    assert_eq!(a.move_node(s, 4500.0, 250.0), 0, "{}", a.issues());
+    assert!(a.has_move_plan());
+    assert_eq!(at(&a, s), s0);
 }
 
 /// T-2951: a point added to blueprint track, then dragged.
@@ -220,28 +241,30 @@ fn add_point_to_blueprint() {
     assert_eq!(a.undo(), 0);
     assert_eq!((count(&a), nodes(&a)), (e0, n0), "one undo takes the point away");
 
-    // the inspector's button: halfway
-    assert_eq!(a.add_point_middle(e), 0, "{}", a.issues());
-    assert!(a.nodes_info().chunks(10).any(|c| (c[1] - 3000.0).abs() < 0.01 && c[2].abs() < 0.01));
+    assert_eq!(a.add_point(e, 4000.0, 0.0), 0, "{}", a.issues());
+    assert!(a.nodes_info().chunks(10).any(|c| (c[1] - 4000.0).abs() < 0.01 && c[2].abs() < 0.01));
     assert_eq!(a.undo(), 0);
+    assert_eq!((count(&a), nodes(&a)), (e0, n0));
 
     // too near an end: refused, nothing changes
     assert_ne!(a.add_point(e, 2.0, 0.0), 0);
     assert!(a.issue_kinds().contains("SplitPoint"));
     assert_eq!((count(&a), nodes(&a)), (e0, n0));
 
-    // inside a station's platform: refused
+    // inside a station's platform (R41): accepted, platform runs across the joint, undo restores it
     assert_eq!(a.add_station(2, e, 4500.0, 0.0, 200, "S".into()), 0, "{}", a.issues());
     let (e1, n1) = (count(&a), nodes(&a));
     let on = (0..a.w.net.edge_count() as u32).find(|&x| a.w.net.edge_ok(x) && a.w.net.edge_data(x).unwrap().b != a.w.net.edge_data(x).unwrap().a && a.w.net.project(x, 4550.0, 0.0).1.abs() < 1.0 && a.w.net.project(x, 4550.0, 0.0).0 > 1.0).unwrap();
-    assert_ne!(a.add_point(on, 4550.0, 0.0), 0, "a point inside a platform is refused");
-    assert!(a.issue_kinds().contains("PlatformJoint"));
+    assert_eq!(a.add_point(on, 4550.0, 0.0), 0, "R41: a point inside a platform is accepted: {}", a.issues());
+    assert_eq!((count(&a), nodes(&a)), (e1 + 1, n1 + 1));
+    assert_eq!(a.undo(), 0);
     assert_eq!((count(&a), nodes(&a)), (e1, n1));
 
-    // constructed: refused
+    // constructed: splits cleanly in place (free, undoable, T-4864 M3)
     assert_eq!(a.construct_all(), 0, "{}", a.issues());
-    assert_ne!(a.add_point(e, 1000.0, 0.0), 0);
-    assert!(a.issue_kinds().contains("NodeInUse"));
+    assert_eq!(a.add_point(e, 1000.0, 0.0), 0, "{}", a.issues());
+    assert_eq!((count(&a), nodes(&a)), (e1 + 1, n1 + 1));
+    assert_eq!(a.undo(), 0);
     assert_eq!((count(&a), nodes(&a)), (e1, n1));
 }
 
@@ -251,15 +274,15 @@ fn add_point_to_blueprint() {
 fn t079_track_keeps_its_shape_until_reshaped() {
     let mut a = api();
     let (n0, n1, e) = (a.new_node_id(), a.new_node_id(), a.new_edge_id());
-    assert_eq!(a.set_node(n0, 0.0, 0.0, 0, false), 0);
-    assert_eq!(a.set_node(n1, 4000.0, 0.0, 0, false), 0);
+    assert_eq!(a.set_node(n0, 0.0, 0.0, 0.0, false), 0);
+    assert_eq!(a.set_node(n1, 4000.0, 0.0, 0.0, false), 0);
     // as T-079 stored it: fitted PIs with set radii, and the point clicked
-    let fitted = vec![Pi::new(1200.0, 380.0, 1500.0, 0), Pi::new(2800.0, 380.0, 1500.0, 0)];
-    let clicks = vec![Pi::new(2000.0, 300.0, 0.0, 0)];
-    let op = Op::Edge { id: e, data: Some(EdgeData { a: n0, b: n1, tracks: 2, pis: fitted.clone(), built: false, off: false, thru: clicks.clone(), crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }) };
+    let fitted = vec![Pi::new(1200.0, 380.0, 1500.0, Lv::of(0)), Pi::new(2800.0, 380.0, 1500.0, Lv::of(0))];
+    let clicks = vec![Pi::new(2000.0, 300.0, 0.0, Lv::of(0))];
+    let op = Op::Edge { id: e, data: Some(EdgeData { a: n0, b: n1, tracks: Tracks::new(2), pis: fitted.clone(), built: false, off: false, thru: clicks.clone(), kind: TrackKind::Regular, sep: false, day: 0, limit: 0, ramp: 0, bundle: Default::default() }) };
     assert!(a.w.apply(op).is_ok());
     let bytes = a.save();
-    assert_eq!(&bytes[..4], b"TWT4");
+    assert_eq!(crate::track::save::twt7_frame(&bytes), Some(crate::track::frame::FrameKind::Equirect));
     let mut b = api();
     assert!(b.load(&bytes));
     assert_eq!(b.edges_info(), a.edges_info(), "loads as it was");
@@ -276,4 +299,47 @@ fn t079_track_keeps_its_shape_until_reshaped() {
     assert_eq!(b.undo(), 0);
     assert_eq!(b.edge_render(0), a.edge_render(e), "undo brings the T-079 shape back");
     assert_eq!(b.edge_pis(0)[0], 1.0);
+}
+
+/// T-5656 (R14, R22): dragging track never moves a platform to the other side of its track. The `teardrop_tail` scene's
+/// K stands on the loop's arc where it runs due south, with an edge on the outer side of each track (left of the piece on
+/// its left track, right on its right). Its far corner nudged 50 m east then 50 m west, each time built, tilts the track
+/// under K either side of due south; each time K keeps the same edges on the same tracks, and the station's tracks are
+/// not spread apart (an edge moved between the tracks would make them an island).
+#[test]
+fn t5656_a_reshape_across_north_south_keeps_platform_edges() {
+    use crate::track::net::{PlatformAt, FACE_LEFT, FACE_RIGHT, FACE_SIDES};
+    use crate::track::wasm::test_util::scenes;
+    let s = scenes::teardrop_tail();
+    let (mut a, k) = (s.a, s.k);
+    let arc = scenes::piece_near(&a, 6000.0, 0.0);
+    let edges = |a: &TrackApi| {
+        let net = &a.w.net;
+        let mut v: Vec<(u8, u16)> = net
+            .node_platforms(k)
+            .filter_map(|p| match p.1.at() {
+                Some(PlatformAt::On { piece, key, face, .. }) if piece == arc => Some((net.edge_recs[arc as usize].slot_of(key)?, face & FACE_SIDES)),
+                _ => None,
+            })
+            .collect();
+        v.sort_unstable();
+        (v, net.station_spread(k).unwrap_or_default().len())
+    };
+    let at_start = edges(&a);
+    assert_eq!(at_start, (vec![(0, FACE_LEFT), (1, FACE_RIGHT)], 0), "K's edges face out");
+    // R41: the teardrop arc stays two pieces meeting at (6000, 0); moving the PI of K's half tilts the track under K
+    let pis0 = a.w.net.edge_data(arc).unwrap().pis;
+    let last = pis0.len() - 1;
+    let mut flat = Vec::with_capacity(pis0.len() * 4);
+    for x in [6050.0, 5950.0] {
+        flat.clear();
+        for (i, p) in pis0.iter().enumerate() {
+            flat.extend([if i == last { x } else { p.x }, p.y, p.radius, p.level.levels()]);
+        }
+        assert_eq!(a.set_edge_pis(arc, &flat), 0, "{}", a.issue_text());
+        assert_eq!(a.construct_all(), 0, "{}", a.issue_text());
+        let th = geom::pos_at(a.w.net.edge_pieces(arc), a.w.net.anchor_of(k).unwrap().1).2;
+        assert_eq!(th.cos() > 0.0, (x > 6000.0) == (pis0[last].y < 0.0), "the track under K tilts across due south for PI x = {x}");
+        assert_eq!(edges(&a), at_start, "PI at x = {x}");
+    }
 }

@@ -1,9 +1,9 @@
 // Number and time formatting for the UI. "−" (U+2212) for negatives, as in the mock.
 
 import { CURRENCY, isCurrency, roundTo, type CurrencySpec } from "./currency";
-import type { Level } from "./types";
+import { fifths, type Level } from "./types";
 import { display } from "./ui";
-import { language, t, tCompact, tDuration, tList, tNumber } from "../i18n";
+import { language, t, tCompact, tDuration, tDurationMin, tList, tMyriad, tNumber } from "../i18n";
 
 // one formatter each: `toLocaleString` makes a new one per call, 5-10 µs, which a panel of a few
 // thousand rows felt (T-1165)
@@ -31,12 +31,35 @@ export function compactOf(digits: string, scale: number, unit: string): string {
   return tCompact(Number(digits) * scale, digits.replace(/\D/g, "").replace(/^0+/, "").length);
 }
 
-/** 312000 -> "312k", 1.84e6 -> "1.84M"; "31.2万", "184万" in Japanese */
-export function count(n: number): string {
-  if (n >= 1e6) return compactOf((n / 1e6).toFixed(n >= 1e7 ? 1 : 2).replace(/\.?0+$/, ""), 1e6, "M");
-  if (n >= 1e3) return compactOf(String(Math.round(n / 1000)), 1e3, "k");
+const UNITS: [scale: number, unit: string][] = [[1e15, "Q"], [1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]];
+
+/** `v` to `sig` significant digits, two at least, whole from 10^sig up to 999: 1.049 -> "1.0", 1.149 -> "1.1", 12.4 -> "12",
+ * 125 -> "125"; 1243.7 (in 万) -> "1240". */
+export function figure(v: number, sig = 2): string {
+  const r = v >= 10 ** sig && v < 1000 ? Math.round(v) : Number(v.toPrecision(sig));
+  return r < 10 && Number.isInteger(r) ? r.toFixed(1) : String(r);
+}
+
+/** How many significant digits a count of `n` keeps: two to 99,999, then three (12k, 125k, 1.25M, 12.4M). */
+export const sigOf = (n: number): number => (n < 1e5 ? 2 : 3);
+
+/** The one place a number is written in k, M, B, T and Q (T-4911), or in 万/億 (萬, 만, 억, ...) in a language that
+ * groups by ten thousand (T-4917): `n` in the largest unit it reaches, its figure from `fig` (given the unit's
+ * scale); a figure that would round up to the next unit is written in it. Under 1,000 whole; below 10,000 in those
+ * languages, `fig` of the thousands (5,200). */
+export function shorten(n: number, fig: (v: number, scale: number) => string): string {
+  const myriad = tMyriad();
+  for (const [scale, unit] of myriad ?? UNITS) {
+    if (n < scale * 0.9995) continue;
+    const s = fig(n / scale, scale);
+    return myriad ? s + unit : compactOf(s, scale, unit);
+  }
+  if (myriad && n >= 999.5) return String(Math.round(Number(fig(n / 1e3, 1e3)) * 1e3));
   return String(Math.round(n));
 }
+
+/** 1049 -> "1.0k", 12400 -> "12k", 312000 -> "312k", 1.25e6 -> "1.25M", 12.4e6 -> "12.4M"; "1.2万", "31.2万", "184万" in Japanese */
+export const count = (n: number): string => shorten(n, (v) => figure(v, sigOf(n)));
 
 // Money (T-2798). Every amount the game holds is US$; these turn one into the player's currency
 // (`display.currency`, game/currency.ts) at a fixed rate, and the two `typed` helpers turn what the
@@ -150,12 +173,7 @@ export const sig3 = (v: number): string => {
 /** Three significant figures, for the drawing tag (T-085): "$25.5M", "$133M", "$1.33B". */
 export function moneyShort(n: number): string {
   const a = Math.abs(n) * cu().rate, s = (n < 0 ? "−" : "") + cu().symbol;
-  // a figure that rounds up to the next unit (999.6k, 999.7M) is written in that unit
-  if (a >= 999.5e12) return s + compactOf(sig3(a / 1e15), 1e15, "Q");
-  if (a >= 999.5e9) return s + compactOf(sig3(a / 1e12), 1e12, "T");
-  if (a >= 999.5e6) return s + compactOf(sig3(a / 1e9), 1e9, "B");
-  if (a >= 999.5e3) return s + compactOf(sig3(a / 1e6), 1e6, "M");
-  return s + compactOf(String(Math.round(a / 1000)), 1e3, "k");
+  return s + shorten(a, a < 999.5e3 ? (v) => figure(v, sigOf(a)) : sig3);
 }
 
 // Distances, lengths and speeds shown to the player (T-381). Every figure in the game is metric;
@@ -247,6 +265,10 @@ export const metresFromShown = (v: number): number => (us() ? v * M_PER_MILE : v
 /** T-3121: a speed as the number typed for it in the shown unit, and back, km/h. */
 export const kmhToShown = (kmh: number): number => (us() ? kmh / M_PER_MILE * 1000 : kmh);
 export const kmhFromShown = (v: number): number => (us() ? v * M_PER_MILE / 1000 : v);
+/** T-4865: a short length (track spacing) as the number typed for it in the shown unit (m or ft), and back, m. */
+export const shortToShown = (m: number): number => (us() ? m * FT_PER_M : m);
+export const shortFromShown = (v: number): number => (us() ? v / FT_PER_M : v);
+export const shortLength = (m: number): string => (us() ? `${tNumber(Math.round(m * FT_PER_M))} ft` : `${tNumber(Math.round(m * 10) / 10)} m`);
 
 export function distUnit(): string {
   return t("format.distUnit", { us: us() });
@@ -320,22 +342,28 @@ export const boatRunRule = (m: { runCostBoatKm: number }) => t("format.boatRunRu
 export const unitMetres = () => (us() ? M_PER_MILE : 1000);
 export const unitShort = () => (us() ? "mi" : "km");
 
-/** headway in minutes from trains an hour: "5.5 min", "5.5分" */
+/** A headway of `m` minutes: under a minute a duration ("30s"), else minutes written by `n`. */
+const headwayWords = (m: number, n: (m: number) => string): string =>
+  m * 60 < 59.5 ? duration(Math.max(1, m * 60)) : t("inspector.min", { n: n(m) });
+
+/** headway from trains per hour: "5.5 min", "5.5分", "30s" */
 export function headway(tph: number): string {
   if (!tph) return t("format.headwayNone");
-  const m = 60 / tph;
-  return t("inspector.min", { n: Number.isInteger(m) ? String(m) : m.toFixed(1) });
+  return headwayWords(60 / tph, (m) => (Number.isInteger(m) ? String(m) : m.toFixed(1)));
 }
 
-/** Whole minutes, at least one: "7 min", "7分". */
-export const minutesText = (m: number): string => t("inspector.min", { n: Math.max(1, Math.round(m)) });
+/** A headway as set, in seconds: "2.25 min", "30s" */
+export const headwaySet = (s: number): string => headwayWords(s / 60, (m) => tNumber(m, { maximumFractionDigits: 2 }));
+
+/** Whole minutes as a duration, at least one: "7min", "2h 14min", "7分". */
+export const minutesText = (m: number): string => tDurationMin(Math.max(1, Math.round(m)));
 
 /** trains needed to run `tph` on a round trip of `rtS` seconds */
 export function trainsNeeded(rtS: number, tph: number): number {
   return Math.ceil((rtS * tph) / 3600);
 }
 
-/** 83 -> "1m23s", 4330 -> "1h12m"; "1分23秒", "1時間12分" in Japanese */
+/** 83 -> "1min 23s", 4330 -> "1h 12min"; "1分23秒", "1時間12分" in Japanese */
 export const duration = (s: number): string => tDuration(s);
 
 export function clockTime(minute: number): string {
@@ -348,11 +376,13 @@ export function dayOf(minute: number): number {
 }
 
 export function levelLabel(l: number): string {
-  return l > 0 ? "+" + l : l < 0 ? "−" + -l : "0";
+  const f = fifths(l), s = Number.isInteger(f) ? String(Math.abs(f)) : Math.abs(f).toFixed(1);
+  return f > 0 ? "+" + s : f < 0 ? "−" + s : "0";
 }
 
-const LEVEL_NAMES: Record<Level, () => string> = {
-  3: () => t("format.levelHighViaduct"), 2: () => t("format.levelViaduct"), 1: () => t("format.levelViaduct"), 0: () => t("format.levelGround"),
-  [-1]: () => t("format.levelCutCover"), [-2]: () => t("format.levelTunnel"), [-3]: () => t("format.levelDeepTunnel"),
+/** What a level is: a high viaduct from +3 up, a viaduct at +1 and +2, the ground, cut and cover at -1, a bored tunnel
+ * at -2 and a deep one from -3 down; a height between levels (T-4754) goes by the nearest. */
+export const levelName = (height: Level): string => {
+  const l = Math.round(height);
+  return t(l >= 3 ? "format.levelHighViaduct" : l > 0 ? "format.levelViaduct" : l === 0 ? "format.levelGround" : l === -1 ? "format.levelCutCover" : l === -2 ? "format.levelTunnel" : "format.levelDeepTunnel");
 };
-export const levelName = (l: Level): string => LEVEL_NAMES[l]();

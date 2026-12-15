@@ -5,7 +5,7 @@
 // placed on high-speed and regular track; on tram track a long stop is refused (the sim keeps 20-80 m) and a
 // 40 m one placed. From the maps root:
 //   node trainworld/checks/t3078-hsr-platform.mjs [url]
-import { launchChrome, collectErrors } from './lib.mjs';
+import { GAME_NAVIGATION, launchChrome, collectErrors } from './lib.mjs';
 
 const url = process.argv[2] ?? 'http://localhost:6196/';
 let fail = 0;
@@ -18,7 +18,7 @@ const errors = [];
 try {
   const page = await chrome.ctx.newPage();
   collectErrors(page, errors);
-  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`);
+  await page.goto(`${url}?debug=1&new=1&paused=1&demandWorkers=1`, GAME_NAVIGATION);
   await page.waitForFunction(() => window.tw?.world?.value && window.tw?.client, undefined, { timeout: 180000 });
   await page.evaluate(() => window.tw.client.post({ kind: 'sandbox' }));
   await page.waitForTimeout(1000);
@@ -30,7 +30,7 @@ try {
     const build = async (name, [a, b], extra) => {
       const [ax, ay] = xy(a), [bx, by] = xy(b);
       const before = new Set(tw.world.value.edges.map((e) => e.id));
-      const res = await c.edit({ op: 'route', from: { kind: 'free', x: ax, y: ay, level: 0 }, to: { kind: 'free', x: bx, y: by, level: 0 }, pis: [], single: false, ...extra });
+      const res = await c.edit({ op: 'route', from: { kind: 'free', x: ax, y: ay, level: 0 }, to: { kind: 'free', x: bx, y: by, level: 0 }, pis: [], tracks: 2, ...extra });
       await pause(400);
       await c.edit({ op: 'constructAll' });
       await pause(600);

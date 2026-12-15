@@ -21,7 +21,8 @@
 //! feed ("subway 6X" is "6X"), the stations their capitals and "STATION".
 //!
 //! Writes `nyc_real.twt2` (the network part of a save, uncompressed, in the game's Mercator frame
-//! with its settled rates, T-3233; the lines get whole trains
+//! with its settled rates, T-3233; each line's turnbacks are laid as a player's line-add lays them,
+//! T-6451; the lines get whole trains
 //! from the real trains per hour when the network is derived, T-1146, unless the network JSON gives
 //! a line `trains`, and `hsr` for high-speed track, T-1625; a line over half on high-speed track runs high-speed
 //! trains, T-3272) and
@@ -29,9 +30,10 @@
 //! packed as `DemandApi::set_network` takes them (the clock worker's snapshot), for `calib`.
 
 use serde_json::{json, Value};
-use trainworld_sim::track::geom::Pi;
+use trainworld_sim::track::geom::{Lv, Pi};
+use trainworld_sim::track::legacy;
 use trainworld_sim::track::names;
-use trainworld_sim::track::net::{EdgeData, LineData, Network, NodeData, StationData};
+use trainworld_sim::track::net::{EdgeData, LineData, Network, NodeData, PathEntry, StationData};
 use trainworld_sim::track::params::*;
 use trainworld_sim::track::frame::FrameKind;
 use trainworld_sim::track::save;
@@ -48,9 +50,30 @@ const RAMP_SLACK_M: f64 = 20.0;
 
 const PALETTE: [u32; 10] = [0xd7263d, 0x1b998b, 0x2e86de, 0xf46036, 0x7d3c98, 0x2ca02c, 0xe1a100, 0x8c564b, 0x17becf, 0xe377c2];
 
+fn edge_kind_for(hsr: bool, tram: bool) -> TrackKind {
+    if tram { TrackKind::Tram } else { TrackKind::from_hsr(hsr) }
+}
+
+fn trace_params(kind: TrackKind) -> (f64, f64) {
+    match kind {
+        TrackKind::Tram | TrackKind::StreetTram => (TRAM_MIN_RADIUS, design_radius(TRAM_V_CAP_KMH)),
+        TrackKind::HighSpeed => (TRACE_MIN_RADIUS, design_radius(320.0)),
+        _ => (TRACE_MIN_RADIUS, R_CAP),
+    }
+}
+
+fn line_params(kind: TrackKind, raw_cars: u64) -> (u8, f32, f32) {
+    let spec = kind.spec();
+    let max_cars = (spec.platform.1 / CAR_LEN as u16) as u64;
+    (raw_cars.clamp(1, max_cars) as u8, spec.dwell_s, spec.turnaround_s)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |k: &str| args.iter().position(|a| a == k).map(|i| args[i + 1].clone());
+    if let Some(from) = get("--resave") {
+        return resave(&from, &args[args.len() - 1]);
+    }
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
     let dir = get("--dir").unwrap_or(format!("{root}/data/work/realnet"));
     // any realnet.py city (T-509): <city>_real.json, <city>_real_geom.json, its pack's origin
@@ -89,13 +112,17 @@ fn main() {
     // T-1305: `--shared` builds the network `realcorridors.py` laid out (lines sharing track, one
     // or two pairs a piece) from `<city>_real_corridors.json` instead of a track per line
     let shared = args.iter().any(|a| a == "--shared");
+    // T-3958: the shared network's bundles are the edges `realshared.py` laid side by side (`beside`: a group, the
+    // place across), laid once it is derived; a track per line gets the load's rule (`legacy::find_bundles`)
+    net.bundles_known = shared;
+    let mut beside: std::collections::BTreeMap<String, Vec<(u64, u32)>> = Default::default();
     if shared {
         let corr: Value = serde_json::from_str(&std::fs::read_to_string(first(format!("{city}_real_corridors.json"))).unwrap()).unwrap();
         let m = &corr["model"];
         let xy = |p: &Value| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap());
         for nd in m["nodes"].as_array().unwrap() {
             let (x, y) = xy(&nd["xy"]);
-            let level = nd["level"].as_i64().unwrap() as i8;
+            let level = Lv::of(nd["level"].as_i64().unwrap() as i8);
             let id = net.alloc_node();
             let st = &nd["station"];
             net.set_node(id, Some(NodeData { x: quant(x), y: quant(y), level, flying: st.is_null() })).unwrap();
@@ -107,32 +134,33 @@ fn main() {
             let raw = st["name"].as_str().unwrap();
             let name = names::tidy_station(raw).unwrap_or_else(|| raw.to_string());
             let platform = st["platform"].as_u64().unwrap() as u16;
-            net.set_station(id, Some(StationData { platform, name: name.clone(), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None })).unwrap();
+            net.set_station(id, Some(StationData { platform, name: name.clone(), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None })).unwrap();
             node_key.push(st["key"].as_str().unwrap().to_string());
             node_names.push(name);
         }
-        // T-3272: an edge is high-speed track when every line on it is a high-speed line (`hsr` in the
-        // network JSON)
+        // T-3272 / T-3514: an edge is tram track when every line on it is a tram line (`kind: "tram"`),
+        // or high-speed track when every line on it is a high-speed line (`hsr` in the network JSON)
         let n_edges = m["edges"].as_array().unwrap().len();
-        let (mut on_hsr, mut on_other) = (vec![false; n_edges], vec![false; n_edges]);
+        let (mut on_hsr, mut on_tram, mut on_other) = (vec![false; n_edges], vec![false; n_edges], vec![false; n_edges]);
         for (li, l) in lines.iter().enumerate() {
             if m["lines"][li].is_null() {
                 continue;
             }
-            let hsr = l["hsr"].as_bool().unwrap_or(false);
+            let tram = l["kind"].as_str() == Some("tram");
+            let hsr = !tram && l["hsr"].as_bool().unwrap_or(false);
             for v in m["lines"][li]["path"].as_array().unwrap() {
                 let e = (v.as_u64().unwrap() >> 1) as usize;
-                if hsr { on_hsr[e] = true } else { on_other[e] = true }
+                if tram { on_tram[e] = true } else if hsr { on_hsr[e] = true } else { on_other[e] = true }
             }
         }
         let mut edge_ids = vec![];
         let mut refused = 0;
         for (ei, ed) in m["edges"].as_array().unwrap().iter().enumerate() {
-            let edge_hsr = on_hsr[ei] && !on_other[ei];
-            let design = if edge_hsr { design_radius(320.0) } else { R_CAP };
+            let kind = edge_kind_for(on_hsr[ei] && !on_other[ei] && !on_tram[ei], on_tram[ei] && !on_other[ei] && !on_hsr[ei]);
+            let (r_min, design) = trace_params(kind);
             let (a, b) = (ed["a"].as_u64().unwrap() as u32, ed["b"].as_u64().unwrap() as u32);
             let mut pis = vec![];
-            let node_level = |n: u32| m["nodes"][n as usize]["level"].as_i64().unwrap() as i8;
+            let node_level = |n: u32| Lv::of(m["nodes"][n as usize]["level"].as_i64().unwrap() as i8);
             let (lv_a, lv_b) = (node_level(a), node_level(b));
             if !ed["lead_a"].is_null() {
                 let (la, lb) = (xy(&ed["lead_a"]), xy(&ed["lead_b"]));
@@ -162,12 +190,12 @@ fn main() {
                     }
                     best.1
                 };
-                let runs: Vec<(f64, f64, i8)> = ed["levels"].as_array().map(|r| r.iter().map(|x| (x[0].as_f64().unwrap(), x[1].as_f64().unwrap(), x[2].as_i64().unwrap() as i8)).collect()).unwrap_or_default();
+                let runs: Vec<(f64, f64, Lv)> = ed["levels"].as_array().map(|r| r.iter().map(|x| (x[0].as_f64().unwrap(), x[1].as_f64().unwrap(), Lv::of(x[2].as_i64().unwrap() as i8))).collect()).unwrap_or_default();
                 let mut line = vec![la];
                 line.extend(inner.iter().copied());
                 line.push(lb);
                 let t = std::time::Instant::now();
-                let r = if inner.is_empty() { None } else { trace::trace(&line, false, TRACE_TOL_M, TRACE_MIN_RADIUS, design, lv_a) };
+                let r = if inner.is_empty() { None } else { trace::trace(&line, false, TRACE_TOL_M, r_min, design, lv_a) };
                 trace_s += t.elapsed().as_secs_f64();
                 let mid: Vec<Pi> = match r {
                     Some(t) => {
@@ -207,7 +235,7 @@ fn main() {
                 seq.push((cum[cum.len() - 2], Pi::new(lb.0, lb.1, 0.0, lv_b).quantised()));
                 let len = cum[cum.len() - 1];
                 let flat = |i: usize| ed["flat"][i].as_f64().unwrap_or(0.0);
-                let pt = |seq: &Vec<(f64, Pi)>, j: usize, s: f64, lv: i8| {
+                let pt = |seq: &Vec<(f64, Pi)>, j: usize, s: f64, lv: Lv| {
                     let ((sp, p), (sq, q)) = (seq[j], seq[j + 1]);
                     let f = if sq > sp { ((s - sp) / (sq - sp)).clamp(0.0, 1.0) } else { 0.5 };
                     (s, Pi::new(p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f, 0.0, lv).quantised())
@@ -217,8 +245,8 @@ fn main() {
                 let mut room_lo = flat(0) + RAMP_SLACK_M;
                 for k in 1..runs.len() {
                     let (l0, l1, b) = (runs[k - 1].2, runs[k].2, runs[k].0);
-                    let r = RAMP_PER_LEVEL * (l1 - l0).abs() as f64;
-                    let room_hi = if k + 1 == runs.len() { len - flat(1) } else { runs[k].1 - RAMP_PER_LEVEL / 2.0 * (runs[k + 1].2 - l1).abs() as f64 } - RAMP_SLACK_M;
+                    let r = RAMP_PER_LEVEL * l1.diff(l0);
+                    let room_hi = if k + 1 == runs.len() { len - flat(1) } else { runs[k].1 - RAMP_PER_LEVEL / 2.0 * runs[k + 1].2.diff(l1) } - RAMP_SLACK_M;
                     let n = seq.len();
                     let in_room = |c: f64| c - r / 2.0 >= room_lo - 1e-6 && c + r / 2.0 <= room_hi + 1e-6;
                     // the middle wanted, inside the room where there is one
@@ -227,14 +255,14 @@ fn main() {
                     let i = (1..n).find(|&i| seq[i].0 > c).unwrap_or(n - 1);
                     let (sp, sq) = (seq[i - 1].0, seq[i].0);
                     // (corners to add as (leg, arc, level), the ramp's middle, how)
-                    let mut pick: Option<(Vec<(usize, f64, i8)>, f64, u8)> = None;
+                    let mut pick: Option<(Vec<(usize, f64, Lv)>, f64, u8)> = None;
                     if in_room(c) && sp + RAMP_CLEAR_M <= c - r / 2.0 && c + r / 2.0 + RAMP_CLEAR_M <= sq {
                         pick = Some((vec![(i - 1, c - r / 2.0, l0), (i - 1, c + r / 2.0, l1)], c, 0));
                     }
                     // one new corner q with an existing one p centred on c: p after c (the first
                     // corner on l1; lead b only for the last change), or p before c (the last on l0;
                     // lead a only for the first change); how clear q is of both corners of its leg
-                    let one = |p_after: bool| -> Option<((usize, f64, i8), f64)> {
+                    let one = |p_after: bool| -> Option<((usize, f64, Lv), f64)> {
                         let (p, other, ok) = if p_after { (sq, sp, i < n - 1 || k + 1 == runs.len()) } else { (sp, sq, i - 1 > 0 || k == 1) };
                         let q = 2.0 * c - p;
                         if !ok || !in_room(c) || (q - other).abs() < 1.0 || (q < sp.min(sq)) || (q > sp.max(sq)) {
@@ -292,8 +320,10 @@ fn main() {
                 pis = seq.into_iter().map(|(_, p)| p).collect();
             }
             let e = net.alloc_edge();
-            if net.set_edge(e, Some(EdgeData { a, b, tracks: 2, pis, built: true, off: false, thru: vec![], crossover: false, kind: TrackKind::from_hsr(edge_hsr), sep: true, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 })).is_err() {
+            if net.set_edge(e, Some(EdgeData { a, b, tracks: trainworld_sim::track::tracks::Tracks::new(2), pis, built: true, off: false, thru: vec![], kind, sep: true, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).is_err() {
                 refused += 1;
+            } else if let Some(g) = ed["beside"].as_array() {
+                beside.entry(g[0].as_str().unwrap().to_string()).or_default().push((g[1].as_u64().unwrap(), e));
             }
             edge_ids.push(e);
         }
@@ -306,18 +336,20 @@ fn main() {
                 continue;
             }
             let stops: Vec<u32> = ml["stops"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
-            let path: Vec<u32> = ml["path"].as_array().unwrap().iter().map(|v| {
+            let path: Vec<PathEntry> = ml["path"].as_array().unwrap().iter().map(|v| {
                 let c = v.as_u64().unwrap() as u32;
-                edge_ids[(c >> 1) as usize] << 1 | (c & 1)
+                net.entry_for(edge_ids[(c >> 1) as usize], c & 1)
             }).collect();
             let tph: Vec<f32> = ml["tph"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
-            let cars = l["cars"].as_u64().unwrap().clamp(1, 20) as u8;
+            let tram = l["kind"].as_str() == Some("tram");
+            let (cars, dwell_s, turnaround_s) = line_params(if tram { TrackKind::Tram } else { TrackKind::Regular }, l["cars"].as_u64().unwrap());
             let trains: Option<[u32; 3]> = l["trains"].as_array().map(|a| [0, 1, 2].map(|i| a[i].as_u64().unwrap() as u32));
             let id = net.alloc_line();
             let name = format!("{} {}", l["feed"].as_str().unwrap(), l["name"].as_str().unwrap());
             let name = names::tidy_line(&name, "").unwrap_or(name);
             let colour = l["colour"].as_str().and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok()).unwrap_or(PALETTE[li % PALETTE.len()]);
-            let r = net.set_line(id, Some(LineData { rows: 0, x: Default::default(), symbol: String::new(), trains, auto: None, name, colour, stops, path, tph: [tph[0], tph[1], tph[2]], dwell_s: 30.0, turnaround_s: 180.0, cars, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, hand: false, one_way: false, limit: 0, twin: Default::default(), weekend: Default::default(), ones: vec![], only: vec![], fare_dist: false }));
+            let loop_kind = net.lap_kind(&stops, &path);
+            let r = net.set_line(id, Some(LineData { rows: 0, x: Default::default(), symbol: String::new(), trains, auto: None, name, colour, stops, path, tph: [tph[0], tph[1], tph[2]], dwell_s, turnaround_s, cars, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, one_way: false, loop_kind, limit: 0, weekend: Default::default(), only: vec![], fare_dist: false, exact: false, runs: [vec![], vec![]], vias: vec![], legacy_ends: vec![], xo_drops: vec![], back: None }));
             if r.is_ok() {
                 n_lines_ok += 1;
             }
@@ -334,15 +366,17 @@ fn main() {
         // routes reach the track, the track's heading there, per hop the real line or null, and a
         // level chosen on that geometry
         let route = route_j.as_ref().map(|r| &r["lines"][li]);
-        let level = route.unwrap_or(g)["level"].as_i64().unwrap() as i8;
+        let level = Lv::of(route.unwrap_or(g)["level"].as_i64().unwrap() as i8);
         let pts: Vec<(f64, f64)> = route.unwrap_or(g)["nodes"].as_array().unwrap().iter().map(xy).collect();
-        let cars = l["cars"].as_u64().unwrap().clamp(1, 20) as u8;
-        // T-1625: a Shinkansen route has high-speed track (double, traced at the 320 km/h design
-        // radius) and runs high-speed trains; a line with whole trains set keeps them
-        let hsr = l["hsr"].as_bool().unwrap_or(false);
-        let design = if hsr { design_radius(320.0) } else { R_CAP };
+        // T-1625 / T-3514: high-speed and tram lines get their own track kind, curve radii, platform range and turnaround
+        let tram = l["kind"].as_str() == Some("tram");
+        let hsr = !tram && l["hsr"].as_bool().unwrap_or(false);
+        let kind = edge_kind_for(hsr, tram);
+        let (r_min, design) = trace_params(kind);
+        let (cars, dwell_s, turnaround_s) = line_params(kind, l["cars"].as_u64().unwrap());
         let trains: Option<[u32; 3]> = l["trains"].as_array().map(|a| [0, 1, 2].map(|i| a[i].as_u64().unwrap() as u32));
-        let platform = ((cars as u16 * CAR_LEN as u16).clamp(PLATFORM_MIN, PLATFORM_MAX) / PLATFORM_STEP) * PLATFORM_STEP;
+        let (pmin, pmax) = kind.spec().platform;
+        let platform = ((cars as u16 * CAR_LEN as u16).clamp(pmin, pmax) / PLATFORM_STEP) * PLATFORM_STEP;
         let n = stops.len();
         // headings: the track's through each stop, else along the line through it
         let head: Vec<f64> = (0..n)
@@ -368,7 +402,7 @@ fn main() {
             let s = &stations[stops[k]];
             let raw = s["name"].as_str().unwrap();
             let name = names::tidy_station(raw).unwrap_or_else(|| raw.to_string());
-            net.set_station(id, Some(StationData { platform, name: name.clone(), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None })).unwrap();
+            net.set_station(id, Some(StationData { platform, name: name.clone(), named: false, built: true, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None, at: Default::default(), id: None })).unwrap();
             node_key.push(s["key"].as_str().unwrap().to_string());
             node_names.push(name);
             nodes.push(id);
@@ -400,8 +434,8 @@ fn main() {
                 }
                 line.push(lead_b);
                 let t = std::time::Instant::now();
-                // the design radius at 160 km/h, or at 320 for high-speed track (T-1290)
-                let r = trace::trace(&line, false, TRACE_TOL_M, TRACE_MIN_RADIUS, design, level);
+                // the design radius at 160 km/h, 320 for high-speed track (T-1290), or 75 for tram track (T-3514)
+                let r = trace::trace(&line, false, TRACE_TOL_M, r_min, design, level);
                 trace_s += t.elapsed().as_secs_f64();
                 r
             });
@@ -423,8 +457,8 @@ fn main() {
             }
             pis.push(Pi::new(lead_b.0, lead_b.1, 0.0, level).quantised());
             let e = net.alloc_edge();
-            net.set_edge(e, Some(EdgeData { a, b, tracks: 2, pis, built: true, off: false, thru: vec![], crossover: false, kind: trainworld_sim::track::params::TrackKind::from_hsr(hsr), sep: true, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 })).unwrap();
-            path.push(e << 1);
+            net.set_edge(e, Some(EdgeData { a, b, tracks: trainworld_sim::track::tracks::Tracks::new(2), pis, built: true, off: false, thru: vec![], kind, sep: true, day: 0, limit: 0, ramp: 0, bundle: Default::default() })).unwrap();
+            path.push(net.entry_for(e, 0));
         }
         let tph: Vec<f32> = l["tph"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
         let id = net.alloc_line();
@@ -432,7 +466,8 @@ fn main() {
         let name = names::tidy_line(&name, "").unwrap_or(name);
         // the line's real colour ("#rrggbb", `pipeline/realcolour.py`), else the palette
         let colour = l["colour"].as_str().and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok()).unwrap_or(PALETTE[li % PALETTE.len()]);
-        let r = net.set_line(id, Some(LineData { rows: 0, x: Default::default(), symbol: String::new(), trains, auto: None, name, colour, stops: nodes.clone(), path, tph: [tph[0], tph[1], tph[2]], dwell_s: 30.0, turnaround_s: 180.0, cars, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, hand: false, one_way: false, limit: 0, twin: Default::default(), weekend: Default::default(), ones: vec![], only: vec![], fare_dist: false }));
+        let loop_kind = net.lap_kind(&nodes, &path);
+        let r = net.set_line(id, Some(LineData { rows: 0, x: Default::default(), symbol: String::new(), trains, auto: None, name, colour, stops: nodes.clone(), path, tph: [tph[0], tph[1], tph[2]], dwell_s, turnaround_s, cars, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), outer: vec![], day: 0, one_way: false, loop_kind, limit: 0, weekend: Default::default(), only: vec![], fare_dist: false, exact: false, runs: [vec![], vec![]], vias: vec![], legacy_ends: vec![], xo_drops: vec![], back: None }));
         if r.is_ok() {
             n_lines_ok += 1;
         }
@@ -444,7 +479,7 @@ fn main() {
     for &(_, id) in &line_ids {
         let (mut all, mut hsr) = (0.0, 0.0);
         for &p in net.line_path(id) {
-            let Some(e) = net.edge_data(p >> 1) else { continue };
+            let Some(e) = net.edge_data(trainworld_sim::track::net::path_edge(p)) else { continue };
             let m: f64 = e.pis.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum();
             all += m;
             if e.kind == TrackKind::from_hsr(true) {
@@ -476,6 +511,15 @@ fn main() {
     // without converting it (a conversion drops the settled rates and the game settles again from
     // scratch, 40 s and more for London). Ids are kept; outputs keep the pack's local frame.
     let local_frame = net.frame();
+    // the save keeps live pieces only, in order: each edge's id after the round trip
+    let mut live_id = vec![u32::MAX; net.edge_count()];
+    let mut n_live = 0;
+    for e in 0..net.edge_count() as u32 {
+        if net.edge_ok(e) {
+            live_id[e as usize] = n_live;
+            n_live += 1;
+        }
+    }
     let net = save::decode(&save::convert_frame(&save::encode(&net), FrameKind::Merc).expect("the save converts to the game's frame")).unwrap();
     let merc_frame = net.frame();
     let local = |x: f64, y: f64| {
@@ -485,9 +529,56 @@ fn main() {
     let t0 = std::time::Instant::now();
     let mut w = TrackWorld::new(net);
     eprintln!("derive {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    if shared {
+        // per group: the edges at one place across run end to end (one slot), each place beside the next
+        let mut links = vec![];
+        for es in beside.values_mut() {
+            es.sort_unstable();
+            for w2 in es.windows(2) {
+                links.push((live_id[w2[0].1 as usize], live_id[w2[1].1 as usize], ((w2[1].0 - w2[0].0) % 2) as u8));
+            }
+        }
+        legacy::lay_bundles(&mut w.net, &links);
+        let ids: std::collections::BTreeSet<u32> = w.net.edge_bundle.iter().filter(|b| b.is_some()).map(|b| b.id).collect();
+        eprintln!("bundles: {} from {} groups laid side by side", ids.len(), beside.len());
+    }
+    // Join station nodes into anchors so newly built starts match re-saved starts.
+    let (merged, _) = w.merge_old_stations();
+    if merged > 0 {
+        w.reload();
+    }
+    eprintln!("stations made anchors: {merged}");
+    // Lay each line's turnback crossovers and stored return as the game's line-add does.
+    let (mut laid, mut refused) = (0usize, 0usize);
+    for &(li, id) in &line_ids {
+        let Some(d) = w.net.line_data(id) else { continue };
+        let op = trainworld_sim::track::wasm::cycle_line(&mut w, id, d);
+        match w.apply(op) {
+            Ok(_) => laid += 1,
+            Err(issues) => {
+                refused += 1;
+                eprintln!("line {li} ({}) turnbacks refused: {issues:?}", lines[li]["name"].as_str().unwrap_or(""));
+            }
+        }
+    }
+    eprintln!("turnbacks laid: {laid} lines ({refused} refused)");
+    if node_key.len() < w.net.node_count() {
+        node_key.resize(w.net.node_count(), String::new());
+    }
+    if node_names.len() < w.net.node_count() {
+        node_names.resize(w.net.node_count(), String::new());
+    }
     w.allocate_unallocated();
     let bytes = save::encode(&w.net);
     std::fs::write(format!("{out_dir}/{city}_real.twt2"), &bytes).unwrap();
+    let mut check = trainworld_sim::track::wasm::TrackApi::new(0.0, 0.0, true);
+    assert!(check.load(&bytes), "realsave: written bytes do not load");
+    let check_net = &check.world().net;
+    let check_live: Vec<u32> = (0..check_net.line_count() as u32).filter(|&l| check_net.line_ok(l)).collect();
+    let check_active = check_live.iter().filter(|&&l| check.world().svc.lines[l as usize].running).count();
+    let check_mended = check.load_mended().len();
+    let check_legacy = check_live.iter().filter(|&&l| !check_net.line_legacy_ends(l).is_empty()).count();
+    eprintln!("reload check: {check_active}/{} active, {check_mended} mended, {check_legacy} with legacy ends", check_live.len());
     eprintln!("terminals given to {terminals} dead-end stations");
     eprintln!("save: {} bytes, {} nodes, {} lines set ({} ok); load + derive {:.0} ms", bytes.len(), node_key.len(), lines.len(), n_lines_ok, t0.elapsed().as_secs_f64() * 1000.0);
     eprintln!("hops traced on real track {n_traced} (fit within {worst_fit:.1} m), from a shape or straight {n_untraced}; traced in {:.0} ms", trace_s * 1000.0);
@@ -513,7 +604,7 @@ fn main() {
         let mut on = vec![0u32; w.net.edge_count()];
         for &(_, id) in &line_ids {
             for &p in w.net.line_path(id) {
-                on[(p >> 1) as usize] += 1;
+                on[trainworld_sim::track::net::path_edge(p) as usize] += 1;
             }
         }
         let mut lost: Vec<(f64, usize, f64, f64)> = vec![];
@@ -604,11 +695,12 @@ fn main() {
         for l in lost.iter().take(25) {
             let (a, b) = (w.net.edge_a[l.1], w.net.edge_b[l.1]);
             let (x, y) = local(w.net.node_x[a as usize], w.net.node_y[a as usize]);
-            eprintln!("  edge {} ({}-{}) {:.0} line-s, slowest {:.0} km/h, {:.0} m, crossover {}, at {x:.0},{y:.0}", l.1, a, b, l.0, l.2, l.3, w.net.edge_crossover[l.1]);
+            eprintln!("  edge {} ({}-{}) {:.0} line-s, slowest {:.0} km/h, {:.0} m, at {x:.0},{y:.0}", l.1, a, b, l.0, l.2, l.3);
         }
     }
     let live: Vec<usize> = (0..w.net.edge_count()).filter(|&e| w.net.edge_alive[e]).collect();
-    eprintln!("{} edges, {:.0} km of double track", live.len(), live.iter().map(|&e| w.net.edge_len[e]).sum::<f64>() / 1000.0);
+    let tram_edges = live.iter().filter(|&&e| w.net.edge_kind[e].is_tram()).count();
+    eprintln!("{} edges ({tram_edges} tram), {:.0} km of double track", live.len(), live.iter().map(|&e| w.net.edge_len[e]).sum::<f64>() / 1000.0);
 
     // the snapshot (as clock.worker.ts buildSnapshot + demandClient.ts packService do)
     let mut st_xy = vec![];
@@ -625,14 +717,23 @@ fn main() {
     let mut lines_out = vec![];
     let (mut gtfs_s, mut track_s) = (0.0, 0.0);
     let mut not_running = 0;
-    let mut fleet = 0u64;
+    let (mut fleet, mut fleet_fast, mut fleet_tram) = (0u64, 0u64, 0u64);
     for &(li, id) in &line_ids {
         let svc = &w.svc.lines[id as usize];
         if !svc.running {
             not_running += 1;
-            let bad: Vec<u32> = w.net.line_path(id).iter().map(|&p| p >> 1).filter(|&e| !w.net.edge_ok(e) || !w.net.edge_built[e as usize]).collect();
-            let bad_stops: Vec<u32> = w.net.line_stops(id).iter().copied().filter(|&s| !w.net.node_ok(s) || !w.net.node_built[s as usize]).collect();
-            eprintln!("line {li} ({}) not running: edges {bad:?}, stops {bad_stops:?}, path {} edges, {} stops", lines[li]["name"].as_str().unwrap_or(""), w.net.line_path(id).len(), w.net.line_stops(id).len());
+            let why = match w.net.check_line(id) {
+                Ok(_) => "ok".to_string(),
+                Err(i) => format!("{i:?}"),
+            };
+            eprintln!(
+                "line {li} ({}) not running: {why}, back_stored={}, constructed={}, path {} edges, {} stops",
+                lines[li]["name"].as_str().unwrap_or(""),
+                w.net.back_path(id).is_some(),
+                w.net.line_constructed(id),
+                w.net.line_path(id).len(),
+                w.net.line_stops(id).len()
+            );
             continue;
         }
         let ls = w.net.line_stops(id).to_vec();
@@ -660,17 +761,76 @@ fn main() {
         let d = w.net.line_data(id).unwrap();
         tph.extend(d.tph);
         cars.push(d.cars as f32);
-        fleet += *svc.trains.iter().max().unwrap() as u64 * d.cars as u64;
+        let need = *svc.trains.iter().max().unwrap() as u64 * d.cars as u64;
+        if w.net.line_tram(id) {
+            fleet_tram += need;
+        } else if d.fast {
+            fleet_fast += need;
+        } else {
+            fleet += need;
+        }
         lines_out.push(json!({"feed": l["feed"], "name": l["name"], "route": l["route"], "gtfs_min": g0 / 60.0, "track_min": t0s / 60.0}));
     }
     eprintln!("{} lines running ({} not); one-way run times, sum over lines: GTFS {:.0} min, track model {:.0} min ({:+.0}%)", lines_out.len(), not_running, gtfs_s / 60.0, track_s / 60.0, 100.0 * (track_s / gtfs_s - 1.0));
     let out = json!({
         "what": "the real network through the track model (T-007): stations are nodes, run times from its profiles",
+        "level": save::LEVEL,
         "stations": st_out,
         "lines": lines_out,
         "fleet": fleet,
+        "fleet_fast": fleet_fast,
+        "fleet_tram": fleet_tram,
         "demand": {"st_xy": st_xy, "line_n": line_n, "stops": stops, "times": times, "tph": tph, "cars": cars},
     });
     std::fs::write(format!("{out_dir}/{city}_real_track.json"), serde_json::to_string(&out).unwrap()).unwrap();
     eprintln!("-> {out_dir}/{city}_real.twt2, {out_dir}/{city}_real_track.json");
+}
+
+/// T-3958: a start's network bytes loaded as the game loads them and saved again, in this build's format: a start
+/// from an older format keeps its settled rates and pacing (the load takes them as saved) and loads settled, with no
+/// conversion, no bundle finding and no returns routed on every new game. Refuses a network that does not write back
+/// to the same bytes after a reload.
+///
+/// T-3965: loaded as a save from before stations were anchors (`save::OLD_NODE_STATIONS`), so its station nodes are
+/// joined into anchors as an old player's save is (`TrackWorld::merge_old_stations`), the rates kept. A new game
+/// loads the start at its header's level just like a file, so unstamped starts still get level 0 repairs.
+fn resave(from: &str, to: &str) {
+    use trainworld_sim::track::wasm::TrackApi;
+    let old = std::fs::read(from).expect("track bytes");
+    let pieces = |n: &Network| (0..n.edge_count() as u32).filter(|&e| n.edge_ok(e)).count();
+    let before = pieces(&save::decode(&old).expect("track bytes"));
+    let mut a = TrackApi::new(0.0, 0.0, true);
+    a.set_load_level(save::OLD_NODE_STATIONS);
+    assert!(a.load(&old), "{from}: not a track save");
+    let after = pieces(&a.world().net);
+    let bytes = a.save();
+    let mut b = TrackApi::new(0.0, 0.0, true);
+    assert!(b.load(&bytes), "{from}: the resaved bytes do not load");
+    assert!(b.save() == bytes, "{from}: the resaved bytes write back to other bytes");
+    std::fs::write(to, &bytes).unwrap();
+    assert!(b.world().net.rates_from_save, "{from}: the resaved bytes carry no settled rates");
+    println!("{}", save::LEVEL);
+    // each station joined into an anchor takes one piece away
+    eprintln!("{from}: {} {} bytes -> {} {} bytes, {} stations made anchors ({before} -> {after} pieces), {to}", String::from_utf8_lossy(&old[..4]), old.len(), String::from_utf8_lossy(&bytes[..4]), bytes.len(), before - after);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tram_helpers_match_track_spec() {
+        assert_eq!(edge_kind_for(false, true), TrackKind::Tram);
+        assert_eq!(edge_kind_for(true, true), TrackKind::Tram);
+        assert_eq!(edge_kind_for(true, false), TrackKind::HighSpeed);
+        assert_eq!(edge_kind_for(false, false), TrackKind::Regular);
+
+        assert_eq!(trace_params(TrackKind::Tram), (TRAM_MIN_RADIUS, design_radius(TRAM_V_CAP_KMH)));
+        assert_eq!(trace_params(TrackKind::Regular), (TRACE_MIN_RADIUS, R_CAP));
+        assert_eq!(trace_params(TrackKind::HighSpeed), (TRACE_MIN_RADIUS, design_radius(320.0)));
+
+        assert_eq!(line_params(TrackKind::Tram, 2), (2, DEFAULT_DWELL_S, 120.0));
+        assert_eq!(line_params(TrackKind::Tram, 8), (4, DEFAULT_DWELL_S, 120.0));
+        assert_eq!(line_params(TrackKind::Regular, 8), (8, DEFAULT_DWELL_S, 180.0));
+    }
 }

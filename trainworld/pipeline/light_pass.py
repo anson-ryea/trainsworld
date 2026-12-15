@@ -5,17 +5,19 @@ shipped tier 0 pack (docs/world-run.md "The light pass").
     python -I pipeline/world_run.py step light_pass plan          the id lists and what would run, nothing written
 
 Steps, in order (each its own process and log in ../artifacts/trainworld/light_pass/<batch>/):
-  backup     data/packs and data/work/res9 into data/work/pre-T3244/ as hard links (every writer replaces a
-             pack file, so a link keeps the old file at no space; the small merge stamps are copied)
+  backup     data/packs and data/built/res9 into data/work/pre-T3244/ (`--backup NAME`: data/work/NAME/) as hard links (every writer replaces its
+             file atomically, so a link keeps the old file at no space)
   campus     campus_outlines.py split: each pack's universities and colleges with outlines (the bands must
              be fetched: `campus_outlines.py fetch`)
   wikidata   wikidata_prefill.py: student counts, parents, labels and airport figures, 200 ids a query,
              then campus_pools.py build (each institution's count shared over its campuses in the world)
   through    merge_cells --through, --keep-going, N workers: "tier0 {id} --education --airports" for the
              packs whose airport audit names an airport, "tier0 {id} --education" for the rest
+             (`--airports-only`: the first alone, "tier0 {id} --airports"; `--with a,b` adds hand-made tier 0 packs;
+             `--through TEMPLATE`: that step for every pack instead, e.g. "tier0 {id} --everyday")
   cross      cross_everyday.py --group auto with N threads (universities cross zone lines)
   market     market_zones.py --workers N --full: every zone file and every market row
-  trips      zones.local_trips: every registered zone's localTrips in the registry
+  trips      zones.local_trips: every registered zone's localTrips in the registry, in N processes
   gate       checks/pack_gate.py --no-browser over every pack, in N processes, figures and rates
   load       checks/t2213_packs_load.py after.json --against the baseline
   freeze     freeze.py
@@ -33,6 +35,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+import built_dirs
+import run_report
 
 HERE = Path(__file__).resolve().parent
 TW = HERE.parent
@@ -56,8 +61,9 @@ def id_lists(only=None):
     """(airport packs, the other packs): shipped tier 0 plan rows, registered, with a res-9 copy."""
     reg = {c["id"] for c in json.loads(REG.read_text(encoding="utf-8"))["cities"]}
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
+    res9 = built_dirs.res9()
     ids = [r["id"] for r in plan["metros"] if r.get("units") and r.get("status") == "shipped"
-           and r["id"] in reg and (WORK / "res9" / f"{r['id']}.bin").exists()]
+           and r["id"] in reg and (res9 / f"{r['id']}.bin").exists()]
     if only is not None:
         ids = [i for i in ids if i in only]
     air, rest = [], []
@@ -77,6 +83,15 @@ class Run:
         f = opt(args, "--ids")
         self.only = set(Path(f).read_text().split()) if f else None
         self.air, self.rest = id_lists(self.only)
+        # T-4657: `--with a,b` hand-made tier 0 packs (lon, seo, sha: not plan rows) with the airport packs, where
+        # they have a res-9 copy; `--airports-only` the airports step alone, on the packs with airports
+        res9 = built_dirs.res9()
+        self.air += [i for i in (opt(args, "--with") or "").split(",") if i and i not in self.air and (res9 / f"{i}.bin").exists()]
+        self.airports_only = "--airports-only" in args
+        self.template = opt(args, "--through")
+        if self.airports_only:
+            self.rest = []
+        self.backup_dir = WORK / opt(args, "--backup", "pre-T3244")
         self.steps = opt(args, "--steps", "").split(",") if "--steps" in args else None  # these alone, in this order
         self.times = {}
 
@@ -102,9 +117,9 @@ class Run:
 
     # ---------------------------------------------------------------- the steps
     def backup(self):
-        dst = WORK / "pre-T3244"
+        dst = self.backup_dir
         n = 0
-        for src_dir, sub in ((PACKS, "packs"), (WORK / "res9", "res9")):
+        for src_dir, sub in ((PACKS, "packs"), (built_dirs.res9(), "res9")):
             (dst / sub).mkdir(parents=True, exist_ok=True)
             for p in src_dir.iterdir():
                 if not p.is_file():
@@ -112,10 +127,7 @@ class Run:
                 q = dst / sub / p.name
                 if q.exists():
                     continue  # a backup made by an earlier start of this pass is the one to keep
-                if p.name.endswith(".merged.json") or p.suffix not in (".json", ".bin", ".geojson"):
-                    shutil.copy2(p, q)  # written in place by its writer: a copy
-                else:
-                    os.link(p, q)
+                os.link(p, q)
                 n += 1
         for f in ("registry.json", "market-rows.json"):
             if not (dst / f).exists():
@@ -130,8 +142,10 @@ class Run:
 
     def through(self):
         failed = []
-        for ids, tmpl, name in ((self.air, "tier0 {id} --education --airports", "through-airports"),
-                                (self.rest, "tier0 {id} --education", "through-education")):
+        air = "tier0 {id} --airports" if self.airports_only else "tier0 {id} --education --airports"
+        groups = (((self.air + self.rest, self.template, "through-template"),) if self.template else
+                  ((self.air, air, "through-airports"), (self.rest, "tier0 {id} --education", "through-education")))
+        for ids, tmpl, name in groups:
             if not ids:
                 continue
             lst = self.logs / f"{name}.ids"
@@ -156,7 +170,7 @@ class Run:
         self.step("market", self.tw("market_zones", *some, "--workers", str(self.jobs)))
 
     def trips(self):
-        self.step("trips", self.tw("light_pass", "trips"))
+        self.step("trips", self.tw("light_pass", "trips"), env=self.threads())
 
     def gate(self):
         exe = self.exe
@@ -167,7 +181,7 @@ class Run:
         for k in range(self.jobs):
             part = ids[k::self.jobs]
             log = open(self.logs / f"gate-{k}.log", "w", encoding="utf-8")
-            env = dict(os.environ, OMP_NUM_THREADS="1", **({"TW_EVERYDAY_EXE": str(exe)} if exe else {}))
+            env = dict(os.environ, OMP_NUM_THREADS="1", **({"TW_TRIP_BANDS_EXE": str(exe)} if exe else {}))
             procs.append((subprocess.Popen([*self.tw("pack_gate"), *part, "--no-browser", "--out", out],
                                            stdout=log, stderr=subprocess.STDOUT, cwd=str(MAPS), env=env), log))
         t = time.time()
@@ -190,56 +204,75 @@ class Run:
               f"{len(new)} with a FAIL the baseline lacks ({self.logs / 'gate-new-fails.txt'})", flush=True)
 
     def everyday_exe(self):
+        import simbin
         sim = Path(os.environ.get("TW_SIM_DIR") or SIM)
-        e = {"CARGO_BUILD_JOBS": str(self.jobs),
-             "PATH": os.path.join(os.path.expanduser("~"), ".cargo", "bin") + os.pathsep + os.environ.get("PATH", "")}
-        cargo = shutil.which("cargo", path=e["PATH"])
-        p = subprocess.run([cargo, "test", "--release", "--features", "demand", "--lib", "--no-run", "--message-format", "json",
-                            "--manifest-path", str(sim / "Cargo.toml")], env=dict(os.environ, **e),
-                           capture_output=True, text=True, encoding="utf-8", errors="replace")
-        exe = None
-        for ln in p.stdout.splitlines():
-            if ln.startswith("{"):
-                m = json.loads(ln)
-                if m.get("reason") == "compiler-artifact" and m.get("executable") and m.get("profile", {}).get("test"):
-                    exe = m["executable"]
-        if not exe:
-            print("  the rates test did not build; each gate process builds it", flush=True)
+        log = self.logs / "trip_bands.log"
+        try:
+            exe, _ = simbin.build(TW, "trip_bands", sim=sim, jobs=self.jobs, log=log)
+        except (OSError, subprocess.CalledProcessError):
+            print(f"  the rates program did not build ({log}), each gate process builds it", flush=True)
             return None
-        out = self.logs / f"everyday{Path(exe).suffix}"
-        shutil.copy2(exe, out)
-        return out
+        # Other jobs can replace the shared target before this batch reaches its gate.
+        return shutil.copy2(exe, self.logs / exe.name)
 
     def load(self):
         self.step("load", [*self.tw("t2213_packs_load"), self.logs / "packs_load_after.json",
                            "--against", BASELINE, "--jobs", str(self.jobs)], check=False)
 
+    def fit(self, before):
+        log = self.logs / "fit.log"
+        start = log.stat().st_size if log.exists() else 0
+        self.step("fit", self.tw("fit_board", "settle", "--before", str(before)))
+        with log.open("rb") as f:
+            f.seek(start)
+            result = run_report.step_result(f.read().decode("utf-8", errors="replace"))
+        if held := result["fit_held_job"]:
+            print(run_report.fit_line(held), flush=True)
+        before.unlink()
+
     def freeze(self):
         self.step("freeze", self.tw("freeze", "--locked"))  # this run holds the packs lock
 
     def go(self, start):
+        os.environ.setdefault("TW_CORE_POOL", "world")
         sys.path.insert(0, str(HERE))
+        import fit_board
+        import freeze
         import shared_lock
-        # waits until all jobs are free (a claim is never granted past the cap); exits if none come
-        subprocess.run([PY, MAPS / "cores.py", "claim", str(self.jobs), "light-pass", "--pid", str(os.getpid()),
-                        f"T-3244 light pass {self.batch}"], cwd=str(MAPS), check=True)
+        # waits until all jobs are free (a claim is never granted past the cap); exits if none come. A parent that
+        # claimed for it (tools/rebuildq.py) says so with TW_CORES, or this would wait for the parent's cores.
+        own_claim = not os.environ.get("TW_CORES")
+        if own_claim:
+            subprocess.run([PY, MAPS / "cores.py", "claim", str(self.jobs), "light-pass", "--pid", str(os.getpid()),
+                            f"T-3244 light pass {self.batch}"], cwd=str(MAPS), check=True)
         print(f"light pass {self.batch}: {len(self.air)} packs with airports, {len(self.rest)} without; jobs {self.jobs}; "
               f"logs {self.logs}", flush=True)
         t0 = time.time()
         todo = self.steps or STEPS[STEPS.index(start):]
-        # the rates test from sim/ as it is at the start, so a sim edit meanwhile changes nothing (T-931)
+        # the rates program from sim/ as it is at the start, so a sim edit meanwhile changes nothing (T-931)
         self.exe = self.everyday_exe() if "gate" in todo else None
         try:
             with shared_lock.held("packs", f"light_pass {self.batch}"):
+                freeze.wait_gates(TW)
+                before = self.logs / "fit-before.json"
                 for s in todo:
+                    # A resumed batch still owns the packs written before the interruption.
+                    if not before.exists():
+                        fit_board.write_stamps(TW, before)
+                    if s == "freeze":
+                        self.fit(before)
                     getattr(self, s)()
                     (self.logs / "done.json").write_text(json.dumps({"last": s, "times": self.times}, indent=1))
+                if todo[-1] != "freeze":
+                    self.fit(before)
         finally:
-            subprocess.run([PY, MAPS / "cores.py", "release", "light-pass"], cwd=str(MAPS))
+            if own_claim:
+                subprocess.run([PY, MAPS / "cores.py", "release", "light-pass"], cwd=str(MAPS))
             print(f"light pass: {time.time() - t0:.0f} s; times {self.times}", flush=True)
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("TW_CORE_POOL", "world")
     args = sys.argv[1:]
     if args[:1] == ["trips"]:  # the trips step, in its own process
         import shared_lock

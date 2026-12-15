@@ -1,0 +1,747 @@
+"""Unit tests for agent_cargo.py changed-file detection and demand/WASM build trimming (T-5180).
+
+Run from the maps root:
+    venv\\Scripts\\python.exe -m unittest trainworld/tools/test_agent_cargo.py
+"""
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TOOLS = Path(__file__).resolve().parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import agent_cargo  # noqa: E402
+import testroot  # noqa: E402
+
+
+class DemandTouchedTests(unittest.TestCase):
+    def test_fail_safe_on_none(self):
+        self.assertTrue(agent_cargo.demand_files_touched(None))
+
+    def test_empty_and_track_only(self):
+        self.assertFalse(agent_cargo.demand_files_touched([]))
+        self.assertFalse(
+            agent_cargo.demand_files_touched([
+                "trainworld/sim/src/track/net/conns.rs",
+                "trainworld/sim/src/diagram.rs",
+                "trainworld/sim/src/demand_helper.rs",
+            ])
+        )
+
+    def test_demand_dir_and_cargo_toml(self):
+        self.assertTrue(agent_cargo.demand_files_touched(["trainworld/sim/src/demand/api.rs"]))
+        self.assertTrue(agent_cargo.demand_files_touched(["trainworld/sim/src/demand/sub/new.rs"]))
+        self.assertTrue(agent_cargo.demand_files_touched(["trainworld/sim/src/shared/mod.rs"]))
+        self.assertTrue(agent_cargo.demand_files_touched(["trainworld/sim/src/shared/frame.rs"]))
+        self.assertTrue(agent_cargo.demand_files_touched(["trainworld/sim/Cargo.toml"]))
+        self.assertTrue(agent_cargo.demand_files_touched([r"trainworld\sim\src\demand\api.rs"]))
+        self.assertTrue(agent_cargo.demand_files_touched([r"trainworld\sim\src\shared\mod.rs"]))
+        self.assertEqual(agent_cargo.wasm_script(False, ["trainworld/sim/src/shared/mod.rs"], True), ("wasm:agent", None))
+
+
+class TestPlanTests(unittest.TestCase):
+    def test_parse_test_args(self):
+        self.assertFalse(agent_cargo.parse_test_args([]))
+        self.assertTrue(agent_cargo.parse_test_args(["--demand"]))
+        self.assertTrue(agent_cargo.parse_test_args(["--all-features"]))
+        self.assertEqual(agent_cargo.parse_test_opts([]), (False, False, [], [], {}))
+        self.assertEqual(agent_cargo.parse_test_opts(["-q"]), (False, False, [], [], {}))
+        self.assertEqual(agent_cargo.parse_test_opts(["--quiet"]), (False, False, [], [], {}))
+        self.assertEqual(agent_cargo.parse_test_opts(["--verbose"]), (False, True, [], [], {}))
+        self.assertEqual(agent_cargo.parse_test_opts(["-v", "--demand"]), (True, True, [], [], {}))
+
+    def test_parse_test_filters(self):
+        p = agent_cargo.parse_test_opts
+        self.assertEqual(p(["t5418_"]), (False, False, [], ["t5418_"], {}))
+        self.assertEqual(p(["--lib", "stubturn"]), (False, False, ["--lib"], ["stubturn"], {}))
+        self.assertEqual(p(["cycle", "--", "--nocapture"]), (False, False, [], ["cycle", "--nocapture"], {}))
+        self.assertEqual(p(["--filter", "track::edit"]), (False, False, [], ["track::edit"], {}))
+        self.assertEqual(p(["--filter=a", "--skip", "slow", "--", "--exact", "b"]),
+                         (False, False, [], ["a", "--skip", "slow", "--exact", "b"], {}))
+        self.assertEqual(p(["--demand", "-v", "x"]), (True, True, [], ["x"], {}))
+
+    def test_load_timeout(self):
+        parse = agent_cargo.parse_test_opts
+        self.assertEqual(parse(["--secs", "1800"])[-1], {"T6179_SECS": "1800"})
+        for args in ([], ["0"], ["x"], ["-1"], [str(2**64)]):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "--secs"):
+                parse(["--secs", *args])
+
+    def test_sandbox_refusal_precedes_seed_and_compile(self):
+        with mock.patch.dict(os.environ, {agent_cargo.twpaths.SANDBOXED_RUN: "1"}), \
+             mock.patch.object(agent_cargo._cores(), "Locked", side_effect=SystemExit("ledger denied")), \
+             mock.patch.object(agent_cargo, "seed_target") as seed, \
+             mock.patch.object(agent_cargo, "compile_check") as compile_check:
+            with self.assertRaisesRegex(SystemExit, "ledger denied"):
+                agent_cargo.main(["test", "t620", "--", "--ignored"])
+            seed.assert_not_called()
+            compile_check.assert_not_called()
+
+    def test_parse_test_rejects_unsafe(self):
+        for bad in (
+            ["x&calc"], ["x|y"], ["x;y"], ["a b"], ["%PATH%"], ['"x"'], ["x>out"], ["^x"],
+            ["--manifest-path", "C:/evil/Cargo.toml"], ["--manifest-path=C:/evil/Cargo.toml"],
+            ["--target-dir", "C:/x"], ["--config", "build.rustc='evil'"], ["-Zunstable-options"],
+            ["--features", "demand"], ["--release"], ["--bin", "x"], ["--test", "x"], ["--profile", "dev"],
+            ["--", "--logfile", "out.txt"], ["--", "--test-threads=64"], ["--", "x&calc"], ["--", "--", "x"],
+            ["--filter"], ["--filter", "--nocapture"], ["--skip=a&b"], ["--filter="],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                agent_cargo.parse_test_opts(bad)
+
+    def test_test_cmd_appends_filters(self):
+        self.assertEqual(agent_cargo._test_cmd([], 3), ["cargo", "test", "--profile", "agent", "--lib", "--", "--test-threads=3"])
+        self.assertEqual(
+            agent_cargo._test_cmd(["--features", "demand", "--lib"], 2, ["--lib"], ["cyc", "--nocapture"]),
+            ["cargo", "test", "--profile", "agent", "--features", "demand", "--lib", "--", "--test-threads=2", "cyc", "--nocapture"],
+        )
+        self.assertEqual(agent_cargo._test_cmd([], 2, ["--lib"]), ["cargo", "test", "--profile", "agent", "--lib", "--", "--test-threads=2"])
+
+    def test_test_cmd_always_lib_once(self):
+        for extra, cargo_args in (([], []), ([], ["--lib"]), (["--features", "demand", "--lib"], []),
+                                  (["--features", "demand", "--lib"], ["--lib"])):
+            with self.subTest(extra=extra, cargo_args=cargo_args):
+                self.assertEqual(agent_cargo._test_cmd(extra, 1, cargo_args).count("--lib"), 1)
+
+    def test_check_still_compiles_all_targets(self):
+        self.assertIn(["--all-targets"], agent_cargo.CHECKS)
+        self.assertIn(["--all-targets", "--features", "demand"], agent_cargo.CHECKS)
+        self.assertIn(["--lib", "--bins", "--no-default-features", "--features", "demand"], agent_cargo.CHECKS)
+
+    def _run_main(self, argv, changed=(), stamped=False, checks=1):
+        testroot.make(self)   # the run record goes under the maps root's artifacts/ when git is mocked
+        orig_sim = agent_cargo.SIM
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_cargo.SIM = tmp
+            done = subprocess.CompletedProcess([], 0, stdout="test result: ok. 1 passed\n")
+            try:
+                with mock.patch.object(agent_cargo, "claim", return_value=2), \
+                     mock.patch.object(agent_cargo, "seed_target"), \
+                     mock.patch.object(agent_cargo.win_pin, "pin_self"), \
+                     mock.patch.object(agent_cargo.win_pin, "pin_claimed"), \
+                     mock.patch.object(agent_cargo.win_pin, "release_claimed"), \
+                     mock.patch.object(agent_cargo, "sim_tree", return_value="abc123"), \
+                     mock.patch.object(agent_cargo, "sim_changed_files", return_value=list(changed)), \
+                     mock.patch.object(agent_cargo, "stamp_matches", return_value=stamped), \
+                     mock.patch.object(agent_cargo, "compile_check", return_value=0) as m_check, \
+                     mock.patch.object(agent_cargo, "write_stamp") as m_write, \
+                     mock.patch.object(agent_cargo.subprocess, "run", return_value=done), \
+                     mock.patch.object(agent_cargo.progress, "run_child", return_value=done) as m_run, \
+                     mock.patch("builtins.print"), \
+                     self.assertRaises(SystemExit) as ex:
+                    agent_cargo.main(argv)
+            finally:
+                agent_cargo.SIM = orig_sim
+        self.assertEqual(ex.exception.code, 0)
+        self.assertEqual(m_check.call_count, checks)
+        return m_write, [c.args[0] for c in m_run.call_args_list if c.args and c.args[0][:2] == ["cargo", "test"]]
+
+    def test_save_only_reaches_cargo_from_tree_own_scratch_or_shared_fetched(self):
+        tree = testroot.make(self)
+        scratch = agent_cargo.twpaths.scratch(tree)
+        other = scratch.parent / "other"
+        name = "t6179_day324_loads_in_time"
+        with mock.patch.object(agent_cargo, "TREE", str(tree)), \
+             mock.patch.object(agent_cargo.twpaths, "scratch", return_value=scratch), \
+             mock.patch.dict(os.environ, T6179_SAVE="original"), \
+             mock.patch.object(agent_cargo, "run_cargo_captured") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="test result: ok. 1 passed\n")
+            for save in (tree / "day.save", scratch / "day.save", other / "fetched" / "day 324.save"):
+                self._run_main(["test", name, "--save", str(save), "--ignored", "--nocapture", "--secs", "900"])
+                cmd, env, _ = run.call_args.args
+                self.assertEqual(cmd[-3:], [name, "--ignored", "--nocapture"])
+                self.assertEqual(env["T6179_SECS"], "900")
+                self.assertEqual(env["T6179_SAVE"], str(save.resolve()))
+                self.assertEqual(os.environ["T6179_SAVE"], "original")
+            for folder in (other, other / "fetched" / "..", other / "private" / "fetched", tree.parent / "other" / "fetched"):
+                with self.subTest(folder=folder), self.assertRaisesRegex(ValueError, "tree.*scratch.*fetched"):
+                    agent_cargo.parse_test_opts(["--save", str(folder / "day.save")])
+            with self.assertRaisesRegex(ValueError, "--save"):
+                agent_cargo.parse_test_opts(["--save"])
+
+    def test_main_full_run_stamps_tested(self):
+        full = [["cargo", "test", "--profile", "agent", "--lib", "--", "--test-threads=2"]]
+        for argv, changed in ((["test", "--full"], ()), (["test"], ["trainworld/sim/src/lib.rs"]),
+                              (["test"], ["trainworld/sim/build.rs"])):
+            with self.subTest(argv=argv, changed=changed):
+                m_write, cmds = self._run_main(argv, changed)
+                m_write.assert_called_once_with(agent_cargo.TESTED, "abc123")
+                self.assertEqual(cmds, full)
+        # T-5781: the landing's --full on a sim/ the full suite already passed on runs nothing, the check included
+        m_write, cmds = self._run_main(["test", "--full"], stamped=True, checks=0)
+        m_write.assert_not_called()
+        self.assertEqual(cmds, [])
+
+    def test_main_runs_the_changed_modules_tests(self):
+        """T-5781: no test names -> the changed modules' tests, never stamped; no sim/src change -> only the check."""
+        base = ["cargo", "test", "--profile", "agent", "--lib", "--", "--test-threads=2"]
+        mods = {"track/wasm/across.rs": "track::wasm::across", "track/wasm/across_tests.rs": "track::wasm::tests::across_tests"}
+        with mock.patch.object(agent_cargo, "sim_modules", return_value=mods):
+            m_write, cmds = self._run_main(["test", "--", "--nocapture"], ["trainworld/sim/src/track/wasm/across.rs"])
+        m_write.assert_not_called()
+        self.assertEqual(cmds, [base + ["--nocapture", "track::wasm::across::", "track::wasm::tests::across_tests::"]])
+        m_write, cmds = self._run_main(["test"], ["trainworld/sim/src/bin/demand_mem.rs"])
+        self.assertEqual(cmds, [])
+
+    def test_changed_test_filters(self):
+        """T-5781: files map to the modules rustc gives them (#[path] from the declaring file's folder), plus the
+        module of each <name>_tests.rs wherever it is declared."""
+        files = {
+            "lib.rs": "pub mod shared;\npub mod track;\n",
+            "shared/mod.rs": "pub mod frame;\n",
+            "shared/frame.rs": "",
+            "track/mod.rs": "#[cfg(test)]\nmod frame_tests;\npub mod wasm;\n#[path = \"derived_tests.rs\"] mod tests;\n",
+            "track/frame_tests.rs": "",
+            "track/derived_tests.rs": "#[path = \"derived_route_tests.rs\"]\nmod route;\n",
+            "track/derived_route_tests.rs": "",
+            "track/wasm.rs": "pub(crate) mod across;\n#[cfg(test)]\nmod tests;\n",
+            "track/wasm/across.rs": "",
+            "track/wasm/tests.rs": "#[path = \"across_tests.rs\"]\nmod across_tests;\n",
+            "track/wasm/across_tests.rs": "",
+        }
+        with tempfile.TemporaryDirectory() as src:
+            for rel, text in files.items():
+                Path(src, rel).parent.mkdir(parents=True, exist_ok=True)
+                Path(src, rel).write_text(text, encoding="utf-8")
+            mods = agent_cargo.sim_modules(src)
+        self.assertEqual(mods["track/derived_route_tests.rs"], "track::tests::route")
+        self.assertEqual(mods["track/wasm/across_tests.rs"], "track::wasm::tests::across_tests")
+        f = lambda paths: agent_cargo.changed_test_filters(paths, mods)   # noqa: E731
+        self.assertEqual(f(["trainworld/sim/src/track/wasm/across.rs", "trainworld/sim/src/track/derived_route_tests.rs",
+                            "trainworld/app/src/main.ts"]),
+                         ["track::tests::route::", "track::wasm::across::", "track::wasm::tests::across_tests::"])
+        self.assertEqual(f(["trainworld/sim/src/bin/demand_mem.rs"]), [])
+        for whole in (None, ["trainworld/sim/src/lib.rs"], ["trainworld/sim/build.rs"],
+                      ["trainworld/sim/src/shared/mod.rs"], ["trainworld/sim/src/shared/frame.rs"],
+                      ["trainworld/sim/src/track/fixture.json"], ["trainworld/sim/src/track/gone.rs"]):
+            with self.subTest(whole=whole):
+                self.assertIsNone(f(whole))
+
+        mods["track/wasm/edit_table_tests.rs"] = "track::wasm::tests::edit_table_tests"
+        self.assertEqual(f(["trainworld/sim/src/track/derived_route_tests.rs"]),
+                         ["track::tests::route::", "track::wasm::tests::edit_table_tests::"])
+
+    def test_check_first_and_unclaimed(self):
+        """T-5753/T-5755: a compile error ends `test` before any claim or test build; `check` never claims, and stamps
+        tw-sim-checked (with the hash from before it ran) only when all of CHECKS passed with no extra arguments."""
+        testroot.make(self)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(agent_cargo, "SIM", tmp), \
+                mock.patch.object(agent_cargo, "claim") as claim, mock.patch.object(agent_cargo, "seed_target"), \
+                mock.patch.object(agent_cargo.win_pin, "pin_self"), mock.patch.object(agent_cargo, "cargo_exe", return_value="cargo"), \
+                mock.patch.object(agent_cargo, "sim_tree", return_value="abc123"), \
+                mock.patch.object(agent_cargo, "git_dir", return_value=None), \
+                mock.patch.object(agent_cargo, "sim_changed_files", return_value=["trainworld/sim/src/lib.rs"]), \
+                mock.patch("sys.stderr", new_callable=io.StringIO), mock.patch("builtins.print"):
+            for argv, rcs, want_rc, stamped in ((["test"], [101], 101, False), (["check"], [0, 101], 101, False),
+                                                (["check", "--lib"], [0, 0, 0], 0, False), (["check"], [0, 0, 0], 0, True)):
+                stamp = Path(tmp, "target", agent_cargo.CHECKED)
+                stamp.unlink(missing_ok=True)
+                with self.subTest(argv=argv), mock.patch.object(agent_cargo.subprocess, "call", side_effect=rcs) as call, \
+                        mock.patch.object(agent_cargo.subprocess, "run") as run, self.assertRaises(SystemExit) as ex:
+                    agent_cargo.main(argv)
+                self.assertEqual(ex.exception.code, want_rc)
+                self.assertEqual(call.call_count, len(rcs))
+                self.assertEqual(call.call_args.kwargs["env"]["CARGO_BUILD_JOBS"], str(agent_cargo.CHECK_JOBS))
+                run.assert_not_called()
+                self.assertEqual(stamp.exists(), stamped, argv)
+            claim.assert_not_called()
+            self.assertTrue(agent_cargo.stamp_matches(agent_cargo.CHECKED, "abc123"))
+            for changed, want in (([], 0), (["trainworld/sim/src/lib.rs"], 0)):
+                with mock.patch.object(agent_cargo, "sim_changed_files", return_value=changed):
+                    self.assertEqual(agent_cargo.checked(), want)
+            with mock.patch.object(agent_cargo, "sim_changed_files", return_value=["trainworld/sim/src/lib.rs"]), \
+                    mock.patch.object(agent_cargo, "sim_tree", return_value="edited"):
+                self.assertEqual(agent_cargo.checked(), 1)
+
+    def test_main_filtered_run_never_stamps_tested(self):
+        base = ["cargo", "test", "--profile", "agent", "--lib"]
+        for argv, want in (
+            (["test", "t5418_"], base + ["--", "--test-threads=2", "t5418_"]),
+            (["test", "--lib"], base + ["--", "--test-threads=2"]),
+        ):
+            with self.subTest(argv=argv):
+                m_write, cmds = self._run_main(argv)
+                m_write.assert_not_called()
+                self.assertEqual(cmds, [want])
+
+    def test_summarize_test_output_pass(self):
+        raw = "\n".join([
+            "   Compiling sim v0.1.0",
+            "warning: unused variable: `x`",
+            "  --> src/lib.rs:10:9",
+            "warning: `sim` (lib) generated 1 warning",
+            "test a::one ... ok",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+        ])
+        got = agent_cargo.summarize_test_output(raw, 0)
+        self.assertEqual(
+            got,
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+            "compiler warnings: 1",
+        )
+
+    def test_summarize_test_output_fail_and_compile_err(self):
+        fail_raw = "\n".join([
+            "test a::ok ... ok",
+            "test a::bad ... FAILED",
+            "",
+            "failures:",
+            "",
+            "---- a::bad stdout ----",
+            "thread 'a::bad' panicked at src/lib.rs:5:9:",
+            "assertion failed: false",
+            "",
+            "failures:",
+            "    a::bad",
+            "",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+        ])
+        got_fail = agent_cargo.summarize_test_output(fail_raw, 101)
+        self.assertIn("---- a::bad stdout ----", got_fail)
+        self.assertIn("assertion failed: false", got_fail)
+        self.assertIn("    a::bad", got_fail)
+        self.assertIn("test result: FAILED.", got_fail)
+        self.assertNotIn("test a::ok ... ok", got_fail)
+
+        compile_raw = "error[E0425]: cannot find value `nope` in this scope\n"
+        self.assertEqual(agent_cargo.summarize_test_output(compile_raw, 101), compile_raw.rstrip())
+
+    def test_test_suites_skips_demand_for_track_only(self):
+        suites, note = agent_cargo.test_suites(False, ["trainworld/sim/src/track/edit.rs"])
+        self.assertEqual(suites, ([],))
+        self.assertIsNotNone(note)
+        self.assertIn("use --demand to run demand tests", note)
+
+    def test_test_suites_runs_both_when_needed_or_forced(self):
+        both = ([], ["--features", "demand", "--lib"])
+        self.assertEqual(agent_cargo.test_suites(True, ["trainworld/sim/src/track/edit.rs"]), (both, None))
+        self.assertEqual(agent_cargo.test_suites(False, ["trainworld/sim/src/demand/api.rs"]), (both, None))
+        self.assertEqual(agent_cargo.test_suites(False, ["trainworld/sim/Cargo.toml"]), (both, None))
+        self.assertEqual(agent_cargo.test_suites(False, None), (both, None))
+
+
+class WasmPlanTests(unittest.TestCase):
+    def test_parse_wasm_args(self):
+        self.assertFalse(agent_cargo.parse_wasm_args([]))
+        self.assertTrue(agent_cargo.parse_wasm_args(["--demand"]))
+        self.assertTrue(agent_cargo.parse_wasm_args(["--all"]))
+        self.assertTrue(agent_cargo.parse_wasm_args(["--all-features"]))
+        with self.assertRaises(ValueError):
+            agent_cargo.parse_wasm_args(["--bogus"])
+
+    def test_wasm_script_selection(self):
+        script, note = agent_cargo.wasm_script(False, ["trainworld/sim/src/track/edit.rs"], True)
+        self.assertEqual(script, "wasm:agent:track")
+        self.assertIsNotNone(note)
+        self.assertIn("use --demand to build both", note)
+
+        self.assertEqual(agent_cargo.wasm_script(False, ["trainworld/sim/src/track/edit.rs"], False), ("wasm:agent", None))
+        self.assertEqual(agent_cargo.wasm_script(False, ["trainworld/sim/src/demand/api.rs"], True), ("wasm:agent", None))
+        self.assertEqual(agent_cargo.wasm_script(True, ["trainworld/sim/src/track/edit.rs"], True), ("wasm:agent", None))
+        self.assertEqual(agent_cargo.wasm_script(False, None, True), ("wasm:agent", None))
+
+
+class GitHelperTests(unittest.TestCase):
+    def test_sim_changed_files_combines_diff_and_untracked(self):
+        outputs = [
+            mock.Mock(stdout="abc123\n"),
+            mock.Mock(stdout="trainworld/sim/src/track/a.rs\n"),
+            mock.Mock(stdout="trainworld/sim/src/demand/new.rs\ntrainworld/sim/src/track/a.rs\n"),
+        ]
+        with mock.patch.object(agent_cargo.subprocess, "run", side_effect=outputs):
+            got = agent_cargo.sim_changed_files(tree="C:/fake")
+        self.assertEqual(got, ["trainworld/sim/src/demand/new.rs", "trainworld/sim/src/track/a.rs"])
+
+    def test_sim_changed_files_returns_none_on_git_error(self):
+        err = subprocess.CalledProcessError(128, ["git"])
+        with mock.patch.object(agent_cargo.subprocess, "run", side_effect=err):
+            self.assertIsNone(agent_cargo.sim_changed_files(tree="C:/fake"))
+
+    def test_demand_wasm_fresh_checks_files_and_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "app"
+            demand_dir = app_dir / "src" / "wasm" / "demand"
+            demand_dir.mkdir(parents=True)
+            self.assertFalse(agent_cargo.demand_wasm_fresh(tree=tmp, app_dir=str(app_dir)))
+
+            wasm_bin = demand_dir / "sim_bg.wasm"
+            wasm_dts = demand_dir / "sim.d.ts"
+            wasm_bin.write_bytes(b"\0asm")
+            wasm_dts.write_text("export {};\n", encoding="utf-8")
+            os.utime(wasm_bin, (1000, 1000))
+
+            with mock.patch.object(
+                agent_cargo.subprocess,
+                "run",
+                side_effect=[mock.Mock(stdout="abc123\n"), mock.Mock(stdout="900\n")],
+            ) as run_mock:
+                self.assertTrue(agent_cargo.demand_wasm_fresh(tree=tmp, app_dir=str(app_dir)))
+                log_cmd = run_mock.call_args_list[1][0][0]
+                self.assertIn("trainworld/sim/src/shared", log_cmd)
+
+            with mock.patch.object(
+                agent_cargo.subprocess,
+                "run",
+                side_effect=[mock.Mock(stdout="abc123\n"), mock.Mock(stdout="1200\n")],
+            ):
+                self.assertFalse(agent_cargo.demand_wasm_fresh(tree=tmp, app_dir=str(app_dir)))
+
+
+class TreeFlagTests(unittest.TestCase):
+    def test_parse_global_args(self):
+        self.assertEqual(agent_cargo.parse_global_args(["test"]), (None, ["test"]))
+        self.assertEqual(agent_cargo.parse_global_args(["--tree", "my-tree", "test", "--demand"]), ("my-tree", ["test", "--demand"]))
+        self.assertEqual(agent_cargo.parse_global_args(["--tree=my-tree", "check"]), ("my-tree", ["check"]))
+        for bad in (["--tree"], ["--tree", "--demand"], ["--tree="], ["--tree=-x"]):
+            with self.assertRaises(ValueError):
+                agent_cargo.parse_global_args(bad)
+
+    def test_resolve_tree_dir_valid_and_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / ".tw-trees" / "demo-1"
+            tree.mkdir(parents=True)
+            (tree / ".git").write_text("gitdir: ../../.git/worktrees/demo-1\n", encoding="utf-8")
+            self.assertEqual(agent_cargo.resolve_tree_dir("demo-1", maps=tmp), str(tree))
+
+            # Missing .git or missing folder
+            no_git = Path(tmp) / ".tw-trees" / "no-git"
+            no_git.mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                agent_cargo.resolve_tree_dir("no-git", maps=tmp)
+            with self.assertRaises(ValueError):
+                agent_cargo.resolve_tree_dir("missing", maps=tmp)
+
+            # Invalid names / traversal / _seed
+            for bad in ("", ".", "..", "_seed", "../x", "a/b", "a\\b", "bad name"):
+                with self.assertRaises(ValueError):
+                    agent_cargo.resolve_tree_dir(bad, maps=tmp)
+
+    def test_set_tree_updates_module_paths_and_main_uses_it(self):
+        orig = (agent_cargo.TREE, agent_cargo.MAPS_CORES, agent_cargo.SIM, agent_cargo.APP)
+        try:
+            maps = testroot.make(self).parent
+            main_cores = maps / "cores.py"
+            main_cores.write_text("# cores\n", encoding="utf-8")
+            tree = maps / ".tw-trees" / "demo-2"
+            tree.mkdir(parents=True)
+            (tree / ".git").write_text("gitdir: ../../.git/worktrees/demo-2\n", encoding="utf-8")
+
+            with mock.patch.object(agent_cargo.win_pin, "pin_self"), \
+                 mock.patch.object(agent_cargo.twpaths, "worker_run", return_value=""), \
+                 mock.patch.object(agent_cargo, "checked", return_value=0) as m_checked:
+                with self.assertRaises(SystemExit) as cm:
+                    agent_cargo.main(["--tree", "demo-2", "checked"])
+                self.assertEqual(cm.exception.code, 0)
+                m_checked.assert_called_once()
+                self.assertEqual(agent_cargo.TREE, os.path.abspath(str(tree)))
+                self.assertEqual(agent_cargo.SIM, os.path.join(os.path.abspath(str(tree)), "trainworld", "sim"))
+                self.assertEqual(agent_cargo.APP, os.path.join(os.path.abspath(str(tree)), "trainworld", "app"))
+                self.assertEqual(agent_cargo.MAPS_CORES, str(main_cores))
+        finally:
+            agent_cargo.TREE, agent_cargo.MAPS_CORES, agent_cargo.SIM, agent_cargo.APP = orig
+
+
+class Lnk1120RetryTests(unittest.TestCase):
+    def _run(self, outputs, make_incremental=True):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            rc, out = outputs[min(len(calls), len(outputs)) - 1]
+            return subprocess.CompletedProcess(cmd, rc, stdout=out)
+
+        with tempfile.TemporaryDirectory() as d:
+            inc = Path(d, "target", "agent", "incremental")
+            if make_incremental:
+                inc.mkdir(parents=True)
+            with mock.patch.object(agent_cargo, "SIM", d), mock.patch.object(agent_cargo.progress, "run_child", fake_run):
+                proc = agent_cargo.run_cargo_captured(["cargo", "test"], {}, False)
+            return proc, calls, inc.exists()
+
+    def test_retries_once_and_clears_incremental(self):
+        proc, calls, inc_exists = self._run([(1, "fatal error LNK1120: 3 unresolved externals"), (0, "ok")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse(inc_exists)
+
+    def test_never_retries_twice(self):
+        proc, calls, _ = self._run([(1, "LNK1120"), (1, "LNK1120")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(proc.returncode, 1)
+
+    def test_no_retry_without_incremental_dir_or_other_failure(self):
+        self.assertEqual(len(self._run([(1, "LNK1120")], make_incremental=False)[1]), 1)
+        self.assertEqual(len(self._run([(101, "test failed")])[1]), 1)
+
+    def test_lld_undefined_symbol_retries_once(self):
+        for msg in ("lld-link: error: undefined symbol: foo", "rust-lld: error: undefined symbol: foo"):
+            proc, calls, inc_exists = self._run([(1, msg), (1, msg)])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(proc.returncode, 1)
+            self.assertFalse(inc_exists)
+
+    def test_wasm_rust_lld_recovers_and_clears_only_wasm_incremental(self):
+        err_msgs = (
+            "error: linking with `rust-lld` failed: exit code: 1\n"
+            "  = note: rust-lld: error: C:\\sim\\target\\wasm32-unknown-unknown\\agent\\incremental\\sim-1\\s-2\\a.rcgu.o: "
+            "undefined symbol: llvm.expect.i1\n",
+            "error: linking with `rust-lld` failed: exit code: 1\n"
+            "  = note: rust-lld: error: not a valid wasm file: a.rcgu.o\n",
+        )
+        for msg in err_msgs:
+            with self.subTest(msg=msg), tempfile.TemporaryDirectory() as d:
+                wasm_inc = Path(d, "target", "wasm32-unknown-unknown", "agent", "incremental")
+                wasm_deps = Path(d, "target", "wasm32-unknown-unknown", "agent", "deps")
+                native_inc = Path(d, "target", "agent", "incremental")
+                for p in (wasm_inc, wasm_deps, native_inc):
+                    p.mkdir(parents=True)
+                calls = []
+
+                def fake_run(cmd, **kw):
+                    calls.append((cmd, kw.get("cwd")))
+                    if len(calls) == 1:
+                        return subprocess.CompletedProcess(cmd, 1, stdout=msg)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[INFO]: Done\n")
+
+                with mock.patch.object(agent_cargo, "SIM", d), \
+                     mock.patch.object(agent_cargo.progress, "run_child", fake_run), \
+                     mock.patch("builtins.print") as m_print:
+                    proc = agent_cargo.run_cargo_captured(
+                        ["npm", "run", "wasm:agent"], {}, False, target="wasm32-unknown-unknown",
+                    )
+
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(proc.returncode, 0)
+                self.assertFalse(wasm_inc.exists())
+                self.assertTrue(wasm_deps.exists())
+                self.assertTrue(native_inc.exists())
+                printed = " ".join(str(a) for c in m_print.call_args_list for a in c.args)
+                self.assertIn("target/wasm32-unknown-unknown/agent/incremental", printed)
+                self.assertIn("retrying once", printed)
+
+    def test_wasm_non_incremental_error_does_not_retry(self):
+        for msg in ("error[E0425]: cannot find value `x`", "rust-lld: error: cannot open output file"):
+            with self.subTest(msg=msg), tempfile.TemporaryDirectory() as d:
+                wasm_inc = Path(d, "target", "wasm32-unknown-unknown", "agent", "incremental")
+                wasm_inc.mkdir(parents=True)
+                calls = []
+
+                def fake_run(cmd, **kw):
+                    calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 1, stdout=msg)
+
+                with mock.patch.object(agent_cargo, "SIM", d), \
+                     mock.patch.object(agent_cargo.progress, "run_child", fake_run):
+                    proc = agent_cargo.run_cargo_captured(
+                        ["npm", "run", "wasm:agent"], {}, False, target="wasm32-unknown-unknown",
+                    )
+
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(proc.returncode, 1)
+                self.assertTrue(wasm_inc.exists())
+
+    def test_incremental_dir_respects_target_profile_and_env(self):
+        with mock.patch.object(agent_cargo, "SIM", "/fake/sim"):
+            self.assertEqual(
+                Path(agent_cargo.incremental_dir()),
+                Path("/fake/sim/target/agent/incremental"),
+            )
+            self.assertEqual(
+                Path(agent_cargo.incremental_dir(target="wasm32-unknown-unknown", profile="wasm")),
+                Path("/fake/sim/target/wasm32-unknown-unknown/wasm/incremental"),
+            )
+            self.assertEqual(
+                Path(agent_cargo.incremental_dir(target="wasm32-unknown-unknown", env={"CARGO_TARGET_DIR": "/custom"})),
+                Path("/custom/wasm32-unknown-unknown/agent/incremental"),
+            )
+
+    def test_wasm_main_retries_on_rust_lld_and_stamps_sim_tree(self):
+        testroot.make(self)
+        err = (
+            "error: linking with `rust-lld` failed: exit code: 1\n"
+            "  = note: rust-lld: error: undefined symbol: llvm.expect.i1\n"
+        )
+        for argv, expected_script in ((["wasm"], "wasm:agent:track"), (["wasm", "--demand"], "wasm:agent")):
+            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp:
+                sim_dir = Path(tmp, "sim")
+                app_dir = Path(tmp, "app")
+                wasm_inc = sim_dir / "target" / "wasm32-unknown-unknown" / "agent" / "incremental"
+                wasm_inc.mkdir(parents=True)
+                (app_dir / "src" / "wasm").mkdir(parents=True)
+                npm_calls = []
+
+                def fake_run(cmd, **kw):
+                    if cmd and cmd[0] == "npm":
+                        npm_calls.append(cmd)
+                        if len(npm_calls) == 1:
+                            return subprocess.CompletedProcess(cmd, 1, stdout=err)
+                        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+                with mock.patch.object(agent_cargo, "TREE", tmp), \
+                     mock.patch.object(agent_cargo, "SIM", str(sim_dir)), \
+                     mock.patch.object(agent_cargo, "APP", str(app_dir)), \
+                     mock.patch.object(agent_cargo, "claim", return_value=2), \
+                     mock.patch.object(agent_cargo, "seed_target"), \
+                     mock.patch.object(agent_cargo.win_pin, "pin_self"), \
+                     mock.patch.object(agent_cargo.win_pin, "pin_claimed"), \
+                     mock.patch.object(agent_cargo.win_pin, "release_claimed"), \
+                     mock.patch.object(agent_cargo, "sim_tree", return_value="abc123"), \
+                     mock.patch.object(agent_cargo, "sim_changed_files", return_value=[]), \
+                     mock.patch.object(agent_cargo, "demand_wasm_fresh", return_value=True), \
+                     mock.patch.object(agent_cargo.subprocess, "run", fake_run), \
+                     mock.patch.object(agent_cargo.progress, "run_child", fake_run), \
+                     mock.patch("sys.stdout", new_callable=io.StringIO), \
+                     self.assertRaises(SystemExit) as ex:
+                    agent_cargo.main(argv)
+
+                self.assertEqual(ex.exception.code, 0)
+                self.assertEqual(
+                    npm_calls,
+                    [["npm", "run", expected_script, "--prefix", str(app_dir)]] * 2,
+                )
+                self.assertFalse(wasm_inc.exists())
+                self.assertEqual((app_dir / "src" / "wasm" / ".sim-tree").read_text(encoding="utf-8"), "abc123\n")
+
+
+LINKER_VAR = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"
+
+
+class LldLinkTests(unittest.TestCase):
+    def test_finds_rustup_lld_preferring_stable(self):
+        with tempfile.TemporaryDirectory() as d:
+            tail = Path("lib", "rustlib", "x86_64-pc-windows-msvc", "bin", "rust-lld.exe")
+            for tc in ("nightly-x86_64-pc-windows-msvc", "stable-x86_64-pc-windows-msvc"):
+                p = Path(d, "toolchains", tc, tail)
+                p.parent.mkdir(parents=True)
+                p.write_bytes(b"")
+            with mock.patch.object(agent_cargo.os, "name", "nt"), mock.patch.dict(os.environ, {"RUSTUP_HOME": d}):
+                found = agent_cargo._find_lld_link()
+            self.assertEqual(Path(found), Path(d, "toolchains", "stable-x86_64-pc-windows-msvc", tail))
+
+    def test_none_without_toolchains(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(agent_cargo.os, "name", "nt"), \
+                mock.patch.dict(os.environ, {"RUSTUP_HOME": d}):
+            self.assertIsNone(agent_cargo._find_lld_link())
+
+    def _env(self, environ):
+        with mock.patch.object(agent_cargo, "_find_lld_link", return_value="C:/lld-link.exe"), \
+                mock.patch.dict(os.environ, environ):
+            for k in ("TW_NO_LLD", LINKER_VAR):
+                if k not in environ:
+                    os.environ.pop(k, None)
+            return agent_cargo._cargo_env(2)
+
+    def test_cargo_env_sets_linker(self):
+        env = self._env({})
+        self.assertEqual(env[LINKER_VAR], "C:/lld-link.exe")
+
+    def test_cargo_env_respects_opt_out_and_preset(self):
+        self.assertNotIn(LINKER_VAR, self._env({"TW_NO_LLD": "1"}))
+        self.assertEqual(self._env({LINKER_VAR: "link.exe"})[LINKER_VAR], "link.exe")
+
+    def test_cargo_env_deduplicates_path(self):
+        sep = os.pathsep
+        cargo_bin = os.path.join("C:\\Users\\test", ".cargo", "bin")
+        raw = sep.join([
+            "C:\\Tools\\Bin",
+            cargo_bin.upper() + "\\",
+            "",
+            "c:\\tools\\bin\\",
+            "C:/Tools/Bin/",
+            "C:\\Windows\\System32",
+            "c:\\windows\\system32",
+        ])
+        env = self._env({"USERPROFILE": "C:\\Users\\test", "PATH": raw})
+        self.assertEqual(env["PATH"].split(sep), [cargo_bin, "C:\\Tools\\Bin", "C:\\Windows\\System32"])
+
+
+class SeedCopyTests(unittest.TestCase):
+    def test_parts_never_include_debug(self):
+        names = [n for n, _ in agent_cargo.seed_parts(False)]
+        self.assertIn("agent", names)
+        self.assertNotIn("debug", names)
+        self.assertNotIn("wasm32-unknown-unknown", names)
+        self.assertIn("wasm32-unknown-unknown", [n for n, _ in agent_cargo.seed_parts(True)])
+
+    def test_links_only_files_rustc_replaces(self):
+        f = lambda p: agent_cargo.seed_file_action(p.split("/"))
+        session = "agent/incremental/trainworld_sim-x/s-abc-def/"
+        for p in ("agent/deps/libserde-1.rlib", "agent/deps/libserde-1.rmeta", session + "dep-graph.bin",
+                  session + "query-cache.bin", session + "work-products.bin", session + "0abc.o", session + "metadata.rmeta"):
+            self.assertEqual(f(p), "link", p)
+        # rewritten in place by cargo, a build script or rustc's ThinLTO step, or a per-tree lock: copied
+        for p in (session + "0abc.pre-lto.bc", session + "thin-lto-past-keys.bin", "agent/incremental/trainworld_sim-x/s-abc.lock",
+                  "agent/.fingerprint/serde-1/lib-serde", "agent/build/serde-1/output", "agent/build/x-1/out/a.o",
+                  "agent/deps/serde-1.d", "agent/deps/sim-1.exe", "agent/deps/sim-1.pdb", "agent/.cargo-lock"):
+            self.assertEqual(f(p), "copy", p)
+        self.assertEqual(f("agent/deps/trainworld_sim-1.0abc.1pytlo9.rcgu.o"), "skip")
+
+    def test_passthrough_adds_agent_profile(self):
+        f = agent_cargo.cargo_passthrough_args
+        self.assertEqual(f(["build", "--lib"]), ["build", "--profile", "agent", "--lib"])
+        self.assertEqual(f(["build", "--release"]), ["build", "--release"])
+        self.assertEqual(f(["test", "--profile=dev"]), ["test", "--profile=dev"])
+        self.assertEqual(f(["fmt"]), ["fmt"])
+        self.assertEqual(f([]), [])
+
+
+class WorkerCargoTests(unittest.TestCase):
+    """T-5743: in a worker run the cargo form compiles and inspects only, on the worker's own tree."""
+
+    def test_compile_only_forms_pass(self):
+        f = agent_cargo.worker_refusal
+        for verb, args in (("build", ["--lib", "--features", "demand"]), ("check", ["--all-targets"]),
+                           ("test", ["--lib", "--no-run", "--", "x"]), ("test", ["--no-run", "--profile", "agent"]),
+                           ("clippy", ["--", "-D", "warnings", "-Aclippy::x"]), ("tree", ["-p", "trainworld_sim"]),
+                           ("metadata", ["--format-version", "1"]), ("build", ["--profile=agent", "-j2", "-q"])):
+            self.assertIsNone(f(verb, args), (verb, args))
+
+    def test_running_other_profiles_and_other_folders_are_refused(self):
+        f = agent_cargo.worker_refusal
+        for verb, args in (("run", []), ("bench", []), ("install", ["x"]), ("clean", []), ("+nightly", ["build"]),
+                           ("test", []), ("test", ["--", "--no-run"]), ("build", ["--release"]), ("build", ["-r"]),
+                           ("build", ["-vr"]), ("build", ["--profile", "release"]), ("build", ["--profile=dev"]),
+                           ("build", ["--profile"]), ("build", ["--target-dir", "x"]), ("build", ["--target-dir=x"]),
+                           ("build", ["--out-dir", "x"]), ("build", ["--manifest-path", "../x/Cargo.toml"]),
+                           ("build", ["--config", "x"]), ("build", ["-C", "x"]),
+                           ("clippy", ["--", "-C", "linker=calc"]), ("clippy", ["--", "-Clinker=calc"]),
+                           ("clippy", ["--", "x.rs"])):
+            self.assertIsNotNone(f(verb, args), (verb, args))
+
+    def test_main_refuses_before_claiming(self):
+        testroot.make(self)
+        with mock.patch.object(agent_cargo.twpaths, "worker_run", return_value="run-a"), \
+             mock.patch.object(agent_cargo.twpaths, "worker_tree", return_value=agent_cargo.FILE_TREE), \
+             mock.patch.object(agent_cargo, "claim") as claim, mock.patch.object(agent_cargo, "seed_target") as seed, \
+             mock.patch.object(agent_cargo.win_pin, "pin_self"), mock.patch("sys.stderr", new_callable=io.StringIO):
+            for argv in (["warm-seed", "--dry-run"], ["cargo", "run"], ["cargo"], ["check", "--target-dir", "x"]):
+                with self.assertRaises(SystemExit) as ex:
+                    agent_cargo.main(argv)
+                self.assertEqual(ex.exception.code, 2, argv)
+            claim.assert_not_called()
+            seed.assert_not_called()
+        self.assertEqual(agent_cargo.worker_main_refusal("test", [], agent_cargo.FILE_TREE), None)
+        with mock.patch.object(agent_cargo.twpaths, "worker_tree", return_value=agent_cargo.FILE_TREE):
+            self.assertIn("own tree", agent_cargo.worker_main_refusal("test", [], os.path.dirname(agent_cargo.FILE_TREE)))
+
+    def test_cargo_runs_by_its_path_without_a_shell(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d, "cargo.exe" if os.name == "nt" else "cargo")
+            exe.write_text("", encoding="utf-8")
+            exe.chmod(0o755)
+            self.assertEqual(os.path.normcase(agent_cargo.cargo_exe({"PATH": d})), os.path.normcase(str(exe)))
+            with self.assertRaises(SystemExit):
+                agent_cargo.cargo_exe({"PATH": os.path.join(d, "none")})
+
+
+if __name__ == "__main__":
+    unittest.main()

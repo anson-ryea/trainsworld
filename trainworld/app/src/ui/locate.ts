@@ -3,7 +3,7 @@
 // only moves the camera; selecting is the caller's.
 
 import { effect, untracked } from "@preact/signals";
-import { activeCity, CITIES, viewedZone } from "../game/cities";
+import { activeCity, CITIES, viewedZone, type City } from "../game/cities";
 import { makeFrame, type FrameSpec } from "../game/frame";
 import { home } from "../game/home";
 import { fitView } from "../game/loading";
@@ -11,9 +11,11 @@ import { WORLD_ZOOM } from "../game/worldTotals";
 import { WORLD_HOME } from "../workers/saveFile";
 import { openedZones } from "../game/openedZones";
 import { display, guideFinished } from "../game/ui";
+import { stationZone } from "../game/listScope";
 import { stopsById, world } from "../game/world";
 import { placeAt, zoneAt } from "../game/zones";
 import { live } from "../map/live";
+import { pinFocus } from "../map/zoneFocus";
 import { STATION_BOX_ZOOM } from "../map/stationGeometry";
 
 /** The map at a station: its zoom if that is already closer than where platform boxes show. */
@@ -22,6 +24,14 @@ export function locateStation(lng: number, lat: number) {
   if (!map) return;
   map.jumpTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), STATION_BOX_ZOOM) });
   activeCity.value = zoneAt(lng, lat);
+}
+
+/** The camera at a zone's registry view, focused on that zone (a centre just past its outline, or in a neighbour's, keeps the focus). */
+export function jumpToZone(c: City) {
+  activeCity.value = c.id;
+  viewedZone.value = c.id;
+  pinFocus(c.id, c.center[0], c.center[1]);
+  live.map?.jumpTo({ center: c.center, zoom: c.zoom });
 }
 
 /** A start on the world map: the Americas, Europe and East Asia in view. */
@@ -42,11 +52,14 @@ export function viewStart(start?: string, mode?: string) {
   startAt = null;
   const c = start ? CITIES.find((x) => x.id === start) : undefined;
   if (!at && c && viewedZone.peek() === c.id && live.map && live.map.getZoom() > 9) return; // already there
-  if (c) {
-    activeCity.value = c.id;
-    viewedZone.value = c.id;
+  if (c && !at) jumpToZone(c);
+  else {
+    if (c) {
+      activeCity.value = c.id;
+      viewedZone.value = c.id;
+    }
+    live.map?.jumpTo(at ?? WORLD_VIEW);
   }
-  live.map?.jumpTo(at ?? (c ? { center: c.center, zoom: c.zoom } : WORLD_VIEW));
   // T-801: a start on the map is picked from the zones' zoomed-out bubbles, so Destinations goes on (T-1441)
   if (!c) display.value = { ...display.peek(), commuters: true, commuterEnd: newGameEnd(mode) };
 }
@@ -120,9 +133,7 @@ function atHome(at: string | null, lng: number[], lat: number[]): boolean {
   }
   const c = at ? CITIES.find((x) => x.id === at) : undefined;
   if (!c) return false;
-  activeCity.value = c.id;
-  viewedZone.value = c.id;
-  live.map?.jumpTo({ center: c.center, zoom: c.zoom });
+  jumpToZone(c);
   return true;
 }
 
@@ -138,6 +149,16 @@ export function locateAllCities() {
   atHome(WORLD_HOME, at.map((s) => s.lng), at.map((s) => s.lat));
 }
 
+/** T-4631: the built stations of some regions (a country's) in view, zoomed out no further than the world view. */
+export function locateCountry(ids: readonly string[]) {
+  const w = world.peek();
+  const at = (w?.save.stations ?? []).filter((s) => s.built && ids.includes(stationZone(s) ?? ""));
+  if (!at.length) return;
+  const lng = at.map((s) => s.lng), lat = at.map((s) => s.lat);
+  playerMovedCamera();
+  live.map?.fitBounds([[Math.min(...lng), Math.min(...lat)], [Math.max(...lng), Math.max(...lat)]], { padding: 70, maxZoom: HOME_WORLD_ZOOM, duration: 0 });
+}
+
 /** The city view (as the Cities tab's pick) of the zone most of the points are in; all of them in view when none is in a zone. */
 function openAt(lng: number[], lat: number[]) {
   const count = new Map<string, number>();
@@ -149,9 +170,7 @@ function openAt(lng: number[], lat: number[]) {
   for (const [z, n] of count) if (n > most) [best, most] = [z, n];
   const c = best ? CITIES.find((x) => x.id === best) : undefined;
   if (!c) return fitAll(lng, lat);
-  activeCity.value = c.id;
-  viewedZone.value = c.id;
-  live.map?.jumpTo({ center: c.center, zoom: c.zoom });
+  jumpToZone(c);
 }
 
 function fitAll(lng: number[], lat: number[]) {
@@ -160,12 +179,24 @@ function fitAll(lng: number[], lat: number[]) {
 
 /** T-2269: the map fitted to track nodes (a blueprint stretch's ends); one node as a station. */
 export function locateNodes(ids: readonly number[]) {
-  const map = live.map, w = world.peek();
-  const at = ids.flatMap((id) => w?.nodes.get(id) ?? []);
+  const w = world.peek();
+  locatePoints(ids.flatMap((id) => w?.nodes.get(id) ?? []), 15);
+}
+
+export function locatePoints(at: readonly { lng: number; lat: number }[], closest: number, furthest?: number) {
+  const map = live.map;
   if (!map || !at.length) return;
   const lng = at.map((n) => n.lng), lat = at.map((n) => n.lat);
-  if (Math.max(...lng) - Math.min(...lng) + Math.max(...lat) - Math.min(...lat) < 1e-4) return locateStation(lng[0], lat[0]);
-  map.fitBounds([[Math.min(...lng), Math.min(...lat)], [Math.max(...lng), Math.max(...lat)]], { padding: 60, maxZoom: 15, duration: 0 });
+  const bounds: [[number, number], [number, number]] = [[Math.min(...lng), Math.min(...lat)], [Math.max(...lng), Math.max(...lat)]];
+  if (bounds[1][0] - bounds[0][0] + bounds[1][1] - bounds[0][1] < 1e-4) {
+    if (furthest === undefined) return locateStation(lng[0], lat[0]);
+    map.jumpTo({ center: at[0], zoom: closest });
+  } else {
+    const options = { padding: 60, maxZoom: closest };
+    if (furthest !== undefined && (map.cameraForBounds(bounds, options)?.zoom ?? 0) < furthest)
+      map.jumpTo({ center: at[0], zoom: furthest });
+    else map.fitBounds(bounds, { ...options, duration: 0 });
+  }
   const c = map.getCenter();
   activeCity.value = zoneAt(c.lng, c.lat);
 }

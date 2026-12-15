@@ -3,19 +3,12 @@
 // them by less than a fraction of a pixel; closer in, only the chunks whose box touches the view are
 // drawn. Both keep the segments' order, which decides which line is drawn over which (T-190).
 
-import { BAND_STRIDE } from "./lineBands";
-import { F_EASE, type Strokes } from "./network";
-
-/** whether segment b's band differs from a's, or a's changes along it (an ease, T-1799) */
-function bandDiffers(bd: Int16Array, a: number, b: number): boolean {
-  const oa = a * BAND_STRIDE, ob = b * BAND_STRIDE;
-  for (let x = 0; x < BAND_STRIDE; x++) if (bd[ob + x] !== bd[oa + x]) return true;
-  return bd[oa] !== bd[oa + 1] || bd[oa + 2] !== bd[oa + 3] || bd[oa + 4] !== bd[oa + 5];
-}
+import { bandDiffers, copyBands, joinBand, newBand } from "./bandConstants";
+import { F_EASE, type Strokes } from "./networkTypes";
 
 /** instances per culled chunk, and boxes per box of the next level up */
 export const CHUNK = 16;
-const FAN = 8;
+export const FAN = 8;
 /** a merged run's speeds (the Speed view's colour) stay within this many km/h of its first's */
 const SPEED_STEP = 10;
 /** longest run simplified as one, which bounds Douglas-Peucker's worst case */
@@ -127,7 +120,7 @@ export function significance(s: Strokes, speed: Float32Array | null, sig: Float3
       if (st && st[b] !== st[a]) break;
       // a band's shift easing at a node (T-1799) is never merged away
       // (nor one where only the Traffic view's shift eases, T-2132: merged, its S-curve became a chord)
-      if (bd && (bandDiffers(bd, a, b) || (s.flags[a] & F_EASE) !== 0)) break;
+      if (st && bd && (bandDiffers(bd, a, b, s.bends) || (s.flags[a] & F_EASE) !== 0)) break;
       if (speed && Math.abs(speed[b] - speed[a]) > SPEED_STEP) break;
     }
     sig[a] = Infinity;
@@ -162,7 +155,7 @@ export function runBreak(s: Strokes, b: number): boolean {
   if (Math.abs(seg[o] - seg[o - 2]) + Math.abs(seg[o + 1] - seg[o - 1]) > 1e-3) return true;
   if (s.colour[b] !== s.colour[a] || s.edge[b] !== s.edge[a] || s.level[b] !== s.level[a] || s.flags[b] !== s.flags[a]) return true;
   if (s.stretch && s.stretch[b] !== s.stretch[a]) return true;
-  return !!s.band && (bandDiffers(s.band, a, b) || (s.flags[a] & F_EASE) !== 0);
+  return !!s.stretch && !!s.band && (bandDiffers(s.band, a, b, s.bends) || (s.flags[a] & F_EASE) !== 0);
 }
 
 /**
@@ -216,14 +209,15 @@ export function simplifiedLater(s: Strokes, sig: Float32Array, tol: number, spee
 
 /** a simplified copy's arrays for `m` merged segments of `s` */
 function mergedArrays(s: Strokes, m: number, speed: Float32Array | null): Strokes {
-  return { seg: new Float32Array(m * 4), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), speed: speed ? new Float32Array(m) : undefined, dist: new Float32Array(0), stretch: s.stretch ? new Float32Array(m) : undefined, lane: s.lane ? new Uint8Array(m * 2) : undefined, band: s.band ? new Int16Array(m * BAND_STRIDE) : undefined, count: m };
+  return { seg: new Float32Array(m * 4), colour: new Uint32Array(m), edge: new Uint32Array(m), level: new Float32Array(m), flags: new Float32Array(m), speed: speed ? new Float32Array(m) : undefined, dist: new Float32Array(s.dist.length ? m : 0), stretch: s.stretch ? new Float32Array(m) : undefined, lane: s.lane ? new Uint8Array(m * 2) : undefined, bends: s.bends, band: s.band ? newBand(m) : undefined, count: m };
 }
 
 /** merged segments `from` to `to` of a simplified copy `out` of `s` (`first`: each one's first segment) */
 function fillMerged(out: Strokes, s: Strokes, first: Uint32Array, speed: Float32Array | null, from: number, to: number) {
-  const m = out.count, n = s.count, { seg, colour, edge, level, flags } = out, sp = out.speed, lane = out.lane, stretch = out.stretch, band = out.band;
+  const m = out.count, n = s.count, { seg, colour, edge, level, flags } = out, sp = out.speed, lane = out.lane, stretch = out.stretch, band = out.band, dist = out.dist.length ? out.dist : null;
   for (let k = from; k < Math.min(to, m); k++) {
       const i = first[k], last = (k + 1 < m ? first[k + 1] : n) - 1;
+      if (dist) dist[k] = s.dist[i];
       seg[k * 4] = s.seg[i * 4];
       seg[k * 4 + 1] = s.seg[i * 4 + 1];
       seg[k * 4 + 2] = s.seg[last * 4 + 2];
@@ -238,15 +232,7 @@ function fillMerged(out: Strokes, s: Strokes, first: Uint32Array, speed: Float32
         lane[k * 2] = s.lane![i * 2];
         lane[k * 2 + 1] = s.lane![last * 2 + 1];
       }
-      if (band) {
-        const b = s.band!, o = k * BAND_STRIDE, oi = i * BAND_STRIDE, ol = last * BAND_STRIDE;
-        band[o] = b[oi];
-        band[o + 1] = b[ol + 1];
-        band[o + 2] = b[oi + 2];
-        band[o + 3] = b[ol + 3];
-        band[o + 4] = b[oi + 4];
-        band[o + 5] = b[ol + 5];
-      }
+      if (band) joinBand(band, k, s.band!, i, last);
   }
 }
 
@@ -258,7 +244,7 @@ function fillMerged(out: Strokes, s: Strokes, first: Uint32Array, speed: Float32
  */
 export function patchSimplified(s: Strokes, sig: Float32Array, tol: number, speed: Float32Array | null, old: { strokes: Strokes; first: Uint32Array }, copied: readonly number[]): { strokes: Strokes; first: Uint32Array; runs: Int32Array } | null {
   const ob = old.strokes, of = old.first;
-  if (!ob.speed !== !speed || !ob.lane !== !s.lane || !ob.stretch !== !s.stretch || !ob.band !== !s.band) return null;
+  if (!ob.speed !== !speed || !ob.lane !== !s.lane || !ob.stretch !== !s.stretch || !ob.band !== !s.band || !ob.dist.length !== !s.dist.length) return null;
   const n = s.count, firsts: number[] = [], runs: number[] = [];
   /** the old copy's first merged segment starting at or after old segment `v` */
   const lower = (v: number) => {
@@ -286,10 +272,11 @@ export function patchSimplified(s: Strokes, sig: Float32Array, tol: number, spee
     out.edge.set(ob.edge.subarray(a, a + c), k);
     out.level.set(ob.level.subarray(a, a + c), k);
     out.flags.set(ob.flags.subarray(a, a + c), k);
+    if (out.dist.length) out.dist.set(ob.dist.subarray(a, a + c), k);
     if (out.speed) out.speed.set(ob.speed!.subarray(a, a + c), k);
     if (out.stretch) out.stretch.set(ob.stretch!.subarray(a, a + c), k);
     if (out.lane) out.lane.set(ob.lane!.subarray(a * 2, (a + c) * 2), k * 2);
-    if (out.band) out.band.set(ob.band!.subarray(a * BAND_STRIDE, (a + c) * BAND_STRIDE), k * BAND_STRIDE);
+    if (out.band) copyBands(out.band, k, ob.band!, a, c);
   }
   return { strokes: out, first, runs: Int32Array.from(runs) };
 }

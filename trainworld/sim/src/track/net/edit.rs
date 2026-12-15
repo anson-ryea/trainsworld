@@ -11,13 +11,17 @@ impl Network {
     /// station there is a rail station, a junction there has rail's conflict time), else its first
     /// edge end's.
     pub fn node_kind(&self, n: u32) -> TrackKind {
+        // T-4035: an anchor's is its piece's
+        if let Some((e, _)) = self.anchor_of(n) {
+            return self.edge_kind.get(e as usize).copied().unwrap_or(TrackKind::Regular);
+        }
         let ends = self.node_ports[n as usize].ends();
         let kind = |c: &u32| self.edge_kind[(c >> 1) as usize];
         ends.iter().map(kind).find(|k| k.spec().family == 0).or_else(|| ends.first().map(kind)).unwrap_or(TrackKind::Regular)
     }
     /// T-3889: a station on tram track only: a tram stop.
     pub fn tram_stop(&self, n: u32) -> bool {
-        self.node_ok(n) && self.node_platform[n as usize] > 0 && self.node_berth[n as usize].is_none() && self.node_kind(n).spec().family == 1
+        self.node_ok(n) && self.platform_len(n) > 0 && self.station_berth(n).is_none() && self.node_kind(n).spec().family == 1
     }
     /// T-3889: stops with a tram stop among them: a tram line's, which may run on any track; a
     /// train line's run on rail track only.
@@ -25,7 +29,7 @@ impl Network {
         stops.iter().any(|&n| self.tram_stop(n))
     }
     /// Whether a path runs on tram track anywhere.
-    pub fn path_tram(&self, path: &[u32]) -> bool {
+    pub fn path_tram(&self, path: &[PathEntry]) -> bool {
         path.iter().any(|&p| self.edge_tram(path_edge(p)))
     }
     pub fn edge_tram(&self, e: u32) -> bool {
@@ -69,16 +73,54 @@ impl Network {
     /// The speed limit an edge puts on every piece of it, m/s: its kind's (`v_kind_cap`) under the
     /// player's limit on it (T-3405).
     pub fn v_cap(&self, e: u32) -> f64 {
-        let cap = self.v_kind_cap(e);
+        self.v_cap_on(e, self.edge_vert(e))
+    }
+    /// `v_cap` for the edge with height breakpoints `vert` (an edge being derived has not stored them yet).
+    pub fn v_cap_on(&self, e: u32, vert: &[[f64; 2]]) -> f64 {
+        let cap = self.v_kind_cap_on(e, vert);
         match self.edge_limit[e as usize] {
             0 => cap,
             lim => cap.min(lim as f64 / 3.6),
         }
     }
-    /// The speed limit of an edge's kind of track, m/s: `V_CROSSOVER` on a crossover, 320 km/h on
-    /// high-speed track, 160 on other rail, the tram kinds' own (T-817).
+    /// The speed limit of an edge's kind of track, m/s: 320 km/h on
+    /// high-speed track, 160 on other rail, the tram kinds' own (T-817); a drawn crossover's S under it (`s_cap`).
     pub fn v_kind_cap(&self, e: u32) -> f64 {
-        if self.edge_crossover[e as usize] { V_CROSSOVER } else { self.edge_kind[e as usize].v_cap() }
+        self.v_kind_cap_on(e, self.edge_vert(e))
+    }
+    /// street tram track raised or sunk takes tram track's cap (`TrackKind::v_cap_on`, T-4438).
+    pub fn v_kind_cap_on(&self, e: u32, vert: &[[f64; 2]]) -> f64 {
+        let kind = self.edge_kind[e as usize].v_cap_on(vert);
+        self.s_cap(e).map_or(kind, |s| s.min(kind))
+    }
+    /// T-3974: the speed of a drawn crossover's S, m/s: single track between the two nodes of a piece of two or more
+    /// tracks (`TrackApi::crossover_ops`), linked at each end to a track across, runs two equal curves from the one
+    /// track's offset to the other's, d apart over its length L (`geom::s_radius`). T-4674: so does any single linked at
+    /// both ends onto a track of a piece of two or more (a parted double's, `TrackApi::part_route`). None for any other
+    /// piece, and before the derive has worked out its nodes' sides and compiled its tracks (`derive` times it again after).
+    pub fn s_cap(&self, e: u32) -> Option<f64> {
+        let i = e as usize;
+        let [r] = self.edge_recs[i].recs() else { return None };
+        if !r.join.iter().all(|j| j.is_link()) {
+            return None;
+        }
+        let mut off = [0.0; 2];
+        for w in 0..2u32 {
+            let &(o, slot) = self.linked_ends(e << 1 | w, 0).first()?;
+            let oe = o >> 1;
+            if self.edge_recs[oe as usize].n() < 2 && !self.host_run(e).is_some_and(|r| r.tail) {
+                return None;
+            }
+            let key = self.edge_recs[oe as usize].recs()[slot].key;
+            let t = self.piece_tracks(oe).find(|&t| self.track(t).key == key)?;
+            let s_end = if o & 1 == 0 { 0.0 } else { self.edge_len[oe as usize] };
+            let left = self.track_rail(t).stored_at(s_end);
+            // left of this piece's a to b: the same where the track runs on into it in its own a to b
+            off[w as usize] = if (o & 1 == 1) == (w == 0) { left } else { -left };
+        }
+        let d = (off[1] - off[0]).abs();
+        let l = self.edge_len[i];
+        (d > 0.5).then(|| geom::s_speed(l, d))
     }
     /// A line's trains' top speed, m/s: high-speed trains or ordinary ones (T-817), trams at the tram
     /// track's 75 km/h wherever they run (T-3889).
@@ -91,14 +133,9 @@ impl Network {
         let top = self.line_top(l);
         if lim == 0 { top } else { top.min(lim as f64 / 3.6) }
     }
-    /// Edge ends at a node that are not crossovers and pass `keep`. A crossover pays for its own
-    /// turnouts (T-338), so the nodes at its ends are priced as junctions only with three others.
-    pub(super) fn priced_ends(&self, n: u32, keep: impl Fn(usize) -> bool) -> usize {
-        self.node_ports[n as usize].ends().iter().map(|&c| (c >> 1) as usize).filter(|&e| !self.edge_crossover[e] && keep(e)).count()
-    }
-    /// A flat crossing between the two diagonals of one crossover is part of its price.
-    pub(super) fn priced_crossing(&self, x: &Crossing) -> bool {
-        !(self.edge_crossover[x.e1 as usize] && self.edge_crossover[x.e2 as usize])
+    /// Edge ends at a node that pass `keep`.
+    pub(crate) fn priced_ends(&self, n: u32, keep: impl Fn(usize) -> bool) -> usize {
+        self.node_ports[n as usize].ends().iter().map(|&c| (c >> 1) as usize).filter(|&e| keep(e)).count()
     }
 
     // ---------------------------------------------------------------- raw setters
@@ -115,21 +152,23 @@ impl Network {
                     return Ok(None);
                 }
                 let i = id as usize;
-                if self.node_ports[i].n > 0 || self.node_platform[i] > 0 {
+                if self.node_ports[i].n > 0 || self.platform_len(i as u32) > 0 {
                     return Err(Issue::NodeInUse { node: id });
                 }
                 self.node_alive[i] = false;
                 self.node_free.push(id);
             }
             Some(d) => {
-                if !(MIN_LEVEL..=MAX_LEVEL).contains(&d.level) {
+                if !(Lv::MIN..=Lv::MAX).contains(&d.level) {
                     return Err(Issue::NodeLevel { node: id });
                 }
                 self.claim_node(id);
                 let i = id as usize;
+                // T-4248: nodes are stored in the canonical copy of the plane
+                let d = NodeData { x: if self.frame.scaled() { frame::canon_x(d.x) } else { d.x }, ..d };
                 // T-4249: a station moved (a blueprint's node) is seen by the bus lines near where it was and is
-                if old.is_some() && self.node_platform[i] > 0 && (self.node_x[i], self.node_y[i]) != (d.x, d.y) {
-                    let built = self.node_built[i];
+                if old.is_some() && self.platform_len(id) > 0 && (self.node_x[i], self.node_y[i]) != (d.x, d.y) {
+                    let built = self.station_built(id);
                     self.touch.station_places.extend([([self.node_x[i], self.node_y[i]], built), ([d.x, d.y], built)]);
                 }
                 self.node_alive[i] = true;
@@ -161,7 +200,15 @@ impl Network {
 
     pub fn set_edge(&mut self, id: u32, data: Option<EdgeData>) -> Result<Option<EdgeData>, Issue> {
         let old = self.edge_data(id);
-        if let Some(d) = &data {
+        // T-3949: a piece put in a bundle is otherwise as it was, so nothing is derived again
+        if let (Some(o), Some(d)) = (&old, &data) {
+            if o.bundle != d.bundle && (EdgeData { bundle: o.bundle, ..d.clone() }) == *o {
+                self.set_bundle_of(id, d.bundle);
+                return Ok(old);
+            }
+        }
+        let mut data = data;
+        if let Some(d) = &mut data {
             if !self.node_ok(d.a) {
                 return Err(Issue::NoSuchNode { node: d.a });
             }
@@ -171,8 +218,9 @@ impl Network {
             if d.a == d.b {
                 return Err(Issue::EdgeLoop { edge: id });
             }
-            // T-3352: high-speed track has no crossover; T-3575: tram track takes them as rail does
-            if (d.tracks != 1 && d.tracks != 2) || (d.kind.is_hsr() && d.crossover) {
+            // T-4033: partners by 01-model's rule, whatever laid the tracks
+            d.tracks.repair(self.right_hand);
+            if !d.tracks.valid() {
                 return Err(Issue::Tracks { edge: id });
             }
             for (node, which) in [(d.a, 0u32), (d.b, 1u32)] {
@@ -183,12 +231,31 @@ impl Network {
                 }
             }
         }
+        for n in old.as_ref().map(|o| [o.a, o.b]).into_iter().chain(data.as_ref().map(|d| [d.a, d.b])).flatten() {
+            if !self.touch.ports_before.contains_key(&n) {
+                let seen = (self.node_ports[n as usize], self.built_ports(n));
+                self.touch.ports_before.insert(n, seen);
+            }
+        }
+        // an end staying at its node keeps its side and rank; one returning takes its touch-window start (`ports_before`); a new one gets (0, 0)
+        let mut was = [(u32::MAX, None); 2];
         if let Some(o) = &old {
-            self.node_ports[o.a as usize].remove(id << 1);
-            self.node_ports[o.b as usize].remove(id << 1 | 1);
+            was = [(o.a, self.node_ports[o.a as usize].remove(id << 1)), (o.b, self.node_ports[o.b as usize].remove(id << 1 | 1))];
             self.touch_node(o.a);
             self.touch_node(o.b);
         }
+        let kept = |w: usize, node: u32| {
+            was[w]
+                .1
+                .filter(|_| was[w].0 == node)
+                .or_else(|| {
+                    let (p, _) = self.touch.ports_before.get(&node)?;
+                    let i = p.find(id, w as u32)?;
+                    Some((p.side[i], p.rank[i]))
+                })
+                .unwrap_or((0, 0))
+        };
+        let (ka, kb) = data.as_ref().map_or(((0, 0), (0, 0)), |d| (kept(0, d.a), kept(1, d.b)));
         match data {
             Some(d) => {
                 self.claim_edge(id);
@@ -196,21 +263,21 @@ impl Network {
                 self.edge_alive[i] = true;
                 self.edge_a[i] = d.a;
                 self.edge_b[i] = d.b;
-                self.edge_tracks[i] = d.tracks;
+                self.edge_tracks[i] = d.tracks.n();
                 self.edge_day[i] = self.day_for(d.built, d.day, old.as_ref().map_or(0, |o| o.day));
                 self.edge_built[i] = d.built;
                 self.edge_off[i] = d.off && !d.built;
                 self.edge_pis[i] = self.pis.replace(self.edge_pis[i], &d.pis);
                 self.edge_thru[i] = d.thru;
-                self.edge_crossover[i] = d.crossover;
                 self.edge_kind[i] = d.kind;
                 self.edge_sep[i] = d.sep;
-                self.edge_oneway[i] = if d.tracks == 1 { d.oneway } else { 0 };
-                self.edge_join[i] = if d.tracks == 1 { d.join } else { [0; 2] };
-                self.edge_limit[i] = piece_limit(d.limit, d.kind, d.crossover);
+                self.edge_recs[i] = d.tracks;
+                self.note_ends(id);
+                self.edge_limit[i] = piece_limit(d.limit, d.kind);
                 self.edge_ramp[i] = d.ramp;
-                self.node_ports[d.a as usize].add(id << 1);
-                self.node_ports[d.b as usize].add(id << 1 | 1);
+                self.set_bundle_of(id, d.bundle);
+                self.node_ports[d.a as usize].add(id << 1, ka);
+                self.node_ports[d.b as usize].add(id << 1 | 1, kb);
                 self.touch_node(d.a);
                 self.touch_node(d.b);
             }
@@ -226,18 +293,18 @@ impl Network {
                 self.pis.free(self.edge_pis[i]);
                 self.edge_pis[i] = Span::default();
                 self.edge_thru[i] = vec![];
-                self.edge_crossover[i] = false;
                 self.edge_kind[i] = TrackKind::Regular;
                 self.edge_sep[i] = false;
-                self.edge_oneway[i] = 0;
-                self.edge_join[i] = [0; 2];
+                self.edge_recs[i] = Tracks::new(2);
                 self.edge_limit[i] = 0;
                 self.edge_ramp[i] = 0;
+                self.set_bundle_of(id, Bundle::NONE);
                 self.edge_infer[i] = 0;
                 self.edge_free.push(id);
             }
         }
         self.touch.edges.push(id);
+        *self.spread_index.borrow_mut() = None;
         if old.as_ref().is_some_and(|o| o.kind.is_busway()) || self.edge_alive[id as usize] && self.edge_kind[id as usize].is_busway() {
             self.touch.busways = true;
         }
@@ -248,22 +315,22 @@ impl Network {
     /// loop), started at that stop: a balloon, so they turn there as at an end of the line rather than
     /// reversing partway. The same stops in the same order round the lap, and the same path. None for
     /// any other line.
-    pub fn branch_end(&self, d: &LineData) -> Option<(Vec<u32>, Vec<u32>)> {
+    pub fn branch_end(&self, d: &LineData) -> Option<(Vec<u32>, Vec<PathEntry>)> {
         let (stops, path) = (&d.stops, &d.path);
-        if !d.one_way || d.bus.is_some() || d.ferry.is_some() || self.loop_kind(stops, path) != LoopKind::Circle {
+        if !d.one_way || d.bus.is_some() || d.ferry.is_some() || d.balloon() || !stops_closed(stops) || path.is_empty() || self.turns_back(*path.last().unwrap(), path[0]) {
             return None;
         }
         let [k] = self.path_reversals(path)[..] else { return None };
-        let nodes: Vec<u32> = std::iter::once(self.path_nodes(path[0]).0).chain(path.iter().map(|&p| self.path_nodes(p).1)).collect();
-        let at = match_stops(&nodes, stops, &[k])?;
-        let i = at.iter().position(|&a| a == k)?;
+        let sn = self.stop_nodes_for(path, stops);
+        let at = match_stops(&sn.nodes, stops, &[sn.at[k]])?;
+        let i = at.iter().position(|&a| a == sn.at[k])?;
         let n = stops.len();
         if i == 0 || i == n - 1 {
             return None;
         }
         let mut s: Vec<u32> = stops[i..n - 1].iter().chain(&stops[..i]).copied().collect();
         s.push(stops[i]);
-        let p: Vec<u32> = path[k..].iter().chain(&path[..k]).copied().collect();
+        let p: Vec<PathEntry> = path[k..].iter().chain(&path[..k]).copied().collect();
         Some((s, p))
     }
 
@@ -295,8 +362,28 @@ impl Network {
         let routes: Vec<Vec<[f64; 2]>> = if was != now { [was, now].into_iter().flatten().map(|r| r.points.clone()).collect() } else { vec![] };
         match data {
             Some(mut d) => {
-                if let Some((stops, path)) = self.branch_end(&d) {
-                    (d.stops, d.path) = (stops, path);
+                let is_rail = d.bus.is_none() && d.ferry.is_none();
+                if is_rail {
+                    // Populate `runs` via `autofill` if a legacy test/builder sets `stops` without touching `runs`.
+                    if old.is_none() && !d.stops.is_empty() {
+                        let empty = d.runs[0].is_empty() && d.runs[1].is_empty();
+                        let stale_clone = !d.exact
+                            && !crate::track::runs::any_pinned(&d.runs)
+                            && d.runs[0].iter().map(|s| s.serves).ne(d.stops.iter().copied());
+                        if empty || stale_clone {
+                            d.runs = crate::track::runs::autofill(self, &[vec![], vec![]], &d.stops, d.one_way, None);
+                        }
+                    } else if let Some(o) = &old {
+                        if d.runs == o.runs && d.stops != o.stops {
+                            d.runs = crate::track::runs::autofill(self, &d.runs, &d.stops, d.one_way, None);
+                        }
+                    }
+                    d.sync_stops(self);
+                }
+                let kind = if is_rail && stops_closed(&d.stops) { d.loop_kind } else { LoopKind::None };
+                if kind == LoopKind::Balloon {
+                    d.runs[1].clear();
+                    d.back = None;
                 }
                 if d.tph.iter().chain(&d.x.tph).any(|t| !t.is_finite() || *t < 0.0) || d.dwell_s < 0.0 || d.turnaround_s < 0.0 || (d.rows != 0 && !(ROWS_MIN..=ROWS_MAX).contains(&(d.rows as usize))) {
                     return Err(Issue::LineSchedule { line: id });
@@ -307,12 +394,19 @@ impl Network {
                 let keeps_rates = old.as_ref().is_some_and(|o| o.same_service(&d));
                 self.claim_line(id);
                 let i = id as usize;
+                let old_back = old.as_ref().and_then(|o| o.back.clone());
+                self.line_back[i] = if is_rail { d.back } else { None };
+                if old_back != self.line_back[i] {
+                    self.touch.backs.push(id);
+                }
                 let built = d.bus.as_ref().map(|r| r.built).or(d.ferry.as_ref().map(|r| r.built)).unwrap_or(true);
                 self.line_day[i] = self.day_for(built, d.day, old.as_ref().map_or(0, |o| o.day));
                 self.line_alive[i] = true;
                 self.line_name[i] = d.name;
                 self.line_symbol[i] = d.symbol;
                 self.line_colour[i] = d.colour;
+                let is_exact = d.exact && is_rail;
+                let all: Vec<u32> = if is_rail { crate::track::runs::all_nodes(&d.runs) } else { d.stops.clone() };
                 self.line_stops[i] = self.stops.replace(self.line_stops[i], &d.stops);
                 self.line_path[i] = self.paths.replace(self.line_path[i], &d.path);
                 self.line_trains[i] = d.trains;
@@ -323,15 +417,36 @@ impl Network {
                 self.line_turn[i] = d.turnaround_s;
                 self.line_cars[i] = d.cars;
                 self.line_fast[i] = d.fast;
-                self.line_hand[i] = d.hand && d.bus.is_none() && d.ferry.is_none();
-                self.line_ones[i] = if d.bus.is_some() || d.ferry.is_some() { vec![] } else { d.ones.iter().copied().filter(|x| d.stops.contains(&x.0)).collect() };
-                self.line_only[i] = if d.bus.is_some() || d.ferry.is_some() { vec![] } else { d.only.iter().copied().filter(|x| matches!(x.1, BOARD_ONLY | ALIGHT_ONLY) && d.stops.contains(&x.0)).collect() };
+                self.line_exact[i] = is_exact;
+                self.line_runs[i] = if is_rail { d.runs } else { [vec![], vec![]] };
+                self.line_legacy_ends[i] = crate::track::runs::legacy_kept(&self.line_runs[i], d.legacy_ends);
+                self.line_vias[i] = if !is_rail { vec![] } else { d.vias };
+                self.line_xo_drops[i] = if !is_rail { vec![] } else { d.xo_drops };
+                self.line_only[i] = if d.ferry.is_some() {
+                    vec![]
+                } else if d.bus.is_some() {
+                    d.only.iter().copied().filter(|x| super::only_valid(x.1) && !crate::track::bus::is_stop_id(x.0)).collect()
+                } else {
+                    d.only.iter().copied().filter(|x| super::only_valid(x.1) && all.contains(&x.0)).collect()
+                };
                 self.line_one_way[i] = d.one_way;
+                if is_rail {
+                    self.write_line_views(i, true);
+                } else {
+                    self.line_ones[i].clear();
+                    self.line_plats[i].clear();
+                }
+                self.line_kind[i] = kind;
                 self.line_limit[i] = d.limit;
                 self.line_fare_dist[i] = d.fare_dist;
                 self.line_weekend[i] = d.weekend;
-                self.line_twin[i] = if d.bus.is_some() || d.ferry.is_some() { Default::default() } else { d.twin };
                 self.line_bus[i] = d.bus;
+                if let Some(r) = self.line_bus[i].as_mut() {
+                    r.only.retain(|x| super::only_valid(x.1));
+                }
+                if self.line_bus[i].as_ref().is_some_and(|r| r.first_off && !crate::track::bus::first_off_ok(self, id, r)) {
+                    self.line_bus[i].as_mut().unwrap().first_off = false;
+                }
                 self.line_ferry[i] = d.ferry;
                 // after its kind and twin, which decide its rows (`rows`)
                 // a settle or a save sets a line's slots one by one, which the rows they read back as would flatten
@@ -350,14 +465,24 @@ impl Network {
                 let i = id as usize;
                 self.line_alive[i] = false;
                 self.line_day[i] = 0;
-                self.line_hand[i] = false;
+                self.line_exact[i] = false;
+                self.line_runs[i] = [vec![], vec![]];
+                self.line_vias[i].clear();
+                self.line_xo_drops[i].clear();
+                self.line_legacy_ends[i].clear();
                 self.line_ones[i].clear();
+                self.line_plats[i].clear();
                 self.line_only[i].clear();
+                if self.line_back[i].take().is_some() {
+                    self.touch.backs.push(id);
+                }
                 self.line_one_way[i] = false;
+                self.line_kind[i] = LoopKind::None;
                 self.line_limit[i] = 0;
                 self.line_fare_dist[i] = false;
                 self.line_weekend[i] = Weekend::default();
-                self.line_twin[i] = Default::default();
+                self.set_autospace(i, false);
+                self.set_daily(i, None);
                 self.line_rows[i] = 0;
                 self.line_x[i] = Extra::default();
                 self.line_bus[i] = None;
@@ -427,10 +552,9 @@ impl Network {
             Some(id) if !self.line_ok(id) => return Err(Issue::NoSuchLine { line: id }),
             _ => return Err(Issue::LineSchedule { line: line.unwrap_or(u32::MAX) }),
         };
-        // a twin follows its line (`rows`)
         let moved: Vec<u32> = (0..self.line_count() as u32).filter(|&l| self.line_ok(l) && match line {
             None => true,
-            Some(id) => l == id || self.line_twin_of(l) == super::twin::Twin::Of(id),
+            Some(id) => l == id,
         }).collect();
         self.touch.schedules.extend(moved);
         Ok(old)
@@ -521,7 +645,7 @@ impl Network {
         for e in edges {
             let i = e as usize;
             // (as `derive`: a crossover's price has no crossings, and track off the ground keeps none)
-            if !self.edge_ok(e) || self.edge_crossover[i] || !self.edge_kind[i].spec().road_crossings || roads::off_ground(self.verts.get(self.edge_vert[i])) {
+            if !self.edge_ok(e) || !self.edge_kind[i].spec().road_crossings || roads::off_ground(self.verts.get(self.edge_vert[i])) {
                 continue;
             }
             let pieces = self.pieces.get(self.edge_pieces[i]);
@@ -588,10 +712,18 @@ impl Network {
     /// An edge's price from its derived parts: a crossover's switches, else its track and the roads
     /// it crosses at ground level (T-1929).
     pub(super) fn edge_price(&self, i: usize, vert: &[[f64; 2]], wet: &[[f64; 2]], terrain: &[[f64; 3]], cross: &[[f64; 2]]) -> f64 {
-        if self.edge_crossover[i] {
-            cost::crossover_cost(self.node_level[self.edge_a[i] as usize], !wet.is_empty(), self.edge_kind[i])
-        } else {
-            cost::track_cost_t(self.edge_len[i], vert, wet, terrain, self.edge_tracks[i], self.edge_kind[i]) + roads::charge(vert, cross).1
-        }
+        self.price_at(i, self.edge_len[i], vert, wet, terrain, cross)
+    }
+
+    /// `edge_price` for a length `len`.
+    fn price_at(&self, i: usize, len: f64, vert: &[[f64; 2]], wet: &[[f64; 2]], terrain: &[[f64; 3]], cross: &[[f64; 2]]) -> f64 {
+        cost::track_cost_s(len, vert, wet, terrain, self.edge_share(i as u32), self.edge_kind[i]) + roads::charge(vert, cross).1
+    }
+
+    /// T-3961: what piece `e` would cost fitted as `f` (its kind and tracks as they are), the ground read along `f`.
+    pub fn price_of_fit(&self, e: u32, f: &geom::Fit) -> f64 {
+        let i = e as usize;
+        let (wet, ground, cross) = self.ground_along(f, self.edge_kind[i].spec().road_crossings);
+        self.price_at(i, f.len, &f.vert, &wet, &ground, &cross)
     }
 }

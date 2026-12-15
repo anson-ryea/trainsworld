@@ -10,29 +10,18 @@
 import type { CellModes, PurposeTrips } from "../game/demand";
 import { longerShare } from "../game/marketRule";
 import { PERIODS } from "../game/periods";
-import type { PurposeKey } from "../game/purposes";
+import { FILTER_PURPOSES, membersOf, ROW_NAMES, type PurposeKey } from "../game/purposes";
 
-/** The shown purposes with their own cell legs, and the workers' row names each counts. */
-export const ROW_PURPOSES: [PurposeKey, string[]][] = [
-  ["work", ["Work"]], ["school", ["School", "University"]], ["shopping", ["Errands"]], ["social", ["Leisure"]], // i18n-ignore: row ids
-  ["medical", ["Medical"]], ["airport", ["Airports"]], ["attractions", ["Attractions"]], // i18n-ignore: row ids
-];
+/** The shown purposes with their own cell legs (all but the longer trips), and the workers' row names each counts. */
+export const ROW_PURPOSES: [PurposeKey, string[]][] = FILTER_PURPOSES.map(({ key }) => [key, membersOf(key).map((m) => ROW_NAMES[m])]);
 /** The longer trips' row id (shown through `purposeLabel`). */
-export const LONGER_ROW = "Longer"; // i18n-ignore: a row id
+export const LONGER_ROW = ROW_NAMES.longer;
 
 const NQ = PERIODS.length;
 const zeros = () => [0, 1, 2].map(() => new Array<number>(NQ).fill(0));
 
-/** Legs by rail, walking and driving (No route with driving, as the rows count it) over `cells`. */
-function legsOver(cells: ArrayLike<number>, ends: Float32Array[]): [number, number, number] {
-  const [r, w, d, u] = ends;
-  let a = 0, b = 0, c = 0;
-  for (let k = 0; k < cells.length; k++) {
-    const i = cells[k];
-    (a += r[i]), (b += w[i]), (c += d[i] + (u?.[i] ?? 0));
-  }
-  return [a, b, c];
-}
+/** Legs by rail, walking, driving and no route as the rows count them: No route with driving. */
+export const rowModes = ([r, w, d, u]: number[]): [number, number, number] => [r, w, d + u];
 
 /** Each period's share of `rows`' legs, both directions apart, all modes together (null: none). */
 function shape(rows: PurposeTrips[]): { out: number[]; back: number[] } | null {
@@ -46,12 +35,12 @@ function shape(rows: PurposeTrips[]): { out: number[]; back: number[] } | null {
 }
 
 /**
- * The selection's rows with its regional trips. `local`: the workers' rows; `cells`: the selection's
- * cells; `ends(m)`: a cell legs' four blocks at the selection's end (rail, walking, driving, No
- * route); `all` and `byPurpose`: the legs of all purposes and of each of `ROW_PURPOSES`; `day`: the
- * demand day shown. A purpose without its legs keeps its local rows.
+ * The selection's rows with its regional trips. `local`: the workers' rows; `legsOf(m, key)`: the
+ * selection's legs by rail, walking and driving (`rowModes`) from
+ * `key`'s cell legs `m`; `all` and `byPurpose`: the legs of all purposes and of each of
+ * `ROW_PURPOSES`; `day`: the demand day shown. A purpose without its legs keeps its local rows.
  */
-export function purposeRows(local: PurposeTrips[], cells: ArrayLike<number>, ends: (m: CellModes) => Float32Array[], all: CellModes,
+export function purposeRows(local: PurposeTrips[], legsOf: (m: CellModes, key: PurposeKey | "all") => [number, number, number], all: CellModes,
   byPurpose: Map<PurposeKey, CellModes>, day: number): PurposeTrips[] {
   const rows = local.map((p) => ({ name: p.name, outward: p.outward.map((v) => v.slice()), returning: p.returning.map((v) => v.slice()) }));
   const whole = shape(rows);
@@ -65,7 +54,7 @@ export function purposeRows(local: PurposeTrips[], cells: ArrayLike<number>, end
       for (const p of mine) for (let k = 0; k < 3; k++) counted[k] += p.outward[k].concat(p.returning[k]).reduce((a, b) => a + b, 0);
       continue;
     }
-    const target = legsOver(cells, ends(m));
+    const target = legsOf(m, key);
     for (let k = 0; k < 3; k++) {
       counted[k] += target[k];
       let have = 0;
@@ -84,7 +73,7 @@ export function purposeRows(local: PurposeTrips[], cells: ArrayLike<number>, end
     }
   }
   // the longer trips: all purposes' legs beyond every purpose's, departing at their own timing
-  const total = legsOver(cells, ends(all));
+  const total = legsOf(all, "all");
   const longer = total.map((v, k) => Math.max(0, v - counted[k]));
   if (longer[0] + longer[1] + longer[2] >= 0.5) {
     const sh = PERIODS.map((_, q) => longerShare(day, q)), s = sh.reduce((a, b) => a + b, 0);

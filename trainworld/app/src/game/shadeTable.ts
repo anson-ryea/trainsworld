@@ -51,9 +51,10 @@ export interface ShadeColours {
   realMain: string;
   realOther: string;
   realMetro: string;
-  /** freight and abandoned rail, drawn under the passenger lines when Real world network is All (T-3464) */
+  /** freight, abandoned and under-construction rail, drawn under the passenger lines when Real world network is All (T-3464, T-4853) */
   realFreight: string;
   realAbandoned: string;
+  realConstruction: string;
   /** how opaque that layer is when not snapped to (T-1291: stronger in dark, where it was hard to see) */
   realOpacity: number;
   /** the real stations' filled dots (T-3570, T-3577, `map/realStations.ts`): `realMetro`, this opaque */
@@ -73,6 +74,12 @@ export interface ShadeColours {
   tramWire: string;
   /** T-3944: the thin dashed border round a bus line's constructed BRT lanes (Anita 11-21: "white", "super thin") */
   brtLane: string;
+  /** T-6069: Direction view chevron colours by heading (east, north, west, south) and two-way */
+  dirEast: string;
+  dirNorth: string;
+  dirWest: string;
+  dirSouth: string;
+  dirBoth: string;
 }
 
 export const SHADES: Record<Shade, ShadeColours> = {
@@ -82,13 +89,14 @@ export const SHADES: Record<Shade, ShadeColours> = {
     offRail: "#9aa3ae", offMid: "#f2f4f7", offFade: "#ffffff",
     outside: "#182536", outsideOpacity: 0.075, inactive: "#182536", inactiveOpacity: 0.11, thumbTrack: "#b9b4ad",
     markInk: NET_INK, markBlueprint: "#2f62b3",
-    realMain: "#6f7b93", realOther: "#9ea6b5", realMetro: "#9577a6", realFreight: "#8c7a66", realAbandoned: "#a39a8c", realOpacity: 0.15, realStationOpacity: 0.85, realDotOpacity: 0.36,
+    realMain: "#6f7b93", realOther: "#9ea6b5", realMetro: "#9577a6", realFreight: "#8c7a66", realAbandoned: "#a39a8c", realConstruction: "#b57a4a", realOpacity: 0.15, realStationOpacity: 0.85, realDotOpacity: 0.36,
     walkers: "#a4a19d",
     lot: "#e7e3dc", lotLine: "#c4beb4",
     fullTrack: "#c0392b",
     ghost: "#000000",
     tramWire: "#ffffff",
     brtLane: "#ffffff",
+    dirEast: "#d64545", dirNorth: "#8e44c6", dirWest: "#3f7fd4", dirSouth: "#d9a520", dirBoth: "#b6b6b6",
   },
   dark: {
     land: DARK_LAND, water: DARK_WATER, park: DARK_PARK, road: DARK_ROAD, label: DARK_LABEL, basemapMix: DARK_WARM,
@@ -96,13 +104,14 @@ export const SHADES: Record<Shade, ShadeColours> = {
     offRail: "#6c747e", offMid: "#383e46", offFade: "#383e46",
     outside: "#000000", outsideOpacity: 0.35, inactive: "#000000", inactiveOpacity: 0.225, thumbTrack: "#6f6b66",
     markInk: "#e6e4e0", markBlueprint: "#8db6ee",
-    realMain: "#97a2b8", realOther: "#7a8291", realMetro: "#a98ec2", realFreight: "#9c8a74", realAbandoned: "#7d766b", realOpacity: 0.3, realStationOpacity: 0.85, realDotOpacity: 0.42,
+    realMain: "#97a2b8", realOther: "#7a8291", realMetro: "#a98ec2", realFreight: "#9c8a74", realAbandoned: "#7d766b", realConstruction: "#c99363", realOpacity: 0.3, realStationOpacity: 0.85, realDotOpacity: 0.42,
     walkers: "#b8b3ac",
     lot: "#39352f", lotLine: "#625b52",
     fullTrack: "#f0584f",
     ghost: "#e6e4e0",
     tramWire: "#e6e4e0",
     brtLane: "#ffffff",
+    dirEast: "#ec6b6b", dirNorth: "#b583e8", dirWest: "#6aa2ea", dirSouth: "#edc54c", dirBoth: "#d6d6d6",
   },
 };
 

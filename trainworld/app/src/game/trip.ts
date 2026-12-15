@@ -15,7 +15,7 @@ import { fareWeight } from "./income";
 import { stationNameNear } from "./places";
 import type { Flows } from "./demand";
 import { PERIODS } from "./periods";
-import { EVERYDAY_KEYS, FILTER_PURPOSES, shownKey, type PurposeFilter, type PurposeKey } from "./purposes";
+import { EVERYDAY_KEYS, FILTER_PURPOSES, LONG_LEGS, shownKey, type PurposeFilter, type PurposeKey } from "./purposes";
 import type { CommutersOneWay, Selection } from "./types";
 import { MARKET_TRIP_LAYOUT, TRIP_LAYOUT } from "../workers/demandProtocol";
 import { stationNames, stationsById, world } from "./world";
@@ -307,6 +307,10 @@ export interface MarketPeriod {
   railPerceived: number;
   carPerceived: number;
   refPerceived: number;
+  /** T-4742: the car's real minutes on the road and its road km, each zone pair's own detour included, trip
+   * weighted; NaN no car */
+  driveMin: number;
+  roadKm: number;
   /** the zone pairs' mean distance, km, and how many were counted */
   km: number;
   zonePairs: number;
@@ -351,8 +355,27 @@ export function readMarketPeriod(v: Float64Array, at: RouteNodes): MarketPeriod 
     everyday: { legs: v[19], rail: v[20], walk: v[21] },
     commute: { legs: v[22], rail: v[23] },
     otherPerceived: nan(v[24]),
+    driveMin: nan(v[25]), roadKm: nan(v[26]),
   };
 }
+
+/** The three kinds of trips between two ends over a day's periods, legs a day: the longer trips (`LONG_LEGS`),
+ * the commutes and the everyday outings (already legs), with their rail and walking parts. The
+ * trip explorer's total and the zone hover's are this one sum (T-4606). */
+export function marketKinds(periods: readonly (MarketPeriod | null)[]) {
+  const sum = (f: (p: MarketPeriod) => number) => periods.reduce((s, p) => s + (p ? f(p) : 0), 0);
+  const long = LONG_LEGS * sum((p) => p.trips), everyday = sum((p) => p.everyday.legs), commute = sum((p) => p.commute.legs);
+  return {
+    long, commute, everyday, total: long + commute + everyday,
+    rail: LONG_LEGS * sum((p) => p.rail) + sum((p) => p.everyday.rail) + sum((p) => p.commute.rail),
+    walk: sum((p) => p.everyday.walk),
+  };
+}
+
+/** The workers' answer for a pair, or null where they worked nothing out: no answer, or every period's far end not open
+ * here (T-991: zeros, not the pair's trips). Then the views fall back on the market's own figures (T-4720). */
+export const workedOut = (periods: readonly (MarketPeriod | null)[] | null): readonly (MarketPeriod | null)[] | null =>
+  periods && periods.some((p) => p && p.why !== "farClosed") ? periods : null;
 
 /** A market place, or one of its 6 km zones (`gid`, -1 the whole place). */
 export interface MarketEnd {
@@ -423,6 +446,8 @@ export function mergeMarketPeriods(xs: (MarketPeriod | null)[], label: (r: TripR
     // T-991: ends with no trips worked out (not open) still carry a distance and a car, by place
     carPerceived: trips > 0 ? wmean((p) => p.carPerceived, (p) => p.trips) : wmean((p) => p.carPerceived, () => 1),
     refPerceived: wmean((p) => p.refPerceived, (p) => p.trips),
+    driveMin: trips > 0 ? wmean((p) => p.driveMin, (p) => p.trips) : wmean((p) => p.driveMin, () => 1),
+    roadKm: trips > 0 ? wmean((p) => p.roadKm, (p) => p.trips) : wmean((p) => p.roadKm, () => 1),
     km: trips > 0 ? wmean((p) => p.km, (p) => p.trips) : wmean((p) => p.km, () => 1), zonePairs: sum((p) => p.zonePairs),
     served: trips > 0 ? sum((p) => p.trips * p.served) / trips : 0,
     why: rail + everyday.rail + commute.rail > 0 ? "" : top.why,
@@ -504,7 +529,7 @@ function ridesVehicle(rides: TripLeg[]): Vehicle | "ride" {
     const st = world.peek()?.lineStats[l.line];
     kinds.add(st ? vehicleOf(st) : "train");
   }
-  return kinds.size === 1 ? [...kinds][0] : kinds.size === 0 ? "train" : "ride";
+  return kinds.size === 1 ? [...kinds][0] : kinds.size === 0 ? "train" : "ride"; // i18n-ignore: code id
 }
 
 /** T-3822: a station pair's cost as the model counts it, perceived minutes: the walks (or the drive) at both ends,
@@ -676,8 +701,8 @@ export const countedPeople = (n: number) => (n >= 1 ? Math.round(n) : 0);
 /** T-1902: the headline counts at least one whole train trip (as its bar rounds the modes), so the
  * explorer shows a train route even where the two exact points have none (`TripPeriod.lifted`). */
 export function countsTrain(mix: TripMix | null): boolean {
-  const n = mix ? mix.rail + mix.walk + mix.drive : 0;
-  return n > 0 && (n < 1 ? mix!.rail > 0 : wholePeople([mix!.rail, mix!.walk, mix!.drive], countedPeople(n))[0] > 0);
+  const n = mix ? mix.rail + mix.walk + mix.drive + mix.none : 0;
+  return n > 0 && (n < 1 ? mix!.rail > 0 : wholePeople([mix!.rail, mix!.walk, mix!.drive, mix!.none], countedPeople(n))[0] > 0);
 }
 
 /** Trips a day (legs both ways) between two places by mode, under the purpose filter. */
@@ -685,18 +710,19 @@ export interface TripMix {
   rail: number;
   walk: number;
   drive: number;
+  none: number;
   /** each shown purpose's alone, biggest first; under one purpose, that one */
-  purposes: { key: PurposeKey; rail: number; walk: number; drive: number }[];
+  purposes: { key: PurposeKey; rail: number; walk: number; drive: number; none: number }[];
 }
 
 /** The far end of `f` (a selection's trips, every purpose and each on its own) summed over the far
  * cells `far`, as the far-end bubbles and their hovers sum it. */
 export function tripMix(f: Flows, far: Uint32Array, filter: PurposeFilter): TripMix {
   const inFar = new Set(far);
-  const sum = (fe: Pick<Flows, "cells" | "farRail" | "farWalk" | "farDrive">) => {
-    let rail = 0, walk = 0, drive = 0;
-    for (let i = 0; i < fe.cells.length; i++) if (inFar.has(fe.cells[i])) (rail += fe.farRail[i]), (walk += fe.farWalk[i]), (drive += fe.farDrive[i]);
-    return { rail, walk, drive };
+  const sum = (fe: Pick<Flows, "cells" | "farRail" | "farWalk" | "farDrive" | "farNone">) => {
+    let rail = 0, walk = 0, drive = 0, none = 0;
+    for (let i = 0; i < fe.cells.length; i++) if (inFar.has(fe.cells[i])) (rail += fe.farRail[i]), (walk += fe.farWalk[i]), (drive += fe.farDrive[i]), (none += fe.farNone[i]);
+    return { rail, walk, drive, none };
   };
   const purposes: TripMix["purposes"] = [];
   for (const { key } of FILTER_PURPOSES) {
@@ -704,8 +730,8 @@ export function tripMix(f: Flows, far: Uint32Array, filter: PurposeFilter): Trip
     const fe = f.byPurpose?.get(key);
     if (fe) purposes.push({ key, ...sum(fe) });
   }
-  purposes.sort((a, b) => b.rail + b.walk + b.drive - (a.rail + a.walk + a.drive));
-  const all = filter === "all" ? sum(f) : purposes[0] ?? { rail: 0, walk: 0, drive: 0 };
+  purposes.sort((a, b) => b.rail + b.walk + b.drive + b.none - (a.rail + a.walk + a.drive + a.none));
+  const all = filter === "all" ? sum(f) : purposes[0] ?? { rail: 0, walk: 0, drive: 0, none: 0 };
   return { ...all, purposes };
 }
 
@@ -754,9 +780,11 @@ export interface MarketShown {
   near?: MarketEnd;
   /** the near end's cells are homes (trips from them) or destinations */
   end?: "home" | "work";
-  /** T-1148: the ends' places with no station near them, when that leaves no train in play and the
-   * answer is the market rows' (game/marketRule.ts `rowsAnswer`) */
+  /** T-1148: the ends' places with no stop near them, when that leaves no train in play */
   unbuilt?: number[];
+  /** the answer is `rowsAnswer`'s (game/marketRule.ts: the map's trip counts, the car between the places' centres),
+   * the workers having none (T-4720) */
+  fromRows?: boolean;
 }
 
 /** The trip shown (asked for by map/tripView.ts when the selection, the purpose filter or the

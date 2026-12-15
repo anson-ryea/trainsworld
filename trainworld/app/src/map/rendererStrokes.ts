@@ -4,11 +4,12 @@ import { type Project } from "./stationGeometry";
 import { F_HOLE, forPieces, planPatch, slotRanges, slotShare, wholeItems, wholeLayout } from "./strokeSlots";
 import { pxPerUnitAt } from "./geo";
 import { chunkBoxes, mergeRanges, patchSignificance, patchSimplified, significance, simplified, simplifiedLater, visibleRanges, type ChunkBoxes } from "./strokeLod";
-import { StrokeGather } from "./strokeGather";
-import { type Strokes } from "./network";
-import { BAND_STRIDE } from "./lineBands";
+import { StrokeGather, bindBands } from "./strokeGather";
+import { type Strokes } from "./networkTypes";
+import { BAND_STRIDE, BEND_ROW } from "./bandConstants";
 import { shownSpeed, StrokeVao, plainWmul, fullAttr, STROKE_ATTRIBS, LOD_TOP_ZOOM, GATHER_MAX, cullLevel, StrokeLodState, StrokeBand, LOD_TOL_PX, CULL_ZOOM, CULL_MARGIN_PX, RANGE_GAP } from "./rendererParts";
 import type { NetworkRenderer } from "./renderer";
+import { sameBytes } from "../same";
 
 export type TexKind = "r32f" | "rg32f" | "rgba32f" | "rgba8";
 const compsOf = (kind: TexKind) => (kind === "r32f" ? 1 : kind === "rg32f" ? 2 : 4);
@@ -111,6 +112,20 @@ export function keepTexture(rnd: NetworkRenderer, k: KeptTex | null, data: Array
   }
   k.data = data;
   return k;
+}
+
+/** Only the source VAO owns the texture. Simplified and gathered draws use that same table. */
+export function strokeBends(rnd: NetworkRenderer, v: StrokeVao, bends?: Float32Array) {
+  if (!bends?.length) return;
+  const old = v.bendTex;
+  const before = old?.data.byteLength ?? 0;
+  const rowBytes = BEND_ROW * 8, first = Math.floor(before / rowBytes);
+  const rows = old?.data.buffer === bends.buffer
+    ? before === bends.byteLength ? [] : [first, Math.ceil(bends.byteLength / rowBytes) - first]
+    : undefined;
+  v.bendTex = keepTexture(rnd, old ?? null, bends, "rg32f", BEND_ROW, rows);
+  if (!old) v.res!.push({ del: () => rnd.gl.deleteTexture(v.bendTex!.tex) });
+  else if (old !== v.bendTex) rnd.gl.deleteTexture(old.tex);
 }
 
 export function buffer(rnd: NetworkRenderer, data: ArrayBufferView, list = rnd.res): WebGLBuffer {
@@ -234,16 +249,7 @@ function vaoOf(rnd: NetworkRenderer, bufs: WebGLBuffer[], list: { del: () => voi
     gl.vertexAttribPointer(loc, 2, gl.UNSIGNED_BYTE, true, 0, 0);
     gl.vertexAttribDivisor(loc, 1);
   }
-  // lines side by side (T-1799): none on track and the other stroke sets; the shifts and widths, then the metres
-  // to the ribbon's middle (T-2132), from one buffer
-  for (const [name, size, off] of [["a_band", 4, 0], ["a_band_m", 2, 8]] as const) {
-    const bloc = gl.getAttribLocation(p, name);
-    if (bloc < 0) continue;
-    gl.bindBuffer(gl.ARRAY_BUFFER, bufs[7]);
-    gl.enableVertexAttribArray(bloc);
-    gl.vertexAttribPointer(bloc, size, gl.SHORT, true, BAND_STRIDE * 2, off);
-    gl.vertexAttribDivisor(bloc, 1);
-  }
+  bindBands(gl, bufs[7], name => rnd.strokeLoc[name]);
   gl.bindVertexArray(null);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
   return { vao, wmulBuf: bufs[WMUL], fullBuf: bufs[FULL], attribs: bufs.slice(0, WMUL).map((buf, i) => ({ buf, bytes: BYTES[i] })), res: list };
@@ -380,9 +386,10 @@ const WMUL = STROKE_ATTRIBS.length, FULL = WMUL + 1;
 /** each buffer of a set of no segments */
 const EMPTY: (() => ArrayBufferView)[] = [() => new Float32Array(4), () => new Uint32Array(1), () => new Uint32Array(1), () => new Float32Array(1), () => new Float32Array(1), () => new Float32Array(1).fill(160), () => new Uint8Array(2).fill(255), () => new Int16Array(BAND_STRIDE), () => plainWmul(1), () => new Float32Array(2)];
 
-/** T-4262: whether a patch's runs make every segment of the old set again, where it was */
-export function unchangedRuns(runs: Int32Array, count: number): boolean {
-  return count === 0 ? runs.length === 0 : runs.length === 3 && runs[0] === 0 && runs[1] === count && runs[2] === 0;
+/** T-4262: whether a patch's runs make every segment of the old set (`was` of them) again, where it was; a set cut
+ * short at its end keeps the rest where it was, so is not (T-4508: its zoomed-out copies still held what was cut) */
+export function unchangedRuns(runs: Int32Array, count: number, was: number): boolean {
+  return count === was && (count === 0 ? runs.length === 0 : runs.length === 3 && runs[0] === 0 && runs[1] === count && runs[2] === 0);
 }
 
 export function checkStrokes(rnd: NetworkRenderer, name: string, v: StrokeVao | null, s: Strokes) {
@@ -405,7 +412,7 @@ export function checkStrokes(rnd: NetworkRenderer, name: string, v: StrokeVao | 
     forPieces(L, 0, L.count, (g, _, c) => held.fill(1, g, g + c));
     let open = 0;
     for (let g = 0; g < L.end; g++) if (!held[g] && flags[g] !== F_HOLE) open++;
-    if (open) bad.push(`${open} slots holding no segment not marked as holes`);
+    if (open) bad.push(`${open} slots holding no segment not marked as holes`); // i18n-ignore: diagnostics, not shown to players
   }
   if (bad.length) console.error(`T-1028 check: the ${name} strokes patched on the GPU differ from the network's in ${bad.join(", ")}`);
 }
@@ -419,7 +426,7 @@ export function checkFull(rnd: NetworkRenderer, v: StrokeVao | null, s: Strokes,
     const x = new Uint32Array(w.buffer, w.byteOffset, s.count * per), y = new Uint32Array(got.buffer);
     return x.some((b, k) => b !== y[k]);
   };
-  if (differs(v.fullBuf, want.subarray(0, s.count * 2))) console.error(`T-2403 check: the ${wmul ? "lines'" : "track's"} a_full patched by runs differs from a whole one`);
+  if (differs(v.fullBuf, want.subarray(0, s.count * 2))) console.error(`T-2403 check: the ${wmul ? "lines'" : "track's"} a_full patched by runs differs from a whole one`); // i18n-ignore: diagnostics, not shown to players
   if (wmul && differs(v.wmulBuf, wmul.subarray(0, s.count * 3))) console.error("T-4262 check: the lines' a_wmul after a network differs from the plain widths");
 }
 
@@ -433,10 +440,10 @@ export function checkTextures(rnd: NetworkRenderer): number {
   let read = 0;
   for (const [name, k] of Object.entries(rnd.keptTex)) {
     if (!k) continue;
-    if (k.kind !== "rgba8" && !floats) { bad.push(`${name} (no float colour buffers to read it)`); continue; }
+    if (k.kind !== "rgba8" && !floats) { bad.push(`${name} (no float colour buffers to read it)`); continue; } // i18n-ignore: diagnostics, not shown to players
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
     gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, k.tex, 0);
-    if (gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) { bad.push(`${name} (not readable)`); continue; }
+    if (gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) { bad.push(`${name} (not readable)`); continue; } // i18n-ignore: diagnostics, not shown to players
     read++;
     const comps = compsOf(k.kind), data = k.data as Float32Array, len = data.length;
     const rows = Math.min(k.rows, Math.ceil(Math.max(1, Math.ceil(len / comps)) / k.width) + 1);
@@ -451,7 +458,7 @@ export function checkTextures(rnd: NetworkRenderer): number {
       want[0] = v;
       if ((byte ? v : w[0]) !== g[t * 4 + c]) { off = i; break; }
     }
-    if (off >= 0) bad.push(`${name} (from value ${off})`);
+    if (off >= 0) bad.push(`${name} (from value ${off})`); // i18n-ignore: diagnostics, not shown to players
   }
   gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prev);
   gl.deleteFramebuffer(fb);
@@ -502,8 +509,16 @@ export function pickStrokes(rnd: NetworkRenderer, s: StrokeVao | null, src: Stro
   let g = rnd.gathers.get(s);
   if (!g) rnd.gathers.set(s, (g = new StrokeGather(rnd.gl, (name) => rnd.strokeLoc[name])));
   const b = used?.strokes ?? src;
-  g.fill({ seg: b.seg, colour: b.colour, edge: b.edge, level: b.level, flags: b.flags, speed: shownOf(rnd, b), lane: b.lane, band: b.band, wmul: lines ? (used ? used.wm : rnd.linesWmul) : null, full: lines ? (used ? used.fu : rnd.linesFull) : null }, ranges, total);
+  g.fill({ seg: b.seg, colour: b.colour, edge: b.edge, level: b.level, flags: b.flags, speed: shownOf(rnd, b), lane: b.lane, band: b.band, wmul: lines ? (used ? used.wm : rnd.linesWmul) : null, full: lines ? (used ? used.fu : rnd.linesFull) : trackFull(b) }, ranges, total);
   return { vao: g, ranges: null };
+}
+
+/** T-6169: a track set's `a_full` as its buffer holds it (its pieces' local units along, for the Profit view), kept per set */
+const trackFulls = new WeakMap<Strokes, Float32Array>();
+function trackFull(s: Strokes): Float32Array {
+  let v = trackFulls.get(s);
+  if (!v) trackFulls.set(s, (v = fullAttr(s, s.count)));
+  return v;
 }
 
 /** a stroke set's speeds as its buffer holds them, kept per set */
@@ -620,12 +635,12 @@ export function workLod(rnd: NetworkRenderer, s: StrokeVao, st: StrokeLodState, 
  * first instance. */
 export function bindAt(rnd: NetworkRenderer, v: StrokeVao, start: number) {
   const gl = rnd.gl, a = v.attribs!;
-  const set = (name: string, buf: WebGLBuffer, size: number, type: number, bytes: number, int = false, norm = false, stride = 0, off = 0) => {
+  const set = (name: string, buf: WebGLBuffer, size: number, type: number, bytes: number, int = false, norm = false) => {
     const loc = rnd.strokeLoc[name];
     if (loc < 0) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    if (int) gl.vertexAttribIPointer(loc, size, type, stride, start * bytes + off);
-    else gl.vertexAttribPointer(loc, size, type, norm, stride, start * bytes + off);
+    if (int) gl.vertexAttribIPointer(loc, size, type, 0, start * bytes);
+    else gl.vertexAttribPointer(loc, size, type, norm, 0, start * bytes);
   };
   set("a_seg", a[0].buf, 4, gl.FLOAT, 16);
   set("a_colour", a[1].buf, 1, gl.UNSIGNED_INT, 4, true);
@@ -634,11 +649,22 @@ export function bindAt(rnd: NetworkRenderer, v: StrokeVao, start: number) {
   set("a_flags", a[4].buf, 1, gl.FLOAT, 4);
   set("a_speed", a[5].buf, 1, gl.FLOAT, 4);
   set("a_lane", a[6].buf, 2, gl.UNSIGNED_BYTE, 2, false, true);
-  set("a_band", a[7].buf, 4, gl.SHORT, BAND_STRIDE * 2, false, true, BAND_STRIDE * 2);
-  set("a_band_m", a[7].buf, 2, gl.SHORT, BAND_STRIDE * 2, false, true, BAND_STRIDE * 2, 8);
+  bindBands(gl, a[7].buf, name => rnd.strokeLoc[name], start);
   set("a_wmul", v.wmulBuf, 3, gl.FLOAT, 12);
   set("a_full", v.fullBuf, 2, gl.FLOAT, 8);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
+}
+
+/** T-4262: the culling boxes stroke set `now`, made from `old` by a patch's `runs` (none: uploaded whole), may keep
+ * (`StrokeVao.boxesFrom`): `old`'s own (`boxes`, its LOD state's), else what `old` was itself still to keep, up to
+ * the first segment either edit changed. Set at every network: since a set keeps its object through an edit (stage 2),
+ * one left over from an earlier edit would give the chunks this edit changed an older network's boxes (T-4508). */
+export function keptBoxes(old: StrokeVao, boxes: ChunkBoxes | null | undefined, runs: Int32Array | null | undefined): StrokeVao["boxesFrom"] {
+  const upTo = runs && runs.length >= 3 && runs[0] === 0 && runs[2] === 0 ? runs[1] : 0;
+  if (!upTo) return undefined;
+  if (boxes) return { boxes, upTo };
+  const was = old.boxesFrom;
+  return was ? { boxes: was.boxes, upTo: Math.min(was.upTo, upTo) } : undefined;
 }
 
 /** T-4262: stroke set `v`'s simplified copies, culling boxes and gathered instances dropped */
@@ -699,14 +725,14 @@ export function carryLod(rnd: NetworkRenderer, old: StrokeVao, now: StrokeVao, s
   if (rnd.checkPatch) {
     const whole = new Float32Array(src.count);
     significance(src, speed, whole);
-    if (!sameBits(whole, sig)) console.error("T-4274 check: the significance carried through the edit differs from a whole one");
+    if (!sameBytes(whole, sig)) console.error("T-4274 check: the significance carried through the edit differs from a whole one");
     for (const [bz, nb] of next.bands) {
       const w = simplified(src, whole, LOD_TOL_PX / pxPerUnitAt(bz), speed);
       const keys = ["seg", "colour", "edge", "level", "flags", "speed", "stretch", "lane", "band"] as const;
-      const off = keys.filter((k) => !sameBits(w.strokes[k] as ArrayBufferView | undefined, nb.strokes[k] as ArrayBufferView | undefined));
-      if (!sameBits(w.first, nb.first)) off.push("first" as never);
+      const off = keys.filter((k) => !sameBytes(w.strokes[k] as ArrayBufferView | undefined, nb.strokes[k] as ArrayBufferView | undefined));
+      if (!sameBytes(w.first, nb.first)) off.push("first" as never);
       if (off.length) console.error(`T-4274 check: the simplified copy for zoom ${bz} carried through the edit differs from a whole one in ${off.join(", ")}`);
-      checkStrokes(rnd, `zoom ${bz} copy`, nb.vao, nb.strokes);
+      checkStrokes(rnd, `zoom ${bz} copy`, nb.vao, nb.strokes); // i18n-ignore: diagnostics, not shown to players
       // (a lines copy's widths and marks are checked once the network's are set, `setNetwork`: kept from before, they are
       // its network's only once current, else written whole before it is drawn)
       if (!lines) checkFull(rnd, nb.vao, nb.strokes, nb.fu ?? bandFull(rnd, nb.strokes, nb.first, 0, nb.first.length, null));
@@ -736,15 +762,6 @@ function madeAgain(b: Strokes, runs: Int32Array): Int32Array {
     if (c > 0) out.push(k, c, a);
   }
   return Int32Array.from(out);
-}
-
-/** two arrays' bytes alike (both absent alike) */
-function sameBits(a: ArrayBufferView | undefined, b: ArrayBufferView | undefined): boolean {
-  if (!a || !b) return !a === !b;
-  if (a.byteLength !== b.byteLength) return false;
-  const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength), y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
-  return true;
 }
 
 /** Rewrite a dynamic buffer in place (sizes never change between `setNetwork`s). */

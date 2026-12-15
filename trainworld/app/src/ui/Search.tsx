@@ -18,13 +18,15 @@ import { normalise, search, type SearchHit } from "../game/search";
 import { ask, selection, tool } from "../game/ui";
 import type { LineInput } from "../game/types";
 import { world } from "../game/world";
+import { sortLines } from "../game/placeLineOrder";
 import { live } from "../map/live";
-import { composing, keyIsTheirs } from "./keys";
+import { composing, keyIsTheirs } from "../game/keys";
 import { locateLine, locateStation, playerMovedCamera } from "./locate";
 import { goToCity } from "./Cities";
 import { Chip } from "./widgets";
 import { shapeOf } from "../game/lineShapeState";
-import { t } from "../i18n";
+import { language, t } from "../i18n";
+import { tipKeys } from "./tip";
 
 /** The zoom a town or neighbourhood opens at (T-177), by its OSM kind: a town whole, a
  * neighbourhood at street level. */
@@ -92,7 +94,8 @@ export function Search() {
   }, [query]);
   const w = world.value; // results follow the network
   const found = placeResults.value; // and the worker's towns as they arrive (T-4004)
-  const hits = useMemo(() => (open ? search(searched, found) : []), [open, searched, w?.save.stations, w?.save.lines, found]);
+  const lang = language.value;
+  const hits = useMemo(() => (open ? search(searched, found) : []), [open, searched, w?.save.stations, w?.save.lines, found, lang]);
   const settled = searched === query;
   // T-4004: towns arriving later keep the row the player moved to under the cursor
   const moved = useRef<string | null>(null);
@@ -124,7 +127,7 @@ export function Search() {
   }, [expanded]);
 
   // "/", Ctrl+K or Ctrl+F from anywhere but a text field or an open question (a select lets them
-  // through, ui/keys.ts). Ctrl+F is kept from the browser's find only then: in another text field
+  // through, game/keys.ts). Ctrl+F is kept from the browser's find only then: in another text field
   // it is the browser's. In the box itself Ctrl+K and Ctrl+F select its text.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -174,7 +177,7 @@ export function Search() {
   if (!expanded)
     return (
       <div class="map-search closed">
-        <button class="btn icon search-open" data-guide="zoom" aria-label={t("search.find")} data-tip={t("search.findTip")}
+        <button class="btn icon search-open" data-guide="zoom" aria-label={t("search.find")} data-tip={tipKeys(t("search.findTip"))}
           onClick={expand}>
           <SearchIcon />
         </button>
@@ -242,5 +245,5 @@ function Row({ hit, pickLine }: { hit: SearchHit; pickLine: (l: LineInput) => vo
 /** A station's line chips, one per look (same badge and colour), at most four, so the name keeps
  * its room. */
 function chips(lines: LineInput[]): LineInput[] {
-  return [...new Map(lines.map((l) => [l.letter + l.colour + shapeOf(l.id), l])).values()].slice(0, 4);
+  return [...new Map(sortLines(lines).map((l) => [l.letter + l.colour + shapeOf(l.id), l])).values()].slice(0, 4);
 }

@@ -17,15 +17,16 @@
 use super::{
     api::{check_fare_curve, fare_x_usd, put_fares, check_fare_mul, same_bits, scale_triples, DemandApi, Service, FARE_MIN_PER_USD, PEAK_HOUR_FACTOR, TO_HOME, TO_WORK},
     clock::now_ms,
-    days::{everyday as everyday_purpose, lean_sign, load_factor, share_out, share_ret, LONGER, WEEKDAY, WORK},
-    everyday::{car_mul, KIND_COUNT, OUTWARD, RETURN},
+    days::{lean_sign, load_factor, share_out, share_ret, tour_tilt, WEEKDAY},
+    everyday::KIND_COUNT,
     kernel::*,
     network::PERIODS,
     pack::City,
+    purpose::{count_crossing, everyday as everyday_purpose, kinds_crossing, Cross, LONGER, OUTWARD, RETURN, WORK},
 };
-use crate::track::{
-    frame::Frame,
-    params::{EARTH_R, PERIOD_HOURS},
+use crate::shared::{
+    frame::{Frame, EARTH_R},
+    PERIOD_HOURS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -37,7 +38,7 @@ mod drives;
 pub(crate) mod market_trip;
 use drives::{Drive, Drives};
 
-pub const SHARES: [f32; PERIODS] = [0.20, 0.35, 0.25, 0.15, 0.05];
+pub const SHARES: [f32; PERIODS] = super::purpose::LONGER_ROW.out;
 
 /// T-377: the market's rule (pipeline/longhaul.json, notes/T-376.md), as the registry's
 /// `market.rule` carries it. Departures a weekday per resident: ground `r x s`, tail
@@ -88,6 +89,37 @@ struct Rule {
     /// `exp(gamma x px)` at every distance (no fade), for trips under the pull's window (Poland's big-city pairs).
     #[serde(default)]
     pull_near_gamma: BTreeMap<String, f64>,
+    /// Countries in the open-border area (pipeline/longhaul.json); pairs of two member countries
+    /// take at least `open_area_border`. Defaults from `pipeline/longhaul.json` so an older
+    /// `registry.market.rule` that predates these fields keeps the 0.5 open-area floor.
+    #[serde(default = "default_open_area")]
+    open_area: Vec<String>,
+    #[serde(default = "default_open_area_border")]
+    open_area_border: f64,
+    /// Optional per-country-pair ("A|B", alphabetical) long-trip border floors, overriding
+    /// `open_area_border` when present.
+    #[serde(default = "default_border_floors")]
+    border_floors: BTreeMap<String, f64>,
+}
+#[derive(Deserialize)]
+struct LonghaulDefaults {
+    open_area: Vec<String>,
+    open_area_border: f64,
+    #[serde(default)]
+    border_floors: BTreeMap<String, f64>,
+}
+fn longhaul_defaults() -> &'static LonghaulDefaults {
+    static DEFAULTS: std::sync::OnceLock<LonghaulDefaults> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(|| serde_json::from_str(include_str!("../../../pipeline/longhaul.json")).expect("valid pipeline/longhaul.json"))
+}
+fn default_open_area() -> Vec<String> {
+    longhaul_defaults().open_area.clone()
+}
+fn default_open_area_border() -> f64 {
+    longhaul_defaults().open_area_border
+}
+fn default_border_floors() -> BTreeMap<String, f64> {
+    longhaul_defaults().border_floors.clone()
 }
 fn default_pull_phase() -> [f64; 2] {
     [50., 150.]
@@ -121,11 +153,14 @@ impl Rule {
             pull_off: vec![],
             pull_country_gamma: BTreeMap::new(),
             pull_near_gamma: BTreeMap::new(),
+            open_area: vec![],
+            open_area_border: 0.,
+            border_floors: BTreeMap::new(),
         }
     }
     fn ok(&self) -> bool {
-        let v = [self.r, self.a, self.d0_km, self.eps, self.g, self.d1_km, self.th, self.eps_t, self.tho, self.border_eps, self.u_mean_us, self.u_ref_people, self.border, self.rt, self.near_km, self.min_trips, self.pull_gamma, self.pull_gamma_x];
-        v.iter().chain(&self.onset_km).chain(&self.tail_onset_km).chain(&self.pull_phase_km).chain(self.pull_country_gamma.values()).chain(self.pull_near_gamma.values()).all(|x| x.is_finite() && *x >= 0.)
+        let v = [self.r, self.a, self.d0_km, self.eps, self.g, self.d1_km, self.th, self.eps_t, self.tho, self.border_eps, self.u_mean_us, self.u_ref_people, self.border, self.rt, self.near_km, self.min_trips, self.pull_gamma, self.pull_gamma_x, self.open_area_border];
+        v.iter().chain(&self.onset_km).chain(&self.tail_onset_km).chain(&self.pull_phase_km).chain(self.pull_country_gamma.values()).chain(self.pull_near_gamma.values()).chain(self.border_floors.values()).all(|x| x.is_finite() && *x >= 0.)
             && self.onset_km[1] > self.onset_km[0]
             && self.tail_onset_km[1] > self.tail_onset_km[0]
             && self.pull_phase_km[1] > self.pull_phase_km[0]
@@ -187,29 +222,35 @@ impl Rule {
         }
     }
 }
-/// T-809: the open-border area, the EU 27, Schengen's other members and the UK (ISO 3166 codes as
-/// the rows carry them). A pair in two of its countries takes `OPEN_AREA_BORDER` in place of the
-/// rule's border factor, whatever the origin's income; checked on Channel and Benelux corridors
-/// (notes/T-809.md). pipeline/market_zones.py's normalisers must use the same rule.
-const OPEN_AREA: [&str; 32] = [
-    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE", "NO", "IS", "CH", "LI", "GB",
-];
-const OPEN_AREA_BORDER: f64 = 0.5;
+/// Per-country-pair long-trip border floor from `Rule`: `border_floors["A|B"]` when present,
+/// else `open_area_border` when both countries belong to `open_area`, else 0.
+fn pair_floor(rule: &Rule, a: &str, b: &str) -> f64 {
+    if !rule.border_floors.is_empty() {
+        let key = if a < b { format!("{a}|{b}") } else { format!("{b}|{a}") };
+        if let Some(&f) = rule.border_floors.get(&key) {
+            return f;
+        }
+    }
+    if rule.open_area.iter().any(|c| c == a) && rule.open_area.iter().any(|c| c == b) {
+        rule.open_area_border
+    } else {
+        0.
+    }
+}
 /// The border factor from a place in country `a` with income `inc` to one in country `b`.
 fn border_factor(rule: &Rule, a: &str, inc: f64, b: &str) -> f64 {
     let general = rule.border * inc.powf(rule.border_eps);
     if a == b {
         1.
-    } else if OPEN_AREA.contains(&a) && OPEN_AREA.contains(&b) {
-        OPEN_AREA_BORDER.max(general)
     } else {
-        general
+        pair_floor(rule, a, b).max(general)
     }
 }
 /// T-276: the onset, where the market takes over from the local layer's outings (0 at
 /// `ONSET_KM`, 1 at twice it; everyday.rs tapers its outings by the complement).
 pub const ONSET_KM: f32 = 25.;
-/// T-276: the ground curve's power, fitted to NHTS 2017 (research/intercity/market_fit.py).
+/// T-276: the ground curve's power, fitted to NHTS 2017 (that fit script went in T-5976; its targets are
+/// pipeline/survey_targets.json).
 const DECAY_A: f64 = 2.37;
 /// Pairs with fewer trips a day each way are dropped, both directions together.
 const MIN_TRIPS: f64 = 0.01;
@@ -300,6 +341,10 @@ struct ZoneRaw {
     /// T-3280: each 6 km zone's resort-town attraction in people (none where the pack holds no resort town)
     #[serde(default)]
     zone_tw: Vec<f64>,
+    /// T-6048: the beta (market_tourism.json's) `zone_tw` was made with, which turns it back into visits a
+    /// year; 0 in files written before it, whose resort towns then count as touristy no more than before
+    #[serde(default)]
+    tw_beta: f64,
     /// commutes from this place: home zone, work place, work zone (that place's own), commuters a day
     #[serde(default)]
     commute_home: Vec<u32>,
@@ -480,6 +525,7 @@ struct ZoneIn {
     cell_pop: Col,
     px: f64,
     zone_tw: Vec<f64>,
+    tw_beta: f64,
     commute_home: Ix,
     commute_place: Ix,
     commute_work: Ix,
@@ -536,6 +582,7 @@ impl From<ZoneRaw> for ZoneIn {
             cell_pop: Col::of(z.cell_pop),
             px: z.px,
             zone_tw: z.zone_tw,
+            tw_beta: z.tw_beta,
             commute_home: Ix::of(z.commute_home),
             commute_place: Ix::of(z.commute_place),
             commute_work: Ix::of(z.commute_work),
@@ -616,6 +663,10 @@ struct WorldIn {
     places: usize,
     #[serde(default)]
     rows: Option<Vec<Row>>,
+    /// T-4634: the country pairs closed to long trips ("AM|AZ"; game/cities.ts `CLOSED_BORDERS`), before the
+    /// attractions so the corridor file's key (`world_key`) holds them
+    #[serde(default)]
+    closed: Vec<String>,
     /// T-1374: the world's attractions as the app gives them (attractions.json): longitude,
     /// latitude, visitors a year
     #[serde(default)]
@@ -760,6 +811,25 @@ struct Alt {
     air: f32,
     car: f32,
 }
+impl Alt {
+    /// The modes but rail as one cost, perceived minutes: the cost whose `long_weight` is theirs
+    /// together (T-1902: what rail is weighed against).
+    fn others(&self) -> f64 {
+        self.drive as f64 * (self.rest as f64).powf(-1. / LONG_POWER)
+    }
+}
+/// T-5573: how steeply a longer trip (visits, business, leisure) favours its cheapest mode: each of
+/// train, car and plane weighs 1 / (its perceived cost)^`LONG_POWER` and takes its weight over the
+/// sum, the city trips' rail-or-car curve (`Params::ratio_share`, power 3) for any number of modes.
+/// 8 fits the published corridors and a slow line's few riders (notes/T-5573-stage1.md);
+/// app/src/game/marketRule.ts holds the same number.
+pub(crate) const LONG_POWER: f64 = 8.;
+/// T-5573: the weight of a mode costing `c` perceived minutes against one costing `against` (whose
+/// weight is 1), `(against / c)^LONG_POWER`, held within e^±80 as the logit it replaced was.
+#[inline]
+fn long_weight(c: f32, against: f32) -> f64 {
+    ((against as f64 / c.max(0.01) as f64).ln() * LONG_POWER).clamp(-80., 80.).exp()
+}
 thread_local! {
     /// T-2216: tests turn the island rule off on their own thread, to compare the solve without it
     /// (pairs with no car and no plane then never solved, commutes across water on the ratio curve).
@@ -808,23 +878,34 @@ impl PairRule {
     }
     /// The modes but rail for a rider weighing a dollar at `w` minutes, over a zone pair whose car
     /// costs `car` (`car_cost`), the split's car being `split` (`split_car`).
-    fn alt(&self, car: Cost, split: Cost, w: f32, mp: &Params) -> Alt {
+    /// The plane is weighed against the place pair's car (`split`), so the stored plane-or-car split
+    /// (`flown`) is the same for every zone pair of the two places.
+    fn alt(&self, car: Cost, split: Cost, w: f32) -> Alt {
         let car_m = car.at(w);
         match (self.car, self.fl.is_some()) {
             (true, true) => {
-                let s = split.at(w);
-                let v = (-mp.mode_beta(s) * (self.fl.at(w) - s)).clamp(-80., 80.).exp();
+                let v = long_weight(self.fl.at(w), split.at(w)) as f32;
                 Alt { drive: car_m, rest: 1. + v, air: v / (1. + v), car: car_m }
             }
             (false, true) => Alt { drive: self.fl.at(w), rest: 1., air: 1., car: car_m },
             _ => Alt { drive: car_m, rest: 1., air: 0., car: car_m },
         }
     }
+    /// Rail's share of a longer trip whose rail costs `rail` perceived minutes, the other modes `alt`
+    /// (`alt`): with no car and no plane `Params::bound_share` (T-2216), else rail's weight over all
+    /// the modes' (`long_weight`).
+    fn rail_share(&self, alt: &Alt, rail: f32, mp: &Params) -> f64 {
+        if self.bounded() {
+            return mp.bound_share(rail, alt.car, 0., 1.) as f64;
+        }
+        let v = long_weight(rail, alt.drive);
+        v / (alt.rest as f64 + v)
+    }
     /// The share of the trips not by rail from place `p` to `q` that fly, over `p`'s income groups
     /// by their trips (T-1431).
-    fn flown(&self, p: &Place, q: &Place, mp: &Params) -> f32 {
+    fn flown(&self, p: &Place, q: &Place) -> f32 {
         let (split, w) = (self.split_car(p, q), p.w());
-        p.groups().iter().map(|&(t, f)| t * self.alt(split, split, w * f, mp).air).sum()
+        p.groups().iter().map(|&(t, f)| t * self.alt(split, split, w * f).air).sum()
     }
     /// The reference mode's perceived minutes between the two places for a rider of average income
     /// from the first (the car's centre to centre, or with no car the plane's).
@@ -836,7 +917,7 @@ impl PairRule {
 /// The ordered pair (i, j)'s border factor, the tail's income factor, j's pull and unfaded local pull on
 /// i's trips (each less 1), near or not, and the distance between their centres (`pair_rule`'s first part).
 #[inline]
-fn pair_trip_rule(places: &[Place], countries: &[String], rule: &Rule, ground: bool, i: usize, j: usize) -> (f64, f64, f64, f64, bool, f64) {
+fn pair_trip_rule(places: &[Place], countries: &[String], rule: &Rule, borders: &Borders, ground: bool, i: usize, j: usize) -> (f64, f64, f64, f64, bool, f64) {
     let (p, q) = (&places[i], &places[j]);
     let km = if i == j {
         0.
@@ -846,28 +927,29 @@ fn pair_trip_rule(places: &[Place], countries: &[String], rule: &Rule, ground: b
         ((p.x - q.x).hypot(p.y - q.y) / 1000.) as f64
     };
     let (pc, qc) = (&countries[p.country as usize], &countries[q.country as usize]);
-    let b = border_factor(rule, pc, p.inc, qc);
+    let b = borders.long_b(border_factor(rule, pc, p.inc, qc), p.country, q.country);
     let rel = if p.inc > 0. { (q.inc / p.inc).min(1.).powf(rule.eps_t) } else { 1. };
     let pull = if q.px > 0. { (rule.pull_gamma_of(pc, qc) * q.px).exp_m1() } else { 0. };
     let pull_near = if q.px > 0. { (rule.pull_near_gamma_of(pc, qc) * q.px).exp_m1() } else { 0. };
     (b, rel, pull, pull_near, km < rule.near_km, km)
 }
 /// The ordered pair (i, j)'s rule (`PairRule`).
-fn pair_rule(places: &[Place], countries: &[String], rule: &Rule, ground: bool, mp: &Params, drives: &Drives, i: usize, j: usize) -> PairRule {
-    let (b, rel, pull, pull_near, near, km) = pair_trip_rule(places, countries, rule, ground, i, j);
-    pair_mode_rule(places, countries, mp, drives, i, j, near, km, PairRule { b, rel, pull, pull_near, near, km, ..PairRule::default() })
+#[allow(clippy::too_many_arguments)]
+fn pair_rule(places: &[Place], countries: &[String], rule: &Rule, borders: &Borders, ground: bool, drives: &Drives, i: usize, j: usize) -> PairRule {
+    let (b, rel, pull, pull_near, near, km) = pair_trip_rule(places, countries, rule, borders, ground, i, j);
+    pair_mode_rule(places, countries, drives, i, j, near, km, PairRule { b, rel, pull, pull_near, near, km, ..PairRule::default() })
 }
 /// `pair_rule`'s modes for the ordered pair (i, j), near or not, `km` apart, into `r`: whether a car
 /// can go, the flight, the crossings, the routed drive, and the share of the trips not by rail that
 /// fly, over i's income groups by their trips (T-1431).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn pair_mode_rule(places: &[Place], countries: &[String], mp: &Params, drives: &Drives, i: usize, j: usize, near: bool, km: f64, r: PairRule) -> PairRule {
+fn pair_mode_rule(places: &[Place], countries: &[String], drives: &Drives, i: usize, j: usize, near: bool, km: f64, r: PairRule) -> PairRule {
     let (p, q) = (&places[i], &places[j]);
     // (the airports' direct places are sorted)
     let direct = |x: usize, y: usize| p.air[x].1.binary_search(&(j as u32)).is_ok() || q.air[y].1.binary_search(&(i as u32)).is_ok();
     let mut r = pair_ways(places, countries, drives, i, j, near, km, r, direct);
-    r.air = r.flown(p, q, mp);
+    r.air = r.flown(p, q);
     r
 }
 /// `pair_mode_rule` but the share that flies: the car, the flight, the crossings, the routed drive
@@ -925,6 +1007,20 @@ struct Zone {
     /// T-2216 stage 2: its land (`zone_lands`): `MAIN_LAND` (its place's `road`), a world landmass,
     /// or an island of its pack's own (`place_land`); two zones on two lands have no car between them
     land: i64,
+    /// T-4721: its streets where its commutes and outings across a zone line start or end
+    streets: Streets,
+}
+/// T-4721: a 6 km zone's streets where its commutes and everyday outings across a zone line start or
+/// end, as the local car meets them (`Params::place_min_per_km`: minutes a km on local streets, on
+/// main roads): the mean over its sites, each at its 2 km ride zone's homes and jobs per km² of land
+/// (`ride_zones`), weighted as the access lists weigh the sites (`set_access`): by people at the home
+/// end, by jobs at a commute's work end, by attraction (people plus twice the jobs) at an outing's
+/// activity end.
+#[derive(Clone, Copy, Default, Debug)]
+struct Streets {
+    home: (f32, f32),
+    work: (f32, f32),
+    visit: (f32, f32),
 }
 /// T-2216: a pack's own island (`local_land`) as a number no other place's island or any world
 /// landmass has.
@@ -967,11 +1063,13 @@ struct Market {
     countries: Vec<String>,
     /// T-1204: the pair rules of the open places (every pair of places was 300 MB a worker)
     rules: Rules,
-    /// `market_params()`, for the pair rules worked out when asked
-    mp: Params,
     /// T-279: the routed drives between places
     drives: Rc<Drives>,
+    /// T-4632, T-4634: the factors by country pair beyond the rule's (`borders.rs`)
+    borders: Borders,
     near: HashMap<(u32, u32), f64>,
+    /// the near totals `Market::scale_near` moved, as the rows had them (the rule's)
+    near_was: HashMap<(u32, u32), f64>,
     zones: Vec<Zone>,
     n_gid: usize,
     gid_place: Vec<u32>,
@@ -1127,6 +1225,11 @@ struct CPair {
     band: u8,
     /// T-2216: its zones on two lands (`Market::zone_rule`): no car, rail by `Params::bound_share`
     apart: bool,
+    /// T-4721: the walk's weight against the car, `exp(uw)` of the local layer's logit (`walk_odds`);
+    /// 0 where no walk is offered
+    walk_e: f32,
+    /// the walk is past `Params::tier_cost`: a `walk_tier` of its people never walk it
+    tiered: bool,
 }
 /// T-1175: everyday outings between two zones across a zone line: home zone, activity zone (global
 /// id), purpose (`everyday` kind), outings a day, and their share walking with no rail.
@@ -1138,11 +1241,13 @@ struct EPair {
     trips: f32,
     walk: f32,
 }
-/// T-1229: the everyday kinds that cross zone lines (errands, social, school, university, airport,
-/// medical), which `IntercityApi::selection` lists by kind.
-pub const E_CROSS: [usize; 6] = [0, 1, 2, 3, 4, 5];
-/// T-3500: the airport kind, whose outings across a zone line end at the airport's terminals.
-pub const E_AIRPORT: usize = 4;
+/// T-1229: the everyday kinds that cross zone lines (`Purpose::cross`), which
+/// `IntercityApi::selection` lists by kind.
+pub const E_CROSS: [usize; count_crossing(CROSSING)] = kinds_crossing(CROSSING);
+const CROSSING: &[Cross] = &[Cross::Homes, Cross::Site, Cross::Airport];
+/// T-3500: the kind crossing by the airport's own draw, whose outings across a zone line end at
+/// the airport's terminals.
+pub const E_AIRPORT: usize = kinds_crossing::<1>(&[Cross::Airport])[0];
 /// T-1175: an everyday pair some station serves: its index in `everyday`, the car's perceived
 /// minutes (the commutes' car to the activity zone), the walk's weight against it, as `exp(uw)` of
 /// the local layer's logit, from the pair's share walking with no rail.
@@ -1161,7 +1266,7 @@ fn commute_params() -> Params {
     Params::default()
 }
 /// The longer trips' choice (`IntercityApi::base` before any fare is set): the local layer's, with
-/// no rail propensity; the length of the trip damps it (`Params::mode_beta`, T-495). Their car
+/// no rail propensity; rail, the car and the plane split by `long_weight` (T-5573). Their car
 /// pays no ownership cost (T-528), so neither does a drive to their stations.
 fn market_params() -> Params {
     Params { asc_rail: 0., fare_min: 0., car_own_usd_trip: 0., car_own_usd_km: 0., ..Params::default() }
@@ -1178,7 +1283,9 @@ mod exports;
 mod mem;
 mod selection;
 mod corridor_file;
+mod borders;
 use corridor_file::*;
+use borders::*;
 use logsum::*;
 pub use costs::*;
 pub use build::*;
@@ -1187,8 +1294,9 @@ pub use api::*;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod t2652;
-#[cfg(test)]
 mod t2216;
 #[cfg(test)]
 mod t4199;
+#[cfg(test)]
+mod t4632;#[cfg(test)]
+mod t4720;

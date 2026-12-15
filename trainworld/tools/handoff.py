@@ -1,24 +1,42 @@
-"""The orchestrator's live state, read from where it already lives (T-3667). Read-only; run from the maps root:
-  venv\Scripts\python.exe trainworld/tools/handoff.py status
-Prints: master and origin, 8800's build, worktrees under .tw-trees (branch, commits ahead, dirty files, last change,
-a process holding it), agents on the board with start times, uncommitted trainworld paths in the main tree, open asks,
-unread agent reports (tools/reports.py), core claims, a running world run, the unpublished changelog count. notes/handoff.md keeps only the plan, her words
-and judgement; this prints the rest.
+"""The orchestrator's live state, read from where it already lives (T-3667). Run from the maps root:
+  venv\Scripts\python.exe trainworld/tools/handoff.py status [--wake]
+Prints: master and origin, 8800's build and whether it answers HTTP, worktrees under .tw-trees (branch, commits ahead,
+dirty files, last change, a process holding it), agents on the board with start times, agent runs (gemini_agent.py and
+claude_agent.py runners with their pids, audits from the process list), her unhandled board actions with their age
+(both modes; board/watch.py's rule), landing.lock and owed WASM rebuilds,
+uncommitted trainworld paths in the main tree, open asks, unread agent reports (tools/reports.py), core claims, a running
+world run, the unpublished changelog count. notes/handoff.md keeps only the plan, her words and judgement; this prints
+the rest. Both modes print each tree's health (T-5502): runs and agent hours on it (tools/run_history.py), trainworld files
+changed, commits behind master, and a RETRY LIMIT mark once tasks.py launch would need --diagnosis for it. Her stalled
+rebuild-queue asks are world data's (tools/stalled.py, run by the world-data orchestrator), so they are not listed here.
+--wake prints about 10 lines plus one per tree for a routine wakeup (T-5500): what changed since the last status, the board
+count, agent runs, landing, tree health, unread reports and asks. Both modes write only that snapshot (artifacts/trainworld/orchestrator/).
+A check that can't tell says unknown, never none or down: a sandboxed shell can't list processes or reach localhost.
 --root <dir> reads another copy of trainworld/ (for testing)."""
 import argparse
+import glob
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import date, datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import inbox  # noqa: E402
+import run_history  # noqa: E402
+import tasks  # noqa: E402
+import twpaths  # noqa: E402
 
 
 def run(cmd, cwd=None, timeout=8):
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return p.stdout.rstrip() if p.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -64,10 +82,122 @@ def since(ts):
 
 
 def process_lines():
-    """Lower-cased command lines of every process, one PowerShell call; empty when it is slow or fails."""
+    """Lower-cased "<pid> <command line>" of every process, one PowerShell call; None when it is slow or fails, so a
+    caller says unknown rather than none."""
     out = run(["powershell", "-NoProfile", "-Command",
                "Get-CimInstance Win32_Process | ForEach-Object { $_.ProcessId.ToString() + ' ' + $_.CommandLine }"], timeout=6)
-    return [l.lower().replace("\\", "/") for l in (out or "").split("\n") if l.strip()]
+    if not out:
+        return None
+    return [l.lower().replace("\\", "/") for l in out.split("\n") if l.strip()]
+
+
+def _gemini_agent():
+    import gemini_agent
+    return gemini_agent
+
+
+def pids_running(procs, needle):
+    """Pids whose command line holds needle (lower case). The venv's python.exe is a redirector, so one script shows as
+    two processes, the launcher and the interpreter, with the same command line."""
+    out = []
+    for p in procs or []:
+        pid, _, cmd = p.partition(" ")
+        if needle in cmd and "handoff.py" not in cmd and pid.isdigit():
+            out.append(int(pid))
+    return out
+
+
+def agent_runs(now_t):
+    """(kind, row) for each runner run whose state.json says running, oldest first; a row whose
+    runner died has state "dead?" (gemini_agent.run_rows)."""
+    ga = _gemini_agent()
+    art = twpaths.maps() / "artifacts" / "trainworld"
+    rows = []
+    for kind, sub in run_history.RUNNER_DIRS:
+        rows += [(kind, r) for r in ga.run_rows(art / kind / sub, now_t=now_t)[0] if r.get("status") == "running"]
+    return sorted(rows, key=lambda kr: kr[1]["t"])
+
+
+AUDITS = (
+    ("claude_audit.py", "Claude review"),
+    ("gemini_audit.py", "Gemini review"),
+    ("codex_audit.py", "Astra review"),
+)
+
+
+def worker_lines(rows, procs, now_t, cap=8):
+    """One line per agent run with its runner pid and launcher twin, then audit scripts (AUDITS), which keep no
+    state file, from the process list."""
+    out = []
+    for kind, r in rows[:cap]:
+        name = r.get("name") or "?"
+        twins = [p for p in pids_running(procs, f"{kind}_agent.py run {name.lower()} ") if p != r.get("pid")]
+        pid = f"pid {r.get('pid')}" + "".join(f"/{p}" for p in twins)
+        state = pid if r["state"] == "running" else f"{pid} gone, state.json still says running"
+        age = ago(now_t - r["t"]) if r["t"] else "?"
+        out.append(f"  {kind} {name} {r.get('task') or 'no task'} (tree {r.get('tree')}) {age}, {state}")
+    if len(rows) > cap:
+        lists = ", ".join(f"{k}_agent.py list" for k, _ in run_history.RUNNER_DIRS)
+        out.append(f"  {len(rows) - cap} more: {lists}")
+    if procs is None:
+        out.append("  audits: unknown (no process list; a sandboxed shell can't read it)")
+    else:
+        for script, _ in AUDITS:
+            groups = {}
+            for p in procs:
+                pid, _, cmd = p.partition(" ")
+                if script in cmd and pid.isdigit():   # launcher and interpreter differ only before the script
+                    groups.setdefault(cmd[cmd.index(script):], []).append(pid)
+            if groups:
+                out.append(f"  {script}: {len(groups)} running (pids {', '.join('/'.join(g) for g in groups.values())})")
+    return out or ["  none running"]
+
+
+def landing_line(work):
+    """landing.lock's holder and the owed WASM rebuild markers (data/work/wasm-rebuild/<pid>.json), with whether each owner
+    lives. The lock's full rules (45-minute staleness, waits) stay in checks/agent-tree.mjs; this only names who holds."""
+    alive = run_history._pid_alive
+    path = os.path.join(work, "landing.lock")
+    if not os.path.exists(path):
+        lock = "landing.lock free"
+    else:
+        j = jload(path)
+        if not isinstance(j, dict):
+            lock = "landing.lock being written or unreadable"
+        elif j.get("until"):
+            lock = f"merge window for {j.get('tree')} until {str(j['until'])[11:16]} UTC ({j.get('why', '')})"
+        elif j.get("pid") and alive(j["pid"]):
+            lock = f"landing.lock held by pid {j['pid']} since {j.get('since', '?')}"
+        else:
+            lock = (f"landing.lock left by pid {j.get('pid')} (gone) since {j.get('since', '?')}: "
+                    "agent-tree.mjs release clears it")
+    owed = []
+    for p in sorted(glob.glob(os.path.join(work, "wasm-rebuild", "*.json"))):
+        stem = os.path.splitext(os.path.basename(p))[0]
+        if stem.isdigit():
+            owed.append(f"pid {stem}" + ("" if alive(int(stem)) else " (gone)"))
+    return f"landing: {lock}; " + (f"WASM rebuild owed by {', '.join(owed)}" if owed else "no WASM rebuild owed")
+
+
+URL_8800 = "http://127.0.0.1:8800/"
+
+
+def http_8800(url=URL_8800, timeout=5.0):
+    """'up', 'down' or 'unknown': only a refused connection is down. Antigravity's sandbox blocks localhost, and that
+    must not read as down, or an orchestrator repairs a healthy server. Windows retries a refused localhost connect for
+    about 2 s before saying so, hence the timeout."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return f"up (HTTP {r.status})"
+    except urllib.error.HTTPError as e:
+        return f"up (HTTP {e.code})"
+    except urllib.error.URLError as e:
+        why = e.reason
+    except OSError as e:
+        why = e
+    if isinstance(why, ConnectionRefusedError):
+        return "down (connection refused)"
+    return f"unknown ({type(why).__name__}: {str(why)[:60]}; a sandboxed shell can't reach localhost)"
 
 
 def section_git(main, out):
@@ -93,29 +223,57 @@ def section_builds(board, head, out):
     out.append(f"8800 = {live} ({state}); board says master {b.get('master')}, live {b.get('live')}")
 
 
-def section_trees(main, board, out):
-    wl = git(main, "worktree", "list", "--porcelain") or ""
-    trees = []
-    cur = {}
-    for l in wl.split("\n") + [""]:
-        if not l.strip():
-            if cur.get("worktree"):
-                trees.append(cur)
-            cur = {}
-        else:
-            k, _, v = l.partition(" ")
-            cur[k] = v
-    trees = [t for t in trees if "/.tw-trees/" in t["worktree"].replace("\\", "/")]
-    if not trees:
+def _worktrees_mod():
+    ops_dir = os.path.join(HERE, "ops")
+    if ops_dir not in sys.path:
+        sys.path.insert(0, ops_dir)
+    import worktrees
+    return worktrees
+
+
+def tree_paths(main):
+    return [t["worktree"] for t in _worktrees_mod().parse_porcelain(git(main, "worktree", "list", "--porcelain") or "")
+            if "prunable" not in t and "/.tw-trees/" in t["worktree"].replace("\\", "/")]
+
+
+def tree_health(root, path, board, now=None, src=None):
+    """T-5502: one tree's cumulative cost, so a task on its third pass shows: runs and agent hours on the tree or its board
+    tasks (run_history), trainworld files changed against master, commits behind master."""
+    name = os.path.basename(path.rstrip("/\\"))
+    ids = [t.strip() for a in (board or {}).get("agents") or [] if (a.get("tree") or a.get("name") or "").lower() == name.lower()
+           for t in (a.get("task") or "").split(",") if t.strip()]
+    h = run_history.history(root, ids, name, now=now, src=src)
+    base = git(path, "merge-base", "master", "HEAD")
+    files = set((git(path, "diff", "--name-only", base, "--", "trainworld") or "").split("\n")) if base else set()
+    files |= set((git(path, "ls-files", "--others", "--exclude-standard", "--", "trainworld") or "").split("\n"))
+    files.discard("")
+    behind = git(path, "rev-list", "--count", "HEAD..master") or "?"
+    loud = " [RETRY LIMIT: launch needs --diagnosis]" if h["runs"] >= tasks.RETRY_RUNS else ""
+    return f"{name}: runs {h['runs']}, {h['hours']:.1f} h, {len(files) if base else '?'} files changed, {behind} behind{loud}"
+
+
+def section_health(root, main, board, out, now=None):
+    paths = tree_paths(main)
+    src = run_history.sources(root) if paths else None
+    out += [f"  {tree_health(root, p, board, now, src)}" for p in paths] or ["  no trees"]
+
+
+def section_trees(main, board, out, procs, *, now=None):
+    wt = _worktrees_mod()
+    entries = wt.parse_porcelain(git(main, "worktree", "list", "--porcelain") or "")
+    report = wt.scan(main, board=board, now=now, worktree_entries=entries)
+    trees = [t for t in entries if "prunable" not in t and "/.tw-trees/" in t["worktree"].replace("\\", "/")]
+    unreg_stale = [s for s in report["stale"] if not s["registered"]]
+    prunable = report["prunable"]
+    if not trees and not unreg_stale and not prunable:
         out.append("no worktrees under .tw-trees")
         return
-    agents_by_tree = {}
-    for a in (board or {}).get("agents") or []:
-        agents_by_tree.setdefault(a.get("tree"), []).append(a["name"])
-    procs = process_lines()
+    agents_by_tree = wt.board_agents_by_tree(board)
+    stale_by_name = {s["name"].lower(): s for s in report["stale"]}
+    now_t = time.time() if now is None else now
     for t in trees:
         path = t["worktree"]
-        name = os.path.basename(path)
+        name = os.path.basename(path.rstrip("/\\"))
         branch = t.get("branch", "(detached)").replace("refs/heads/", "")
         ahead = git(path, "rev-list", "--count", "master..HEAD") or "?"
         behind = git(path, "rev-list", "--count", "HEAD..master") or "?"
@@ -127,11 +285,21 @@ def section_trees(main, board, out):
                 newest = max(newest, os.path.getmtime(os.path.join(path, d[3:].split(" -> ")[-1].strip('"'))))
             except OSError:
                 pass
+        stale_info = stale_by_name.get(name.lower())
+        if stale_info and stale_info["last_touched"] > newest:
+            newest = stale_info["last_touched"]
         key = path.replace("\\", "/").lower()
-        held = sum(1 for p in procs if key in p and "handoff.py" not in p)
-        who = ",".join(agents_by_tree.get(name, [])) or "no agent on the board"
-        out.append(f"  {name} [{branch}] +{ahead}/-{behind} vs master, {len(dirty)} dirty, changed {ago(time.time() - newest) if newest else '?'} ago"
-                   f"{f', {held} process(es)' if held else ''}; {who}")
+        n = len(pids_running(procs, key))
+        held = ", processes unknown" if procs is None else (f", {n} process(es)" if n else "")
+        who = ",".join(agents_by_tree.get(name.lower(), [])) or "no agent on the board"
+        tag = " [STALE]" if stale_info else ""
+        out.append(f"  {name} [{branch}] +{ahead}/-{behind} vs master, {len(dirty)} dirty, changed {ago(now_t - newest) if newest else '?'} ago"
+                   f"{held}; {who}{tag}")
+    for s in unreg_stale:
+        out.append(f"  {s['name']} (not a git worktree), changed {ago(s['age_s'])} ago; no agent on the board [STALE]")
+    if prunable:
+        names = ", ".join(p["name"] for p in prunable)
+        out.append(f"  STALE prunable ghost git worktree entries ({len(prunable)}): {names} (`git worktree prune`)")
 
 
 def section_agents(board, out):
@@ -139,7 +307,8 @@ def section_agents(board, out):
     if not ags:
         out.append("  none")
     for a in ags:
-        out.append(f"  {a['name']} ({a.get('model', '?')}) {a.get('task', '')}: {a.get('what', '')}; started {since(a.get('started'))} ago")
+        label = a.get("task") or a.get("no_task") or "no task"
+        out.append(f"  {a['name']} ({a.get('model', '?')}) {label}; started {since(a.get('started'))} ago")
     runs = (board or {}).get("runs") or []
     if runs:
         out.append(f"  runs on the board: {json.dumps(runs, ensure_ascii=False)[:200]}")
@@ -190,6 +359,23 @@ def section_asks(root, out):
         except ValueError:
             age = "?"
         out.append(f"  {a.get('id')} ({age}, {a.get('by', '')}) {a.get('title') or a.get('text', '')[:70]}")
+
+
+def section_actions(root, out):
+    board_dir = os.path.join(os.path.dirname(HERE), "board")
+    if board_dir not in sys.path:
+        sys.path.insert(0, board_dir)
+    import actions
+    pending = actions.state(os.path.join(root, "notes", "board-inbox.jsonl"))[0]
+    if not pending:
+        out.append("unhandled board actions: none")
+        return
+    ctx = actions.owner_context(root)
+    out.append(f"unhandled board actions ({len(pending)}; `watch.py pending`, then `watch.py handled <ids> --by <you>`):")
+    for r in pending:
+        what = " ".join(f"{r.get('ask', '')} {r.get('text', '')}".split())[:70]
+        tag = " (world data)" if actions.owner(r, *ctx) == "world" else ""
+        out.append(f"  {r['id']} {r.get('type', '?')}{tag}, {since(r.get('at'))} old" + (f": {what}" if what else ""))
 
 
 def section_reports(root, out):
@@ -251,28 +437,159 @@ def section_changelog(root, out):
     out.append(f"  {len(items) - hidden} unpublished items ({hidden} hidden); `changelog.py list` shows them")
 
 
+def board_line(board):
+    ags = (board or {}).get("agents") or []
+    q = (board or {}).get("upnext") or []
+    return (f"board: {len(ags)} agents (target {tasks.TARGET_AGENTS})"
+            + (f"; up next {', '.join(q[:4])}" + (f" +{len(q) - 4}" if len(q) > 4 else "") if q else "; up next empty"))
+
+
+def snapshot_path(main_tree):
+    return os.path.join(main_tree, "artifacts", "trainworld", "orchestrator", "handoff-wake.json")
+
+
+def changes_line(prev, cur):
+    """What moved between the last status's snapshot and this one: master, agent runs ended or begun, new unread
+    reports, the landing line."""
+    if not prev:
+        return "changes: no earlier status to compare with"
+    bits = []
+    if prev.get("head") != cur["head"]:
+        bits.append(f"master {prev.get('head')} -> {cur['head']}")
+    before, now_runs = set(prev.get("runs") or []), set(cur["runs"])
+    if before - now_runs:
+        bits.append("runs ended: " + ", ".join(sorted(before - now_runs)))
+    if now_runs - before:
+        bits.append("runs begun: " + ", ".join(sorted(now_runs - before)))
+    fresh = len(set(cur["unread"]) - set(prev.get("unread") or []))
+    if fresh:
+        bits.append(f"{fresh} new unread report(s)")
+    if prev.get("landing") != cur["landing"]:
+        bits.append("landing changed")
+    return f"changes since the status {ago(cur['at'] - prev.get('at', cur['at']))} ago: " + ("; ".join(bits) or "none")
+
+
+def save_snapshot(path, snap):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(snap, f)
+    except OSError:
+        pass   # a sandboxed shell may not write there; the next status then compares with an older snapshot
+
+
+WATCH_STALE_S = 20 * 60
+
+
+def section_watch(root, out, now=None, stale_only=False):
+    """Standing watch freshness from notes/watch-state.json (serve.py runs board/watch.py tick every minute)."""
+    st = jload(os.path.join(root, "notes", "watch-state.json"))
+    at = st.get("at") if isinstance(st, dict) else None
+    if isinstance(at, (int, float)):
+        age = max(0.0, (time.time() if now is None else now) - at)
+        mins = int(age // 60)
+        if age <= WATCH_STALE_S:
+            if not stale_only:
+                out.append(f"watch: last look {mins} min ago")
+            return
+        out.append(f"watch: no look for {mins} min; serve.py runs it, restart 8800 with tools/ops/restart_serve.py")
+        return
+    out.append("watch: no look yet (no watch-state.json); serve.py runs it, restart 8800 with tools/ops/restart_serve.py")
+
+
+def section_backup(out, dest=None, now=None, wake=False):
+    """Nightly world-data backup status from status.json (tools/ops/nightly_backup.py)."""
+    try:
+        ops = os.path.join(HERE, "ops")
+        if ops not in sys.path:
+            sys.path.insert(0, ops)
+        import nightly_backup
+        line = nightly_backup.status_line(dest, wake=wake, now=now)
+        if line:
+            out.append(line)
+    except Exception:  # noqa: BLE001 (sandboxed shell or unreadable status must never crash handoff.py status)
+        out.append("backup: status unreadable")
+
+
+def _record_inbox(live_root):
+    try:
+        return inbox.record(live_root)
+    except Exception:  # noqa: BLE001 (bad UTF-8 or sandboxed shell must never crash handoff.py status)
+        return []
+
+
+def _register_session(live_root):
+    try:
+        sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+        if sid and "main" in inbox.session_roles(live_root):
+            import reports
+            reports.Box(live_root).register(sid)
+    except Exception:  # noqa: BLE001 (sandboxed shell must never crash handoff.py status)
+        pass
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", default=os.path.dirname(HERE))
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("status")
+    sub.add_parser("status").add_argument("--wake", action="store_true", help="about 10 lines for a routine wakeup")
     a = ap.parse_args()
-    root = a.root
-    main_tree = os.path.dirname(root)
-    wl = git(main_tree, "worktree", "list", "--porcelain") or ""
-    first = next((l[9:] for l in wl.split("\n") if l.startswith("worktree ")), main_tree)
-    main_tree = first
-    live_root = os.path.join(main_tree, "trainworld")
+    main_tree, live_root = str(twpaths.maps()), str(twpaths.main())
+    unsent_inbox = _record_inbox(live_root)
+    _register_session(live_root)
+    try:
+        import rebuildq
+        rebuildq.sweep_dead()
+    except Exception:  # noqa: BLE001 (sandboxed status must never fail on queue state)
+        pass
     board = jload(os.path.join(live_root, "notes", "board-live.json"))
+    if board:
+        board["upnext"] = tasks.chain_first(board.get("upnext") or [], tasks.open_heads(tasks.Root(live_root)))
     t0 = time.time()
     out = [f"handoff status {datetime.now().strftime('%Y-%m-%d %H:%M')} local (orchestrator on the board: {(board or {}).get('orchestrator', '?')})"]
     head = section_git(main_tree, out)
     section_builds(board, head, out)
+    out.append(f"8800 http: {http_8800()}")
+    section_watch(live_root, out, now=t0, stale_only=a.wake)
+    section_backup(out, now=t0, wake=a.wake)
+    procs = process_lines()
+    rows = agent_runs(t0)
+    landing = landing_line(os.path.join(live_root, "data", "work"))
+    import reports
+    unread = [r.get("id") for r in reports.Box(live_root).unread()]
+    snap = {"at": t0, "head": head, "landing": landing, "unread": unread,
+            "runs": sorted(f"{k} {r.get('name')}" for k, r in rows if r["state"] == "running")}
+    prev = jload(snapshot_path(main_tree))
+    save_snapshot(snapshot_path(main_tree), snap)
+    if a.wake:
+        out.insert(1, changes_line(prev, snap))
+        if unsent_inbox:
+            out.append("unsent messages:")
+            out += [f"  {ln}" for ln in unsent_inbox]
+        section_actions(live_root, out)
+        out.append(board_line(board))
+        out.append("agent runs:")
+        out += worker_lines(rows, procs, t0, cap=6)
+        out.append(landing)
+        out.append("tree health (runs, agent hours, files changed, commits behind):")
+        section_health(live_root, main_tree, board, out)
+        out.append(f"{len(unread)} unread report(s) (reports.py list); {len(jload(os.path.join(live_root, 'notes', 'asks.json')) or [])} open ask(s)")
+        print("\n".join(out))
+        return
+    out.append(changes_line(prev, snap))
+    if unsent_inbox:
+        out.append("unsent messages:")
+        out += [f"  {ln}" for ln in unsent_inbox]
+    section_actions(live_root, out)
     out.append("trees (.tw-trees):")
-    section_trees(main_tree, board, out)
+    section_trees(main_tree, board, out, procs)
+    out.append("tree health (runs, agent hours, files changed, commits behind):")
+    section_health(live_root, main_tree, board, out)
     out.append("agents on the board:")
     section_agents(board, out)
+    out.append("agent runs (gemini_agent.py / claude_agent.py list; audits from the process list):")
+    out += worker_lines(rows, procs, t0)
+    out.append(landing)
     out.append("uncommitted in the main tree (trainworld, serve.py):")
     section_uncommitted(main_tree, out)
     out.append("open asks:")
@@ -289,4 +606,5 @@ def main():
     print("\n".join(out))
 
 
-main()
+if __name__ == "__main__":
+    main()

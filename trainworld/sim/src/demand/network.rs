@@ -2,15 +2,17 @@
 //! per hop, headway per period, seats and crush load per train. Plus a hand-made New York-ish
 //! network for the synthetic city (25 lines, ~400 stations, radial, crosstown and orbital).
 
-/// Morning peak, midday, evening peak, evening, night: the periods of `track::params::PERIOD_HOURS`,
+/// Morning peak, midday, evening peak, evening, night: the periods of `shared::PERIOD_HOURS`,
 /// the one definition schedules and demand share.
-pub const PERIODS: usize = crate::track::params::PERIOD_HOURS.len();
+pub const PERIODS: usize = crate::shared::PERIOD_HOURS.len();
 
-/// A bus line's cars in the network: a third of a train car, so 80 riders at crush as before and
-/// 53 at the rated load, crowding counted as on a train (T-2919; the snapshot's `BUS_DEMAND_CARS`,
-/// app/src/workers/clock.worker.ts).
-pub const BUS_CARS: f32 = 1.0 / 3.0;
-/// Where riders start to mind a crowded bus, as a share of its rated load (T-2922; 45 aboard). A
+/// A Standard bus's cars in the network: its crush (`shared::BUS_CRUSH`) as a share of a train car's, so its
+/// crowding counts as on a train (T-2919, T-5950; the app's `BUSES`).
+pub const BUS_CARS: f32 = crate::shared::BUS_CRUSH as f32 / super::api::CRUSH_PER_CAR;
+/// T-5565: a bus's cars by its size (`track::bus::BusSize` code): Standard `BUS_CARS`, Articulated half a car (the
+/// app's `BUSES`).
+pub const BUS_SIZE_CARS: [f32; 2] = [BUS_CARS, 0.5];
+/// Where riders start to mind a crowded bus, as a share of its rated load (T-2922; 39.7 aboard a Standard bus). A
 /// train's is `Params::crowd_start`, 0.7. A bus's is higher so that making it a third of a car
 /// (T-2919) moves its riders little (weekday bus riders -8.9%, not -14%): players tuned their bus
 /// lines to the old bus, minded from 56 and full at 80. The penalty then rises over the same share
@@ -70,6 +72,14 @@ pub struct Network {
     /// numbers them), the share of the riders arriving there whose wait for the next train is within
     /// their tolerance (`track::span`). Empty: 1 everywhere.
     pub span: Vec<f32>,
+    /// T-4514: per period and route node (as `span`), the factor on the evenly spaced wait of the shared stretch the
+    /// route node leaves on (`track::span::gaps`: the real gaps between its lines' departures), 1 or more. Empty: 1
+    /// everywhere.
+    pub gap_f: Vec<f32>,
+    /// T-3978: per route node (as `kernel::build_graph` numbers them), its island platform id (0 where the platform
+    /// has tracks on one edge only); a change between two route nodes with the same non-zero id counts 1 fixed minute
+    /// instead of 2 (decision 23). Empty: none.
+    pub rn_island: Vec<u32>,
     /// Each station's upgrades, `track::upgrades` bits (T-1281): park and ride cuts a ride's fixed
     /// cost (`access_options`), a waiting room the perceived wait (`build_graph`). Empty: none.
     pub st_ups: Vec<u8>,
@@ -121,6 +131,13 @@ impl Network {
     pub fn rated(&self, l: usize) -> f32 {
         self.line_rated.get(l).copied().unwrap_or(self.line_crush[l])
     }
+    /// Line `l`'s vehicles an hour in `period` by its timetable, the one figure its room is counted
+    /// from. A bus's wait floor (`BUS_MIN_WAIT_MIN`, T-4224) is a rider's wait only and never sets
+    /// room: adding buses still adds room.
+    #[inline]
+    pub fn line_tph(&self, l: usize, period: usize) -> f32 {
+        60.0 / self.line_headway_min[l][period]
+    }
     /// Whether station `s` is a bus stop only (T-1464).
     #[inline]
     pub fn bus_only(&self, s: usize) -> bool {
@@ -136,7 +153,7 @@ impl Network {
     /// `CONNECTION_MIN` where either is a bus stop only or a BRT station, else none.
     #[inline]
     pub fn connection_min(&self, a: usize, b: usize) -> f32 {
-        let bus = |s: usize| self.bus_only(s) || self.ups(s) & crate::track::upgrades::BRT_STATION != 0;
+        let bus = |s: usize| self.bus_only(s) || self.ups(s) & crate::shared::BRT_STATION != 0;
         if bus(a) || bus(b) { CONNECTION_MIN } else { 0.0 }
     }
     /// Whether station `s` is served by tram lines only (T-2926).
@@ -149,12 +166,12 @@ impl Network {
     pub fn back_stop(&self, k: usize) -> u32 {
         self.back_stops.get(k).copied().unwrap_or(self.line_stops[k])
     }
-    /// Whether line `l` is a bus line (T-1577): the snapshot gives a bus the cars of `BUS_CARS`, so its
-    /// crush load is a bus's, whatever its stops are (a short bus between two train stations has no
-    /// bus-only stop), or it has a bus-only stop.
+    /// Whether line `l` is a bus line (T-1577): its vehicle holds less than a tram section, the smallest rail vehicle
+    /// (every bus size does, T-5565: a Standard bus `BUS_CARS`, an Articulated one half a car), whatever its stops are (a
+    /// short bus between two train stations has no bus-only stop), or it has a bus-only stop.
     #[inline]
     pub fn bus_line(&self, l: usize) -> bool {
-        self.line_crush.get(l).is_some_and(|&c| c == BUS_CARS * super::api::CRUSH_PER_CAR)
+        self.line_crush.get(l).is_some_and(|&c| c > 0.0 && c < TRAM_CARS * super::api::CRUSH_PER_CAR)
             || self.line_stops[self.line_off[l] as usize..self.line_off[l + 1] as usize].iter().any(|&st| self.bus_only(st as usize))
     }
     /// T-3888: whether line `l`'s trips can pay the stairs: a train or a tram, not a bus or a ferry
@@ -177,7 +194,7 @@ impl Network {
 }
 
 /// `Network::span`'s marks (T-3332, T-4013), written by the clock worker's `track::span::line_span`.
-pub use crate::track::span::{span_clamped, stop_span};
+pub use crate::shared::{span_clamped, stop_span};
 
 
 #[derive(Clone, Copy)]
@@ -283,6 +300,8 @@ pub fn synth_network() -> Network {
         stop_y: vec![],
         line_wrap: vec![],
         span: vec![],
+        gap_f: vec![],
+        rn_island: vec![],
         st_ups: vec![],
         st_passage: vec![],
         st_apart: vec![],
@@ -463,3 +482,4 @@ pub fn route_nodes(st_xy: &[f32], line_n: &[u32], stops: &[u32]) -> (Vec<usize>,
     }
     (rn_st, rn_line, hop_km)
 }
+

@@ -14,6 +14,7 @@ agy and anything it starts run in a Windows job object that is killed when the s
 Stdlib only.
 """
 import json
+import re
 import os
 import queue
 import shutil
@@ -25,6 +26,10 @@ from pathlib import Path
 
 AGENTS_DIR = Path.home() / ".gemini" / "config" / "agents"
 SAFE = r"[^;&|<>$`(){}\r\n]"   # one argument: no chaining, pipes, redirection, subexpressions or escapes
+# T-4261: ARG is SAFE plus quoted strings, inside which PowerShell treats | ( ) { } ; & < > as plain text: a git grep
+# pattern "a|b" or "foo(" or a play.mjs call 'act.camera([1,2], 3)'. Quotes are read the way PowerShell reads them: a
+# bare " or ' cannot start inside an unquoted run, a "..." holds no $ or backtick (they expand), a '...' holds anything.
+ARG = r"(?:[^;&|<>$`(){}\r\n\"']|\"[^\"$`\r\n]*\"|'[^'\r\n]*')"
 SEP = r"[/\\]"
 
 
@@ -33,22 +38,45 @@ def read_rules():
     \"grep_search\" is deprecated and has no effect"), so an agent searches through the shell: git grep and
     Get-ChildItem. It reads files with its file tool, which keeps to the workspace and the read_file rules; Get-Content
     and Select-String would not."""
-    return [r"command(regex:git (status|diff|log|show|blame|ls-files|grep)( %s*)?)" % SAFE,
+    return [r"command(regex:git (status|diff|log|show|blame|ls-files|grep)( %s*)?)" % ARG,
             r"command(regex:(Get-ChildItem|ls|dir)( %s*)?)" % SAFE]
 
 
-def backstop_rules():
-    """Deny rules for what no Gemini run may do. A deny beats any allow, also the global grants in
-    ~/.gemini/config/config.json (two aws commands among them), and fails only that call rather than the whole turn."""
-    return [
-        r"command(regex:git( .*)? (commit|push|pull|fetch|merge|rebase|reset|stash|checkout|switch|restore|clean"
-        r"|worktree|cherry-pick|revert|am|apply|gc|prune|update-ref|config|remote|submodule|filter-branch)( .*)?)",
-        r"command(regex:.*\b(aws|taskkill|tskill|Stop-Process|wmic)\b.*)",
-        r"command(regex:.*(8800|agent-tree|smoke|tools%s(ops|aws)%s).*)" % (SEP, SEP),
-        # git diff --output writes a file anywhere; --no-index reads one anywhere; git grep -O starts a program
-        r"command(regex:.*( --output| --no-index| -O| --open-files-in-pager| --ext-diff).*)",
-        "mcp(*)",
+# T-4404: options of the allowed git reads that run a program, write a file, read outside the tree or change config for the
+# call. Long options are refused with every unique abbreviation git accepts (--ext, --open, --outp...), and with quotes
+# anywhere inside, since PowerShell joins --out"put" into --output. A quote-heavy false positive (a pickaxe -SOLD, a
+# search text holding " --output") is refused too: the agent rewords the call.
+Q = "[\"']*"
+
+
+def git_option_denies(long_options, output_exception=None):
+    """agy deny regexes for git options (fed `(flag, min_abbrev_len)` pairs from worker_allowlist.GIT_DENY_LONG)."""
+    rules = []
+    for name, minlen in long_options:
+        body = name[2:]
+        # every prefix from minlen letters up, each as "-" "-" then letters with optional quotes between
+        alts = []
+        for n in range(minlen - 1, len(body) + 1):
+            alts.append(Q.join(re.escape(c) for c in body[:n]))
+        prefix = other_than(output_exception) if output_exception and name == "--output" else ".*"
+        rules.append(r"command(regex:%s %s-%s-%s(%s)%s(=.*| .*)?)" % (prefix, Q, Q, Q, "|".join(alts), Q))
+    rules += [
+        # short -O (grep: pager program; diff: orderfile) as a word or inside a cluster such as -nO or -inOless
+        r"command(regex:.* %s-([A-Za-z0-9]*O|%sO).*)" % (Q, "[\"']+"),
+        # an option before the subcommand: -c name=value, -C dir, -p, --exec-path and the rest. The allow rule needs the
+        # subcommand straight after "git" already; this keeps that true if the allow rule is loosened.
+        r"command(regex:git +%s-.*)" % Q,
     ]
+    return rules
+
+
+def other_than(word):
+    """A regex for the rest of a command when it does not start with the word. Spelled letter by letter: agy's engine may
+    have no lookahead."""
+    rest = r"[^ ].*"
+    for c in reversed(word):
+        rest = "([^%s].*|%s%s)?" % (re.escape(c), re.escape(c), rest)
+    return rest.replace(r"\ ", " ")
 
 
 def find_agy():
@@ -69,8 +97,9 @@ def find_agy():
 def ensure_agent(name, description, tools, body):
     """Write the custom agent ~/.gemini/config/agents/<name>.md (selected with --agent). Its tools list is the only
     set of tools the agent gets; a name agy doesn't know can hang the run (agy docs), so use names from the init event."""
-    text = "---\nname: %s\ndescription: %s\ntools:\n%s\nmainAgent: true\nsubagent: false\n---\n\n%s\n" % (
-        name, description, "\n".join("  - " + t for t in tools), body.strip())
+    tools_yaml = ("tools:\n" + "\n".join("  - " + t for t in tools)) if tools else "tools: []"
+    text = "---\nname: %s\ndescription: %s\n%s\nmainAgent: true\nsubagent: false\n---\n\n%s\n" % (
+        name, description, tools_yaml, body.strip())
     path = AGENTS_DIR / (name + ".md")
     try:
         if path.read_text(encoding="utf-8") == text:
@@ -137,7 +166,7 @@ class Session:
     """One agy process: turn(text) sends a user message and returns that turn's result event (a dict) or None."""
 
     def __init__(self, cwd, log_path, model=None, agent=None, settings=None, effort=None, conversation=None,
-                 mode=None, cli_log=None, env=None):
+                 mode=None, cli_log=None, env=None, on_conversation=None):
         self.cmd = [find_agy(), "--input-format", "stream-json", "--output-format", "stream-json"]
         for flag, val in (("--model", model), ("--agent", agent), ("--settings", settings), ("--effort", effort),
                           ("--conversation", conversation), ("--mode", mode), ("--log-file", cli_log)):
@@ -148,10 +177,17 @@ class Session:
         self.lines = queue.Queue()
         self.proc = self.job = None
         self.conversation = conversation
+        self.on_conversation = on_conversation
         self.steps = []          # every finished tool call: {name, args, state, error}
         self.turns = 0
+        self._active = set()     # tool step_indexes seen ACTIVE and not yet DONE/ERROR
         self.partial = ""        # the current turn's reply so far, for a run cut off by its timeout
-        self.ended = None        # why the session stopped answering: "exited", "timeout"
+        self.ended = None        # why the session stopped answering: "exited", "timeout", "stopped"
+        self.stop_check = None   # a callable; when it returns something true mid-turn, the turn ends as "stopped"
+
+    @property
+    def busy(self):
+        return bool(self._active)
 
     def note(self, text):
         self.log.write("## %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
@@ -184,6 +220,9 @@ class Session:
         """Send one user message; return its result event, or None if agy exited or the deadline passed first."""
         if self.ended:
             return None
+        if self.stop_check and self.stop_check():
+            self.ended = "stopped"
+            return None
         self.note("user message (%d chars)" % len(text))
         self.partial = ""
         try:
@@ -193,8 +232,11 @@ class Session:
             self.ended = "exited"
             return None
         while True:
+            if self.stop_check and self.stop_check():
+                self.ended = "stopped"
+                return None
             try:
-                line = self.lines.get(timeout=max(0.1, min(30, deadline - time.time())))
+                line = self.lines.get(timeout=max(0.1, min(5 if self.stop_check else 30, deadline - time.time())))
             except queue.Empty:
                 if time.time() >= deadline:
                     self.ended = "timeout"
@@ -211,17 +253,29 @@ class Session:
                 continue
             kind = ev.get("event")
             if kind == "init":
-                self.conversation = ev.get("conversation_id") or self.conversation
+                self._set_conversation(ev.get("conversation_id"))
             elif kind == "step_update":
                 s = ev.get("step_update") or {}
                 if s.get("step_type") == "agent_response":
                     self.partial += s.get("text_delta") or ""
+                if s.get("step_type") == "tool" and (idx := s.get("step_index")) is not None:
+                    if s.get("state") == "ACTIVE":
+                        self._active.add(idx)
+                    elif s.get("state") in ("DONE", "ERROR"):
+                        self._active.discard(idx)
                 self._step(s)
             elif kind == "result":
+                self._active.clear()
                 self.turns += 1
                 res = ev.get("result") or {}
-                self.conversation = res.get("conversation_id") or self.conversation
+                self._set_conversation(res.get("conversation_id"))
                 return res
+
+    def _set_conversation(self, cid):
+        if cid and cid != self.conversation:
+            self.conversation = cid
+            if self.on_conversation:
+                self.on_conversation(cid)
 
     def _step(self, s):
         if s.get("step_type") != "tool" or s.get("state") not in ("DONE", "ERROR"):
@@ -239,6 +293,8 @@ class Session:
 
     def close(self, grace=20):
         """End the session: close stdin, give agy a moment to save the conversation, then end everything it started."""
+        if self.log.closed:
+            return
         if self.proc:
             try:
                 self.proc.stdin.close()
@@ -261,12 +317,19 @@ CARRY_ON = ("Your turn ended before your closing line. If the system refused a t
 WRAP_UP = "Stop working now and give your final reply as the instructions say, with what you have."
 
 
-def work(session, prompt, marker, deadline, max_nudges=12):
+def work(session, prompt, marker, deadline, max_nudges=12, after=None):
     """Send prompt and keep the agent going until a reply contains marker. Returns (last result or None, nudges)."""
     res = session.turn(prompt, deadline)
     nudges = 0
-    while res is not None and marker not in (res.get("response") or ""):
-        if nudges >= max_nudges:
+    while res is not None:
+        reported = marker in (res.get("response") or "")
+        msg = after(reported) if after else None
+        if msg is not None:
+            if reported:
+                nudges = 0
+            res = session.turn(msg, deadline)
+            continue
+        if reported or nudges >= max_nudges:
             break
         nudges += 1
         res = session.turn(WRAP_UP if nudges == max_nudges else CARRY_ON, deadline)

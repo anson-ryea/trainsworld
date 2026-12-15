@@ -13,25 +13,43 @@ import { deleteRun, noteDelete } from "./deleteHint";
 import { ask, selection } from "./ui";
 import { edit, linesByNum, say, stationsByNum } from "./world";
 import { clickWorld } from "../map/clickMap";
-import { planStopsOf } from "./types";
+import type { WorldView } from "./types";
 import { edgeOf } from "./worldDiff";
+import { leaveAtConfirm } from "./blueprintPick";
 
 /** `bus`: a bus line by its number, route and line together; `building` a station building by its id (T-2218). */
 export type Removable = { kind: "track"; edge: number } | { kind: "station"; node: number } | { kind: "flyover"; node: number } | { kind: "bus"; line: number } | { kind: "building"; id: number };
 
-/** T-1161: the track a piece's removal keeps at its a and b ends, m. Past a station the removal
- * would leave at a bare end, half its platform and 4 m stay, so the station keeps its place; the
- * rule of the track model's `station_trim_ops` (sim/src/track/wasm/links.rs). */
-export function stationTrim(edge: number): [number, number] {
-  const w = clickWorld();
-  const e = w && edgeOf(w, edge);
-  if (!w || !e || e.crossover || e.a === e.b) return [0, 0];
-  const keep = (id: number) => {
-    const n = w.nodes.get(id);
-    return n && n.platform > 0 && n.ports === 2 ? n.platform / 2 + 4 : 0;
-  };
-  const [ka, kb] = [keep(e.a), keep(e.b)];
-  return ka + kb + 7 > e.lengthM ? [0, 0] : [ka, kb];
+/** The stations inside each piece (anchors), by piece. */
+let anchored: { w: WorldView | null; on: Map<number, number[]> } = { w: null, on: new Map() };
+export function anchorsOn(w: WorldView): Map<number, number[]> {
+  if (anchored.w !== w) {
+    const on = new Map<number, number[]>();
+    for (const n of w.nodes.values()) if (n.anchor !== undefined && n.platform > 0 && !n.bus && !n.port) on.set(n.anchor, [...(on.get(n.anchor) ?? []), n.id]);
+    anchored = { w, on };
+  }
+  return anchored.on;
+}
+
+/** Whether a station stands at an end of any of `edges` or inside one: only a removal of those can keep some track, as
+ * the track model plans it (`removal_spans`); every other piece goes whole. */
+export function nearStation(w: WorldView, edges: number[]): boolean {
+  const on = anchorsOn(w);
+  const st = (id: number) => (w.nodes.get(id)?.platform ?? 0) > 0;
+  return edges.some((id) => {
+    const e = edgeOf(w, id);
+    return !!e && (st(e.a) || st(e.b) || on.has(id));
+  });
+}
+
+/** T-5446: the track removing piece `edge` takes, m, as the track model plans it (`removal_spans`, the delete tool's
+ * hover too): one rule for a station at a joint, at a dead end or inside the piece; undefined where it refuses. */
+async function plannedGoneM(edge: number): Promise<number | undefined> {
+  const d = await queryClock({ what: "removalSpans", edges: [edge], parts: [], stations: [], one: true });
+  if (!d || !(d[0] >= 0)) return undefined;
+  let m = 0;
+  for (let k = 0; k + 2 < d.length; k += 3) m += d[k + 2] - d[k + 1];
+  return m;
 }
 
 /** T-2797: the station whose short end piece this is, or null: a piece from a station to a bare end
@@ -39,7 +57,7 @@ export function stationTrim(edge: number): [number, number] {
 export function stationStub(edge: number): number | null {
   const w = clickWorld();
   const e = w && edgeOf(w, edge);
-  if (!w || !e || e.crossover || e.a === e.b) return null;
+  if (!w || !e || e.a === e.b) return null;
   const bare = (id: number) => {
     const n = w.nodes.get(id);
     return n?.ports === 1 && !(n.platform > 0);
@@ -60,6 +78,12 @@ export function isBigDelete(lengthM: number): boolean {
   return lengthM > Math.max(BIG_DELETE_FLOOR_M, Math.min(BIG_DELETE_M, total * BIG_DELETE_SHARE));
 }
 
+/** T-4085, T-5430: whether track `slot` of piece `e` (any slot: the piece) is constructed: a track added to constructed
+ * track stays blueprint until Construct (`plannedSlots`). */
+export function trackBuilt(e: { built: boolean; plannedSlots?: number[] }, slot?: number): boolean {
+  return e.built && !(slot !== undefined && e.plannedSlots?.includes(slot));
+}
+
 /** The question for a delete: a big one says how much goes. */
 export function removeQuestion(what: string, built: boolean, big: boolean): { text: string; yes: string; no: string } {
   if (!big) return { text: t("remove.question", { what, built }), yes: t("remove.yes"), no: t("remove.no") };
@@ -67,16 +91,15 @@ export function removeQuestion(what: string, built: boolean, big: boolean): { te
 }
 
 /** What would go, in words ("1.2 km of track", "W 42nd St station", "the flyover"), and whether
- * it is constructed; null if it is not there any more. */
-export function describeRemovable(r: Removable): { what: string; built: boolean } | null {
+ * it is constructed; null if it is not there any more. `goneM`: the track's length that goes, as the track model plans
+ * the removal (T-4870), else the whole piece; `slot`, the one track of it that goes. */
+export function describeRemovable(r: Removable, goneM?: number, slot?: number): { what: string; built: boolean } | null {
   const w = clickWorld();
   if (!w) return null;
   if (r.kind === "track") {
     const e = edgeOf(w, r.edge);
-    // a crossover goes as a whole, both diagonals (T-338)
-    if (e?.crossover) return { what: t("remove.crossover", { built: e.built }), built: e.built };
-    const [ka, kb] = stationTrim(r.edge);
-    return e ? { what: t("remove.track", { length: distance(e.lengthM - ka - kb), built: e.built }), built: e.built } : null;
+    const built = !!e && trackBuilt(e, slot);
+    return e ? { what: t("remove.track", { length: distance(goneM ?? e.lengthM), built }), built } : null;
   }
   if (r.kind === "bus") {
     const l = linesByNum(w).get(r.line), b = l ? w.lineStats[l.id]?.bus : undefined;
@@ -96,25 +119,50 @@ export function describeRemovable(r: Removable): { what: string; built: boolean 
   return n?.flying ? { what: t("remove.flyover", { built }), built } : null;
 }
 
+export type LineEffects = { ok: true; lines: { line: number; text: string }[] } | { ok: false; lines: [] };
+
+/** Ask before removing when built, big, any line is affected, or the line check could not answer (fail closed). */
+export async function confirmRemove(what: string, built: boolean, big: boolean, checked: LineEffects, go: () => Promise<void>) {
+  if (!built && !big && checked.ok && !checked.lines.length) return go();
+  const lines = checked.ok ? checked.lines : [{ line: -1, text: t("remove.checkFailed") }];
+  ask.value = { ...removeQuestion(what, built, big), run: () => void go(), lines };
+}
+
 /** What removing these does to lines (T-859), from the track model's trial of it: a row per line
- * that loses a stop or stops running. */
-export async function lineEffects(edges: number[], stations: number[]): Promise<{ line: number; text: string }[]> {
-  const d = await queryClock({ what: "removal", edges, stations });
+ * that loses a stop, stops running, loses a waypoint, or reroutes off the removed track;
+ * with `slots`, `at` is the station the tracks go through (T-5430). */
+export async function lineEffects(edges: number[], stations: number[], parts?: number[], slots?: number[], at?: number, take?: boolean): Promise<LineEffects> {
+  let d: Float64Array | null;
+  try {
+    d = await queryClock(take ? { what: "removal", edges, stations, slots, take: true } : { what: "removal", edges, stations, parts, slots, at });
+  } catch {
+    return { ok: false, lines: [] };
+  }
   const w = clickWorld();
-  if (!d || !w) return [];
-  const gone = new Set(stations);
+  if (!d || !w) return { ok: false, lines: [] };
+  if (d[0] === 1) return { ok: true, lines: [] };
+  if (d[0] !== 0) return { ok: false, lines: [] };
   const byNum = stationsByNum(w), lineOf = linesByNum(w);
   const out: { line: number; text: string }[] = [];
-  for (let k = 0; k + 2 < d.length; k += 3) {
+  for (let k = 1; k + 5 <= d.length; k += 5 + (d[k + 4] | 0)) {
     const l = lineOf.get(d[k]);
     if (!l) continue;
-    const lost = [...new Set(planStopsOf(l).map(Number).filter((s) => gone.has(s)))].map((s) => byNum.get(s)?.name ?? t("remove.someStation"));
-    const loses = !!d[k + 1] && lost.length > 0, breaks = !!d[k + 2];
-    if (!loses && !breaks) continue;
-    const effect = loses && breaks ? "both" : loses ? "lose" : "stop";
-    out.push({ line: l.num, text: t("remove.lineEffect", { effect, line: l.name, count: lost.length, stations: tList(lost) }) });
+    const n = d[k + 4] | 0;
+    const lost = [...new Set(d.subarray(k + 5, k + 5 + n))].map((s) => byNum.get(s)?.name ?? t("remove.someStation"));
+    const loses = !!d[k + 1], breaks = d[k + 2] === 1, reroutes = d[k + 2] === 2, lostVias = d[k + 3] | 0;
+    if (!loses && !breaks && !reroutes && !lostVias) continue;
+    if (loses || breaks) {
+      // Fall back when Rust emitted no stop IDs so the row is never dropped.
+      const names = lost.length ? lost : [stations.length === 1 ? byNum.get(stations[0])?.name ?? t("remove.someStation") : t("remove.someStation")];
+      const effect = loses && breaks ? "both" : loses ? "lose" : "stop";
+      out.push({ line: l.num, text: t("remove.lineEffect", { effect, line: l.name, count: names.length, stations: tList(names) }) });
+    } else if (lostVias) {
+      out.push({ line: l.num, text: t("remove.lineViaEffect", { line: l.name, count: lostVias }) });
+    } else {
+      out.push({ line: l.num, text: t("oneWay.reroutes", { line: l.name }) });
+    }
   }
-  return out;
+  return { ok: true, lines: out };
 }
 
 function opOf(r: Removable): EditOp {
@@ -125,11 +173,9 @@ function opOf(r: Removable): EditOp {
   return { op: "flying", node: r.node, flying: false };
 }
 
-/** The selection is the thing removed. */
+/** The selection is the thing removed, where that is no track or station (`leaveAtConfirm` tells those). */
 function selected(r: Removable): boolean {
   const s = selection.peek();
-  if (r.kind === "track") return s?.kind === "track" && s.edge === r.edge;
-  if (r.kind === "station") return s?.kind === "station" && s.station === String(r.node);
   if (r.kind === "bus") return (s?.kind === "line" || s?.kind === "train") && linesByNum(clickWorld()!).get(r.line)?.id === s.line;
   if (r.kind === "building") return s?.kind === "building" && s.id === r.id;
   return false;
@@ -142,33 +188,36 @@ export function setTrackHider(h: typeof hider) {
 }
 
 /** Remove it: at once if blueprint and no line changes, else after a modal confirmation (`now`, a
- * Shift+click, skips the question: T-4068). Track and stations go from the screen at the click (or the confirmation)
+ * Shift+click, skips the question: T-4068). `goneM`: the track's length that goes as the delete tool's hover showed it
+ * (T-4870), for the question and the notice. Track and stations go from the screen at the click (or the confirmation)
  * and from the model when the worker answers (T-2763, T-4146: 0.7-1.5 s on a big save); a refusal brings them back. */
-export async function removeThing(r: Removable, now = false) {
-  const d = describeRemovable(r);
+export async function removeThing(r: Removable, now = false, goneM?: number) {
+  const cw = clickWorld();
+  const e = r.kind === "track" ? cw?.edges.find((x) => x.id === r.edge) : undefined;
+  // (a station at an end of the piece or inside it keeps some of it, as the delete tool's hover shows)
+  const touches = !!e && !!cw && nearStation(cw, [e.id]);
+  if (e && touches && goneM === undefined) goneM = await plannedGoneM(e.id);
+  const d = describeRemovable(r, goneM);
   if (!d) return;
   const go = async () => {
     ask.value = null;
-    const was = selected(r) ? selection.peek() : null;
     const row = deleteRun();
-    if (was) selection.value = null;
+    const back = leaveAtConfirm(r.kind === "track" ? [r.edge] : [], r.kind === "station" ? [r.node] : [], selected(r));
     // T-4146: track and stations gone at the click, the lines over them as the page can tell (map/stationAhead.ts)
     const a = await edit(opOf(r), false, false, "click");
     if (!a.ok) {
-      if (was && selection.peek() === null) selection.value = was;
+      back();
       if (!a.issues.length) say(t("remove.failed"), true);
       return;
     }
     noteDelete(row);
     say(t("remove.done", { what: d.what }));
   };
-  const e = r.kind === "track" ? clickWorld()?.edges.find((x) => x.id === r.edge) : undefined;
-  const [ka, kb] = r.kind === "track" ? stationTrim(r.edge) : [0, 0];
   if (now) return go();
-  const big = !!e && !e.crossover && isBigDelete(e.lengthM - ka - kb);
+  const goes = goneM ?? e?.lengthM ?? 0;
+  const big = !!e && isBigDelete(goes);
   // nothing a line or a station hangs on: no side effects to ask the worker about
-  if (r.kind === "track" && e && !d.built && !big && !ka && !kb && hider && !hider.onLine(r.edge)) return go();
-  const lines = r.kind === "flyover" || r.kind === "bus" || r.kind === "building" ? [] : await lineEffects(r.kind === "track" ? [r.edge] : [], r.kind === "station" ? [r.node] : []);
-  if (!d.built && !lines.length && !big) return go();
-  ask.value = { ...removeQuestion(big ? t("remove.track", { length: bigDistance(e!.lengthM - ka - kb), built: d.built }) : d.what, d.built, big), run: () => void go(), lines };
+  if (r.kind === "track" && e && cw && !d.built && !big && !touches && hider && !hider.onLine(r.edge)) return go();
+  const checked: LineEffects = r.kind === "flyover" || r.kind === "bus" || r.kind === "building" ? { ok: true, lines: [] } : await lineEffects(r.kind === "track" ? [r.edge] : [], r.kind === "station" ? [r.node] : []);
+  return confirmRemove(big ? t("remove.track", { length: bigDistance(goes), built: d.built }) : d.what, d.built, big, checked, go);
 }

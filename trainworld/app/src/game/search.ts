@@ -10,12 +10,12 @@ import { CITIES, type City } from "./cities";
 import { zoneAt } from "./zones";
 import { complexes } from "./complexView";
 import { lineDemand, stationDemand } from "./demand";
-import type { Place } from "./placeList";
+import { displayPlaceName, type Place } from "./placeList";
 import type { PlaceFound } from "./placeSearch";
 import { matchScore, normalise, PLACE_WEIGHT } from "./nameMatch";
 import { compass } from "./places";
 import type { LineInput, StationId } from "./types";
-import { listedLines, world } from "./world";
+import { world } from "./world";
 
 export type SearchHit =
   | {
@@ -84,7 +84,7 @@ export function search(query: string, found?: { q: string; hits: readonly PlaceF
     }
     const linesAt = new Map<StationId, LineInput[]>();
     if (groups.size) {
-      for (const l of listedLines(w)) for (const s of new Set(l.stops)) {
+      for (const l of w.save.lines) for (const s of new Set(l.stops)) {
         const at = linesAt.get(s);
         if (at) at.push(l);
         else linesAt.set(s, [l]);
@@ -102,7 +102,7 @@ export function search(query: string, found?: { q: string; hits: readonly PlaceF
         cityOf: () => cityById(zoneAt(lng, lat)),
       });
     }
-    for (const l of listedLines(w)) {
+    for (const l of w.save.lines) {
       const byName = matchScore(normalise(l.name), q);
       const score = normalise(l.letter) === q ? 0 : byName;
       if (score < 0) continue;
@@ -116,7 +116,7 @@ export function search(query: string, found?: { q: string; hits: readonly PlaceF
   if (found?.q === q)
     for (const { place: p, score, near } of found.hits)
       scored.push({
-        hit: { kind: "place", name: p.name, place: p, lng: p.lng, lat: p.lat, city: "", far: !near },
+        hit: { kind: "place", name: displayPlaceName(p), place: p, lng: p.lng, lat: p.lat, city: "", far: !near },
         score, weight: (near ? NEAR_WEIGHT : 0) + (PLACE_WEIGHT[p.kind] ?? 0) + p.pop,
         cityOf: () => cityById(p.city),
       });

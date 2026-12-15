@@ -19,24 +19,16 @@
 // Demand solve, each against the normal path (the check named in notes/T-045.md or the task's note):
 //   clusters the workers solve the whole network as one, every population every time
 //   periods  a cluster the workers solve re-solves every period, even those an edit did not touch
-//   split    the market's zones count as one, so every network it reaches is one cluster
+//   oneMarket  the market's zones count as one, so every network it reaches is one cluster (T-409)
+//   split    (T-3373 B) every solving worker holds every zone and the market, periods dealt by worker, f32 sums (the pool before T-3373 B)
 //   reach    every city's demand solves on its whole cluster, not the stations it reaches
 //   chunks   the regional market solves every zone pair, none sampled
-//   farChunks the regional market deals a far trip's end zones in the same chunk at every distance (T-2641)
 //   noise    a cluster whose run times and trains an hour moved within noise is solved again, not kept
 //   estimate a worker's first figures wait for every one of its periods' free flow, none estimated
-//   share    every market stays with its cities' worker
 //   fans     demand has no ferry fans
-//   alone    stations no line stops at are in demand's network
-//   firm     an edit's solve is not run to its end when a newer network arrives
-//   restart  (T-3925) a newer edit never stops an edit's whole solve part way: it waits for its final (with firm on)
 //   localEnd (T-2188) a city edit's solve goes on from its local result to the whole solve, as for an intercity edit
 //   refresh  (T-2188) no idle refresh: a city edit's local result stands until a whole solve comes for another reason
 //   editAside (T-4220) a whole solve sends no snapshot of the figures on screen, so no edit made during it is solved aside
-//   rough    no rough solve of the zone in view while the packs open
-//   selected the zone the city view shows waits its turn in the queues, and its figures wait for its cluster's final
-//   viewRound  the zone in view gets no figures from each round of a cluster solved ahead
-//   lengths0 the city view's trip lengths are asked of the shown round, not of round 0 ahead of it
 //   steps    a local result after an edit is shown once all its periods are in, not period by period (T-2624)
 //   wholeSteps  an edit's whole solve of the zone in view's cluster goes round after round, its figures at its end (T-2624)
 //   preview  an edit's solve with no new line or new stops still sends the zone in view's cluster's free-flow preview (T-2624)
@@ -48,14 +40,10 @@
 //   grow     a demand pool cut for memory never adds workers back (T-1366)
 //   keepSlack an idle demand worker well over its need restarts (and the network is solved again) with the pool not short of memory (T-4204)
 //   cacheAhead  a loading save's cached demand result waits for its network, and the camera for its first state
-//   standIn     T-4202: no other demand code's kept result stands in at a load (the full load, as before)
-//   cacheCard   a loaded game showing its cached demand result keeps its card and held clock until the fresh final (T-347)
+//   standIn     T-4202, T-4586: no kept result of another demand code, worker count or market stands in at a load (the full load, as before)
 //   splitAhead  the station bubbles' origins and transfers wait for the transfer pairs asked of the workers
 //   zoneZoom zones load for viewing at any zoom, exact outlines from zoom 5, every outline redrawn on each change
 //   focus    no focus pool: the zone in view is solved in the main pool with the rest of a load
-//   focusAhead  the zone in view's cluster goes first even when the focus pool solves it, so the city view's zone waits
-//   focusEnd the focus pool's workers stay until the load's final
-//   focusAux the focus pool has an aux worker of its own
 //   bubblesBare  a drawn zone reached since the solve shown, its bare copy closed, opens none again: its bubbles wait for
 //            the solve that covers it (T-4501)
 //   `?focusWorkers=n` sets the focus pool's solving workers (default FOCUS_WORKERS).
@@ -65,6 +53,8 @@
 //   strokeCull   every stroke chunk drawn, also those off the view (`renderer.strokeCull`)
 //   strokeLod    the full stroke sets at every zoom, not simplified copies (`renderer.strokeLod`)
 //   strokeGather the visible strokes drawn range by range, not gathered into one buffer (`renderer.strokeGather`)
+//   trainCull    every trip in the hour drawn, not culled to the view and gathered (`renderer.trainCull`)
+//   stationCull  every station and platform drawn, not culled to the view and gathered (`renderer.stationCull`)
 //   bands    lines sharing track drawn over each other, not side by side, whatever Settings says (`renderer.lineBands`)
 //   follow   every train on its own timetable, through the trains ahead (`renderer.follow`)
 //   crossWait  trains drawn through each other at flat crossings and crossing junction moves (`renderer.guard.crossings`)
@@ -73,11 +63,6 @@
 //   singleWait  trains of opposite directions drawn through each other on single track (T-3202; `renderer.guard.singles`)
 //   muteThin with a line picked, the other lines see-through at 55%, not thin and faded
 //   bandGap  lines side by side touching, not a pixel apart
-//   bandsSmooth  lines side by side move over short eases, not long S-curves, and order each ribbon on its own
-//   bandsOrder   S-curves, but each ribbon ordered on its own
-//   bandsPlace   a change's S-curve placed without fitting to a short run or moving to a merge just ahead
-//   bandsHold    a ribbon whose tracks part for a while and rejoin is not held across the gap
-//   bandsAlign   each line eases at a ribbon change where the ribbon's other lines do, not where its own track says
 //
 // The zoomed-out map (T-2748):
 //   overviewCache  every zoom step makes the overview's points, their hover text and their spacing again
@@ -92,6 +77,4 @@ const q = new URLSearchParams(location.search);
 const off = new Set((q.get("perfOff") ?? "").split(",").filter(Boolean));
 if (import.meta.env.DEV) (globalThis as { twPerfOff?: Set<string> }).twPerfOff = off;
 
-export const perfOff = (part: "labels" | "shadow" | "hover" | "clock" | "overlay" | "markers" | "clusters" | "periods" | "split" | "reach" | "chunks" | "farChunks" | "close" | "marks" | "fans" | "zoneZoom" | "moving" | "cap" | "grow" | "keepSlack" | "rough" | "cacheAhead" | "cacheCard" | "standIn" | "estimate" | "splitAhead" | "strokeCache" | "strokeCull" | "strokeLod" | "strokeGather" | "bands" | "follow" | "crossWait" | "singleWait" | "bays" | "stillThrottle" | "share" | "noise" | "firm" | "restart" | "alone" | "focus" | "muteThin" | "bandsSmooth" | "bandsOrder" | "bandsPlace" | "bandsHold" | "bandsAlign" | "bandGap" | "roads" | "selected" | "viewRound" | "lengths0" | "focusAhead" | "focusEnd" | "focusAux" | "focusSelected" | "carryWasm" | "overviewCache" | "fareHold" | "msaa" | "steps" | "wholeSteps" | "preview" | "localEnd" | "refresh" | "editAside" | "keepGl" | "bubblesBare") => off.has(part);
-/** how lines side by side are worked out (map/lineBands.ts `setBandMode`) */
-export const bandTry = (): string => (perfOff("bandsSmooth") ? "" : (perfOff("bandsOrder") ? "smooth" : "smooth,order") + (perfOff("bandsPlace") ? "" : ",fit,snap") + (perfOff("bandsHold") ? "" : ",hold") + (perfOff("bandsAlign") ? "" : ",align"));
+export const perfOff = (part: "labels" | "shadow" | "hover" | "clock" | "overlay" | "markers" | "clusters" | "periods" | "split" | "oneMarket" | "reach" | "chunks" | "close" | "marks" | "fans" | "zoneZoom" | "moving" | "cap" | "grow" | "keepSlack" | "cacheAhead" | "standIn" | "estimate" | "splitAhead" | "strokeCache" | "strokeCull" | "strokeLod" | "strokeGather" | "trainCull" | "stationCull" | "bands" | "follow" | "crossWait" | "singleWait" | "bays" | "stillThrottle" | "noise" | "focus" | "muteThin" | "bandGap" | "roads" | "carryWasm" | "overviewCache" | "fareHold" | "msaa" | "steps" | "wholeSteps" | "preview" | "localEnd" | "refresh" | "editAside" | "keepGl" | "bubblesBare") => off.has(part);

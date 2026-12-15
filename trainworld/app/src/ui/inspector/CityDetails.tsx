@@ -19,22 +19,22 @@ import { stationsToday, today, useToday } from "../../game/today";
 import { selection, shownDay, shownDayOn, shownDayPhrase } from "../../game/ui";
 import { builtCities } from "../../game/worldTotals";
 import { AVERAGE_DAY } from "../../game/days";
-import { listedLines, stationsById, world } from "../../game/world";
+import { stationsById, world } from "../../game/world";
 import type { LineInput, StationInput } from "../../game/types";
 import { figures, moneyTip, net, pointsTip } from "../Cities";
 import { goalTip } from "../GoalTicks";
 import { Chip, Icon } from "../widgets";
 import { PurposeSplit, purposeSplit, type SplitScope } from "./PurposeSplit";
-import { pct1, pctWhole } from "./tripText";
+import { pct1, pctWhole } from "../../game/tripText";
 
 /** How many lines and stations the city view lists. */
 const TOP = 5;
 
 /** Each line stopping in the city, with the indices of its stops there. */
-function cityScope(id: CityId, stations: Map<string, StationInput>, lines: readonly LineInput[]): { line: LineInput; at: number[] }[] {
+function cityScope(ids: ReadonlySet<CityId>, stations: Map<string, StationInput>, lines: readonly LineInput[]): { line: LineInput; at: number[] }[] {
   const out: { line: LineInput; at: number[] }[] = [];
   for (const l of lines) {
-    const at = l.stops.flatMap((s, k) => { const st = stations.get(s); return st && stationZone(st) === id ? [k] : []; });
+    const at = l.stops.flatMap((s, k) => { const st = stations.get(s); return st && ids.has(stationZone(st)!) ? [k] : []; });
     if (at.length) out.push({ line: l, at });
   }
   return out;
@@ -51,7 +51,7 @@ export function CityFigures({ city, built }: { city: City; built: boolean }) {
   // T-1892: the same counts as the Cities tab's hover and Trips column, and the lines that stop here
   const w = world.value;
   const stations = builtCities().get(city.id) ?? 0;
-  const lines = w ? cityScope(city.id, stationsById(w), listedLines(w)).length : 0;
+  const lines = w ? cityScope(new Set([city.id]), stationsById(w), w.save.lines).length : 0;
   return (
     <>
     <ul class="rows">
@@ -96,12 +96,16 @@ export function CityFigures({ city, built }: { city: City; built: boolean }) {
   );
 }
 
-export function CityNetwork({ city }: { city: City }) {
+export const CityNetwork = ({ city }: { city: City }) => <PlacesNetwork ids={new Set([city.id])} name={city.name} />;
+
+/** T-4631: a city's, or a country's, boardings by purpose and its top lines and stations. T-4646: `headed` false (the
+ * country view) leaves the purpose bar without its heading, and says so while the trips behind it are still being calculated. */
+export function PlacesNetwork({ ids, name, headed = true }: { ids: ReadonlySet<CityId>; name: string; headed?: boolean }) {
   useToday();
   const w = world.value;
   if (!w) return null;
   const byId = stationsById(w);
-  const scope = cityScope(city.id, byId, listedLines(w));
+  const scope = cityScope(ids, byId, w.save.lines);
   if (!scope.length) return null;
   const t = today.value, known = t.size > 0;
   const lineRows = scope
@@ -111,11 +115,11 @@ export function CityNetwork({ city }: { city: City }) {
   // one row per complex (as the Stations tab), named after its member with most lines
   const cx = complexes.value, by = stationsToday.value;
   const linesAt = new Map<string, number>();
-  for (const l of listedLines(w)) for (const s of new Set(l.stops)) linesAt.set(s, (linesAt.get(s) ?? 0) + 1);
+  for (const l of w.save.lines) for (const s of new Set(l.stops)) linesAt.set(s, (linesAt.get(s) ?? 0) + 1);
   const seen = new Set<string>();
   const stationRows: { lead: StationInput; n: number }[] = [];
   for (const s of w.save.stations) {
-    if (!s.built || seen.has(s.id) || stationZone(s) !== city.id) continue;
+    if (!s.built || seen.has(s.id) || !ids.has(stationZone(s)!)) continue;
     const members = membersOf(cx, s.id);
     let lead = s, n = 0;
     for (const id of members) {
@@ -133,19 +137,20 @@ export function CityNetwork({ city }: { city: City }) {
     <>
       {purposes && purposes.parts.some((p) => p.n > 0) && (
         <>
-          <div class="h">{tr("cityDetails.byPurpose")}</div>
+          {headed && <div class="h">{tr("cityDetails.byPurpose")}</div>}
           <ul class="rows">
-            <PurposeSplit scope={purposeScope} unit={tr("cityDetails.boardingsIn", { city: city.name })} />
+            <PurposeSplit scope={purposeScope} unit={tr("cityDetails.boardingsIn", { city: name })} />
           </ul>
         </>
       )}
+      {!headed && !purposes && <p class="muted">{tr("cityInspector.calculating")}</p>}
       <div class="h">{tr("cityDetails.topLines")}<span class="right muted small">{tr("cityDetails.boardingsToday")}</span></div>
       <ul class="rows pick">
         {lineRows.map(({ line, n }) => (
           <li onClick={() => (selection.value = { kind: "line", line: line.id })}>
             <Chip line={line} />
             <span class="grow">{line.name}</span>
-            <span class="val" data-tip={known ? tr("cityDetails.lineBoardings", { count: count(n), line: line.name, city: city.name }) : undefined}>{known ? count(n) : ""}</span>
+            <span class="val" data-tip={known ? tr("cityDetails.lineBoardings", { count: count(n), line: line.name, city: name }) : undefined}>{known ? count(n) : ""}</span>
           </li>
         ))}
       </ul>
